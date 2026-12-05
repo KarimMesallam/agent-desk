@@ -1909,14 +1909,25 @@ fn render_settings(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "~/.config/desk/config.json".into());
             let path_budget = w.saturating_sub(24).max(12);
-            lines.push(Line::from(vec![
-                Span::styled(" Sync: ", Style::default().fg(theme::MUTED)),
+            let explicit_url = std::env::var("DESK_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let mut sync_spans = vec![
+                Span::styled(" Mode: ", Style::default().fg(theme::MUTED)),
                 Span::styled(conn_lbl.0, Style::default().fg(conn_lbl.1).add_modifier(Modifier::BOLD)),
-                Span::styled(
+            ];
+            if state.fleet.desk_connected || explicit_url.is_some() {
+                sync_spans.push(Span::styled(
                     format!("  {}", fit_tail(&crate::desk_api::desk_url(), path_budget)),
                     Style::default().fg(theme::QUIET),
-                ),
-            ]));
+                ));
+            } else {
+                sync_spans.push(Span::styled(
+                    "  (local tmux)",
+                    Style::default().fg(theme::MUTED),
+                ));
+            }
+            lines.push(Line::from(sync_spans));
             lines.push(Line::from(vec![
                 Span::styled(" Config: ", Style::default().fg(theme::MUTED)),
                 Span::styled(

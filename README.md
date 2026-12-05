@@ -1,6 +1,6 @@
 # agent-desk (`desk`)
 
-A native Rust TUI cockpit and CLI for running multiple CLI coding agents (`claude`, `codex`, `agy`, `opencode`, or custom local harnesses) in parallel across multiple repositories — backed by `tmux` so every agent survives terminal closes, SSH drops, and restarts.
+A native Rust TUI cockpit and CLI for running multiple CLI coding agents (`claude`, `codex`, `agy` (Antigravity), `opencode`, or custom local harnesses) in parallel across multiple repositories — backed by `tmux` so every agent survives terminal closes, SSH drops, and restarts.
 
 <p align="center">
   <img src="docs/assets/demo-cockpit.gif" alt="agent-desk cockpit demo: Quiet Linear fleet rail, clickable Markdown & code links, live Git Diff, read-only frosted skim preview, side-by-side split, Mission Control Wall, per-harness consumption limits, and Resume Past Chat" width="100%" />
@@ -19,7 +19,8 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
 
 ## Features
 
-- **Persistent tmux-backed streams (`<project>/<stream>`)**: `desk new`, `desk ls`, `desk park` / `desk restore`, `desk rename`, and `desk send` (with `--interrupt` for urgent steering).
+- **Persistent tmux-backed streams (`<project>/<stream>`)**: `desk new`, `desk ls`, `desk park` / `desk restore` (press `r` on a stopped stream or `A` to bulk-restore all unparked streams after a reboot without stealing focus), `desk rename`, and `desk send` (with `--interrupt` for urgent steering).
+- **Flexible project organization**: register (`Alt+N`), reorder (`J`/`K` or `Shift+↑/↓` in Rail or Settings — `#1..#99` stream jump numbers follow your custom project order), color-code, and safely unregister projects (`x` on a project header or `desk project <name> --remove`, never deleting files on disk).
 - **Quiet Linear Fleet Rail & read-only skim preview**:
   - Streams needing you (pending shell request, held question, or newly finished turn) surface cleanly at the top under `NEEDS YOU`, with a left-aligned semantic status gutter (`●` ask, `◐` working, `✓` done, `◌` parked) and a subtle built-in sonar chime (distinct tones for finished vs waiting; muteable via `Alt+p` or `config.json`).
   - Press `Alt+b` and arrow through the rail (`↑`/`↓`) to **skim** running streams live with a slate-grey preview overlay without marking unread streams as read. Press `Esc` to snap back to your active stream, or `Enter` to open. Automatically disabled on narrow viewports (<85 cols).
@@ -67,7 +68,15 @@ When an agent needs a `sudo`, login, or interactive command run in its working f
 
 ## Install
 
-### Prebuilt release or from source
+### Prebuilt release (Linux / macOS / WSL2 — no Rust toolchain needed)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KarimMesallam/agent-desk/main/scripts/install.sh | bash
+```
+
+Downloads the latest release tarball for your platform (`x86_64` / `arm64` on Linux and macOS) into `~/.local/share/agent-desk` and links `desk`, `desk-ui`, `desk-mcp`, `desk-stop`, `desk-ask`, and `desk-agy-hook` into `~/.local/bin`.
+
+### From source (requires Rust `cargo`)
 
 ```bash
 git clone https://github.com/KarimMesallam/agent-desk.git
@@ -75,7 +84,7 @@ cd agent-desk
 ./scripts/install.sh
 ```
 
-`install.sh` builds `bin/desk-ui` (or installs a prebuilt release tarball), links `desk`, `desk-ui`, `desk-mcp`, `desk-stop`, `desk-ask`, and `desk-agy-hook` into `~/.local/bin`, and checks your prerequisites.
+Builds `bin/desk-ui` locally in release mode and links the commands into `~/.local/bin`.
 
 ### Initialize projects, `agy` hooks & optional agent skill
 
@@ -104,13 +113,15 @@ desk ui
 
 ## Keybindings (`desk-ui`)
 
+> **macOS tip:** Enable **"Use Option as Meta / Esc+"** in your terminal emulator (Terminal.app, iTerm2, Ghostty, WezTerm, Kitty) so `Alt+` shortcuts don't insert special characters — or use the `Ctrl+Space` leader equivalents (`Ctrl+Space` followed by `s`, `w`, `a`, `t`, `o`, `u`, `,`, `1..99`).
+
 | Shortcut | Action |
 | --- | --- |
 | `Alt+p` | Command Palette (fuzzy search streams & commands) |
-| `Alt+b` / `Ctrl+Space s` | Focus Fleet Rail (`↑`/`↓` skim preview, `Enter` open, `Esc` back, `P` new project) |
+| `Alt+b` / `Ctrl+Space s` | Focus Fleet Rail (`↑`/`↓` skim, `Enter` open, `r`/`A` restore, `J`/`K` or `Shift+↑/↓` reorder project, `P` add / `x` remove project) |
 | `Alt+a` / `Ctrl+Space a` | Jump to next stream needing you (shell request -> question -> finished) |
-| `Alt+j` / `Alt+k` | Next / previous stream |
-| `Alt+1..9` | Jump directly to stream `#1..#9` |
+| `Alt+j` / `Alt+k` | Next / previous stream (also `Ctrl+Space )` / `(`) |
+| `Alt+1..99` / `Ctrl+Space 1..99` | Jump directly to stream `#1..#99` (hold `Alt` & tap two digits, or `Ctrl+Space` + digits) |
 | `Alt+w` / `Ctrl+Space w` | Mission Control Wall (live multi-terminal grid) |
 | `Alt+\` / `Alt+-` | Split 2–3 live harnesses side-by-side / top-bottom |
 | `Alt+h` / `Alt+l` / `Alt+q` | Move between splits / close active split slot |
@@ -163,6 +174,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
   "owner": "Alex",
   "default_agent": "claude",
   "default_worktree": false,
+  "project_order": ["webapp", "api", "infra"],
   "project_colors": {
     "webapp": "rose",
     "api": "blue",
@@ -194,6 +206,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 - **`owner`**: Name used in handoff notes (defaults to `"User"`).
 - **`default_agent`**: Default harness selected in `Alt+n` and `desk new` (defaults to `"claude"`).
 - **`default_worktree`**: Default state of the git worktree checkbox in `Alt+n` for Claude-like harnesses (`desk new` still uses `--worktree` explicitly).
+- **`project_order`**: Optional custom ordering of projects in the Rail and Settings (also editable live with `J`/`K` or `Shift+↑/↓`); when set, `#1..#99` stream jump numbers follow this project order.
 - **`project_colors`**: Optional palette overrides (`mint`, `blue`, `rose`, `amber`, `coral`, or `#RRGGBB`). Unlisted projects get a deterministic accent color.
 - **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or register custom harnesses (for example a local-GPU LLM wrapper with `"exclusive_slot": "gpu"` so only one stream holds your GPU at a time, and an optional `"health_url"` probed with a short timeout to display live online/offline status, context window, and loaded model name in `desk usage` and `desk-ui`).
 - **`sound`**: Optional subtle sonar notification bell when an agent finishes or waits for input (`enabled`, `volume`, and `background_only`). Plays via `paplay`/`pw-play`/`aplay` on Linux/WSL and `afplay` on macOS with zero external audio files.
@@ -216,4 +229,4 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 
 ## License
 
-[MIT](LICENSE)
+Built by [Karim Mesallam](https://karimmesallam.com) · [MIT License](LICENSE)

@@ -16,8 +16,11 @@ need() {
 need tmux
 need python3
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOCAL_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || true)"
+LOCAL_ROOT=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    LOCAL_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || true)"
+fi
 
 link_bins() {
     local src_bin="$1"
@@ -69,7 +72,11 @@ else
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     echo "Downloading ${url}..."
-    curl -fsSL "$url" -o "$tmp/$asset"
+    if ! curl -fsSL "$url" -o "$tmp/$asset"; then
+        echo "agent-desk install: failed to download prebuilt release (${url})." >&2
+        echo "Build from source instead: git clone https://github.com/${REPO_SLUG}.git && cd agent-desk && ./scripts/install.sh" >&2
+        exit 1
+    fi
     mkdir -p "$INSTALL_DIR"
     rm -rf "${INSTALL_DIR:?}/bin" "${INSTALL_DIR:?}/tmux" "${INSTALL_DIR:?}/skills"
     tar -xzf "$tmp/$asset" -C "$INSTALL_DIR" --strip-components=1

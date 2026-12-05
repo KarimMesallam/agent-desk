@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOCAL_DESK="$SCRIPT_DIR/../bin/desk"
+LOCAL_DESK=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    LOCAL_DESK="$SCRIPT_DIR/../bin/desk"
+fi
 INSTALL_DESK="${AGENT_DESK_HOME:-$HOME/.local/share/agent-desk}/bin/desk"
 
-if [[ -x "$LOCAL_DESK" ]]; then
+if [[ -n "$LOCAL_DESK" && -x "$LOCAL_DESK" ]]; then
     exec "$LOCAL_DESK" uninstall "$@"
 elif [[ -x "$INSTALL_DESK" ]]; then
     exec "$INSTALL_DESK" uninstall "$@"
