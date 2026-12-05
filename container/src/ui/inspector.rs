@@ -236,8 +236,13 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     "ran" => theme::BLUE,
                     _ => theme::QUIET,
                 };
+                let step_label = if step.label.is_empty() {
+                    if step.kind == "said" { "Said" } else { step.kind.as_str() }
+                } else {
+                    step.label.as_str()
+                };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("{:<8}", step.label), Style::default().fg(color)),
+                    Span::styled(format!("{:<8}", step_label), Style::default().fg(color)),
                     Span::styled(preview, Style::default().fg(theme::TEXT)),
                 ]));
             }

@@ -5,7 +5,15 @@ use crossterm::event::MouseEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Text;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 use unicode_width::UnicodeWidthStr;
 
 use crate::git::GitSnapshot;
@@ -16,9 +24,13 @@ use crate::tmux::tmux_name;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TranscriptStep {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub kind: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub label: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub text: String,
+    #[serde(default)]
     pub at: Option<String>,
 }
 
@@ -30,8 +42,9 @@ pub struct StreamInfo {
     #[serde(default)]
     pub number: Option<usize>,
     pub agent: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state_label: String,
     #[serde(default = "default_true")]
     pub in_desk: bool,
@@ -183,6 +196,7 @@ pub struct SavedChat {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct QuestionOption {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub label: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -190,6 +204,7 @@ pub struct QuestionOption {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct QuestionItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub question: String,
     #[serde(default)]
     pub header: Option<String>,
@@ -1661,5 +1676,48 @@ mod tests {
         let col = fleet.checkout_collisions();
         assert_eq!(col.get("/work/webapp"), Some(&2));
         assert_eq!(col.get("/work/webapp/.claude/worktrees/d"), Some(&1));
+    }
+
+    #[test]
+    fn deserializes_phoenix_snapshot_with_null_transcript_label() {
+        let raw = r#"{
+            "streams": [{
+                "id": "webapp/help",
+                "project": "webapp",
+                "name": "help",
+                "number": 1,
+                "agent": "agy",
+                "state": "busy",
+                "state_label": "Working",
+                "in_desk": true,
+                "attached": true,
+                "touched_at": 1796497110,
+                "finished_at": null,
+                "dir": "/work/webapp",
+                "title": null,
+                "doing": null,
+                "limit": null,
+                "runner": "tmux",
+                "pane": null,
+                "steerable": true,
+                "recent": [{
+                    "kind": "said",
+                    "label": null,
+                    "text": "Finished implementing feature.",
+                    "at": "2026-12-05T19:00:00Z"
+                }]
+            }],
+            "projects": [{"name": "webapp", "dir": "/work/webapp"}],
+            "requests": [],
+            "usage": {"plans": [], "alerts": []},
+            "alarm": {"findings": [], "silenced_until": null},
+            "directives_open": 0
+        }"#;
+        let snap: CockpitSnapshot = serde_json::from_str(raw).expect("snapshot should deserialize");
+        assert_eq!(snap.streams.len(), 1);
+        assert_eq!(snap.streams[0].normalized_label(), "Working");
+        assert_eq!(snap.streams[0].recent.len(), 1);
+        assert_eq!(snap.streams[0].recent[0].kind, "said");
+        assert_eq!(snap.streams[0].recent[0].label, "");
     }
 }

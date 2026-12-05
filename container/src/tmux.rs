@@ -137,6 +137,20 @@ impl TmuxClient {
 
     /// Capture multiple visible tmux panes with ANSI colors in ONE single batched tmux call (~5.7 ms for 9 panes).
     pub fn capture_panes_ansi(&self, targets: &[(String, String)]) -> HashMap<String, String> {
+        self.capture_panes_batch(targets, true)
+    }
+
+    /// Capture multiple tmux panes as plain text in ONE single batched tmux call (used for
+    /// standalone `agy` / `codex` working-state detection when Phoenix is not connected).
+    pub fn capture_panes_plain(&self, targets: &[(String, String)]) -> HashMap<String, String> {
+        self.capture_panes_batch(targets, false)
+    }
+
+    fn capture_panes_batch(
+        &self,
+        targets: &[(String, String)],
+        with_ansi: bool,
+    ) -> HashMap<String, String> {
         if targets.is_empty() {
             return HashMap::new();
         }
@@ -152,7 +166,9 @@ impl TmuxClient {
             args.push(";".to_string());
             args.push("capture-pane".to_string());
             args.push("-p".to_string());
-            args.push("-e".to_string());
+            if with_ansi {
+                args.push("-e".to_string());
+            }
             args.push("-t".to_string());
             args.push(pane_target.clone());
         }

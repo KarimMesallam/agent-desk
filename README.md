@@ -3,7 +3,7 @@
 A native Rust TUI cockpit and CLI for running multiple CLI coding agents (`claude`, `codex`, `agy`, `opencode`, or custom local harnesses) in parallel across multiple repositories — backed by `tmux` so every agent survives terminal closes, SSH drops, and restarts.
 
 <p align="center">
-  <img src="docs/assets/demo-cockpit.gif" alt="agent-desk cockpit demo: live Git Diff, read-only frosted skim preview, side-by-side split, Mission Control Wall, and per-harness consumption limits" width="100%" />
+  <img src="docs/assets/demo-cockpit.gif" alt="agent-desk cockpit demo: Quiet Linear fleet rail, clickable Markdown & code links, live Git Diff, read-only frosted skim preview, side-by-side split, Mission Control Wall, per-harness consumption limits, and Resume Past Chat" width="100%" />
 </p>
 
 ## Why
@@ -20,12 +20,14 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
 ## Features
 
 - **Persistent tmux-backed streams (`<project>/<stream>`)**: `desk new`, `desk ls`, `desk park` / `desk restore`, `desk rename`, and `desk send` (with `--interrupt` for urgent steering).
-- **Attention rail & read-only skim preview**:
-  - Streams needing you (pending shell request, held question, or newly finished turn) surface at the top of the left rail under `ATTENTION`, accompanied by a subtle built-in sonar chime (distinct tones for finished vs waiting; muteable via `Alt+p` or `config.json`).
+- **Quiet Linear Fleet Rail & read-only skim preview**:
+  - Streams needing you (pending shell request, held question, or newly finished turn) surface cleanly at the top under `NEEDS YOU`, with a left-aligned semantic status gutter (`●` ask, `◐` working, `✓` done, `◌` parked) and a subtle built-in sonar chime (distinct tones for finished vs waiting; muteable via `Alt+p` or `config.json`).
   - Press `Alt+b` and arrow through the rail (`↑`/`↓`) to **skim** running streams live with a slate-grey preview overlay without marking unread streams as read. Press `Esc` to snap back to your active stream, or `Enter` to open. Automatically disabled on narrow viewports (<85 cols).
+- **Resume past chats into Desk (`Alt+o` / `desk chats` / `desk adopt`)**:
+  - Browse and filter saved conversations across **Claude Code**, **Antigravity (`agy`)**, and **Codex** by project or keyword, customize the stream name or compatible harness, and resume any past session straight into a persistent Desk stream.
 - **Multi-pane cockpit**:
   - Focus mode, Side-by-side (`Alt+\`, up to 3 live PTYs), Top/Bottom split (`Alt+-`), Zen zoom (`Alt+z`), and a live multi-terminal **Mission Control Wall** (`Alt+w`).
-  - Right Inspector (`Alt+i`) with live Git status, unified diff, and recent commits (`Alt+d`).
+  - Right Inspector (`Alt+i`) with live Git status, clickable `CHANGED DOCS`, unified diff, and recent commits (`Alt+d`).
   - Per-stream **Companion Shell** drawer (`Alt+t`) opening in the active stream's working directory.
 - **Safe agent-triggered companion terminal (`desk shell`)**:
   - Agents can request a human-operated terminal via `desk shell --cmd "..." --note "..."` (or the `open_terminal` MCP tool).
@@ -36,8 +38,9 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
   - Live usage table and top-bar pills across harnesses, plus optional exclusive local-GPU slot tracking and HTTP `health_url` liveness/model probing via `config.json`.
 - **Bundled agent skill (`skills/desk/`)**:
   - Teaches your coding agents how to request a companion terminal, inspect sibling streams, check usage limits, and coordinate multi-stream workflows.
-- **Terminal polish**:
-  - Clickable URLs across panes (opens in your host browser), drag/double-click/triple-click logical UTF-8 copy via OSC 52 (`pbcopy` on macOS, `tmux load-buffer` when nested), and UAX #9 BiDi/RTL reordering for mixed Arabic/Hebrew + code diffs without double-reversing native-BiDi harnesses.
+- **Terminal polish & clickable files**:
+  - Clickable HTTP/HTTPS URLs and existing local file paths (Markdown `.md` highlighted in mint, relative/absolute code & text files underlined, including `:line` and `#L42-L55` anchors) open cleanly in your browser — rendered as GFM Markdown or line-numbered dark HTML previews even in standalone mode.
+  - Drag/double-click/triple-click logical UTF-8 copy via OSC 52 (`pbcopy` on macOS, `tmux load-buffer` when nested), and UAX #9 BiDi/RTL reordering for mixed Arabic/Hebrew + code diffs without double-reversing native-BiDi harnesses.
 
 ## Agent-Triggered Companion Shell (`desk shell`)
 
@@ -116,10 +119,12 @@ desk ui
 | `Alt+t` / `Ctrl+Space t` | Toggle Companion Shell (`Alt+y` pastes staged agent command) |
 | `Alt+u` / `Ctrl+Space u` | Harness Consumption & Limits modal |
 | `Alt+n` / `Alt+N` | New stream modal / New project modal |
+| `Alt+o` / `Ctrl+Space o` | Resume past chat (Claude, `agy`, Codex) into a Desk stream |
 | `Alt+r` / `F2` | Rename current stream live (zero agent restart) |
 | `Alt+s` | Switch harness (`claude` <-> `codex` <-> `agy` <-> custom `claude_like`) with handoff |
 | `Alt+g` / `Ctrl+Space b` | Broadcast directive to stream, project, or all live streams |
 | `Alt+x` | Close modal (Park / Remove / End / Move) |
+| `Click` / `Ctrl+Click` | Open any URL, `.md` doc, or relative/absolute file path (`:line` / `#L42`) in browser |
 | `Alt+Enter` | Escape hatch to raw `tmux attach` |
 | `Alt+Shift+Q` | Quit cockpit (all tmux streams stay alive) |
 | `Alt+?` | Full shortcut help |
@@ -133,6 +138,8 @@ desk init [--project NAME DIR] [--no-agy-hooks] [--no-skill]  # First-time setup
 desk uninstall [--dry-run] [--purge] [--keep-bins]            # Surgical uninstall
 desk project NAME DIR [--mkdir]                               # Register a project folder
 desk new PROJECT STREAM [--agent claude] [--worktree] [--yolo] [-- <prompt>]
+desk chats [PROJECT] [--agent claude|agy|codex] [--json]      # List saved past conversations
+desk adopt ID PROJECT [STREAM] [--agent claude|agy|codex]     # Resume a past chat into Desk
 desk ls [--json]                              # Fleet status & unread finished marks
 desk ui                                       # Launch the Rust TUI cockpit
 desk attach STREAM                            # Attach raw tmux to a stream

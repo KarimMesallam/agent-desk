@@ -202,8 +202,15 @@ struct RegistryEntry {
 }
 
 /// Fast (< 8 ms) local snapshot straight from `streams.json`, `projects.json`, and `tmux list-panes`.
-/// Used both at frame 0 (instant startup!) and as automatic standalone fallback if Phoenix Desk is down.
+/// Used at frame 0 (instant startup) and on local wakes.
 pub fn read_local_snapshot(tmux: &TmuxClient) -> (CockpitSnapshot, HashMap<String, TmuxSessionFact>) {
+    read_local_snapshot_with_screens(tmux, false)
+}
+
+fn read_local_snapshot_with_screens(
+    tmux: &TmuxClient,
+    probe_screens: bool,
+) -> (CockpitSnapshot, HashMap<String, TmuxSessionFact>) {
     let sessions = tmux.list_sessions();
     let projects = read_local_projects();
     let agy_waiting = read_agy_waiting_statuses();
@@ -213,6 +220,33 @@ pub fn read_local_snapshot(tmux: &TmuxClient) -> (CockpitSnapshot, HashMap<Strin
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+
+    // In standalone fallback polling, batch-capture live `agy` / `codex` panes that have no
+    // explicit `@desk` mark so their working spinner stays accurate without Phoenix.
+    let screen_captures: HashMap<String, String> = if probe_screens {
+        let targets: Vec<(String, String)> = reg_map
+            .values()
+            .filter_map(|entry| {
+                let agent = entry
+                    .history
+                    .last()
+                    .map(|h| h.agent.as_str())
+                    .unwrap_or("claude");
+                if !matches!(agent, "agy" | "codex") {
+                    return None;
+                }
+                let sess_name = resolve_session_name(entry, &sessions)?;
+                let fact = sessions.get(&sess_name)?;
+                if !fact.desk_mark.is_empty() {
+                    return None;
+                }
+                Some((entry.id.clone(), fact.pane_id.clone()))
+            })
+            .collect();
+        tmux.capture_panes_plain(&targets)
+    } else {
+        HashMap::new()
+    };
 
     let mut ordered_keys: Vec<(&String, &RegistryEntry)> = reg_map.iter().collect();
     ordered_keys.sort_by(|a, b| a.1.created.cmp(&b.1.created).then(a.0.cmp(b.0)));
@@ -274,6 +308,10 @@ pub fn read_local_snapshot(tmux: &TmuxClient) -> (CockpitSnapshot, HashMap<Strin
                         "finished" | "idle" => "idle".to_string(),
                         other => other.to_string(),
                     }
+                } else if let Some(screen) = screen_captures.get(&entry.id)
+                    && screen_looks_busy(&agent, screen)
+                {
+                    "busy".to_string()
                 } else {
                     "idle".to_string()
                 };
@@ -323,6 +361,46 @@ pub fn read_local_snapshot(tmux: &TmuxClient) -> (CockpitSnapshot, HashMap<Strin
         },
         sessions,
     )
+}
+
+fn screen_looks_busy(agent: &str, screen: &str) -> bool {
+    match agent {
+        "codex" => screen.contains("esc to interrupt"),
+        "agy" => {
+            if screen.contains("esc to cancel") {
+                return true;
+            }
+            let tail: Vec<&str> = screen
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .rev()
+                .take(12)
+                .collect();
+            tail.into_iter().any(|line| {
+                if line.contains("Press up to edit queued messages")
+                    || line.contains("(alt+m to send immediately)")
+                {
+                    return true;
+                }
+                let t = line.trim_start();
+                if let Some(rest) = t.strip_prefix("● [") {
+                    let b = rest.as_bytes();
+                    if b.len() >= 9 && b[2] == b':' && b[5] == b':' && b[8] == b']' {
+                        return true;
+                    }
+                }
+                let mut chars = line.chars();
+                if let Some(first) = chars.next()
+                    && ('\u{2800}'..='\u{28FF}').contains(&first)
+                    && chars.next().is_some_and(|c| c == ' ')
+                {
+                    return true;
+                }
+                false
+            })
+        }
+        _ => false,
+    }
 }
 
 fn parse_desk_note_mins(note: &str) -> Option<i64> {
@@ -482,7 +560,7 @@ pub fn spawn_sync_thread(tmux: TmuxClient, tx: Sender<SyncEvent>) {
                     Err(_) => {
                         consecutive_http_fails = consecutive_http_fails.saturating_add(1);
                         let _ = tx.send(SyncEvent::DeskConnected(false));
-                        let (snap, sessions) = read_local_snapshot(&tmux);
+                        let (snap, sessions) = read_local_snapshot_with_screens(&tmux, true);
                         if tx.send(SyncEvent::TmuxSessions(sessions)).is_err() {
                             break;
                         }

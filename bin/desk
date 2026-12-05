@@ -1992,10 +1992,19 @@ def list_saved_chats(
                     and (d.name == slug or d.name.startswith(slug + "--claude-worktrees-"))
                 ]
             else:
+                registered_slugs = {stored_as(p) for p in projects.values()}
                 dirs = [
                     d
                     for d in claude_root.iterdir()
-                    if d.is_dir() and not d.name.startswith("-tmp-")
+                    if d.is_dir()
+                    and (
+                        not d.name.startswith("-tmp-")
+                        or d.name in registered_slugs
+                        or any(
+                            d.name.startswith(s + "--claude-worktrees-")
+                            for s in registered_slugs
+                        )
+                    )
                 ]
             candidates: list[tuple[float, Path]] = []
             for d in dirs:

@@ -96,7 +96,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
     if counts.parked > 0 && area.width >= 95 {
         left.push(Span::styled(
-            format!("  ⏸ {}", counts.parked),
+            format!("  ◌ {}", counts.parked),
             Style::default().fg(theme::MUTED),
         ));
     }
