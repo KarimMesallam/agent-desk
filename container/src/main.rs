@@ -432,12 +432,8 @@ fn apply_action_outcome(
             state.shell_cwd_overrides.insert(new_id.clone(), cwd);
         }
     }
-    if outcome.finished_restore_all {
-        state.restoring_streams.clear();
-    } else {
-        for id in &outcome.finished_restores {
-            state.restoring_streams.remove(id);
-        }
+    for id in &outcome.finished_restores {
+        state.restoring_streams.remove(id);
     }
     if let Some(removed_id) = &outcome.removed_stream {
         state.fleet.remove_stream(removed_id);
@@ -1121,18 +1117,25 @@ fn request_restore_stream(id: String, state: &mut AppState, workers: &Workers) {
             } else {
                 OpenTarget::Focus
             };
-        state.restoring_streams.insert(id.clone());
-        let queued = state.restoring_streams.len();
-        state.toast = Some(Toast::working(if queued > 1 {
-            format!("Restoring {id} ({queued} queued)…")
+        if workers
+            .action_tx
+            .try_send(ActionCmd::RestoreStream {
+                id: id.clone(),
+                park_first: None,
+                open_target,
+            })
+            .is_ok()
+        {
+            state.restoring_streams.insert(id.clone());
+            let queued = state.restoring_streams.len();
+            state.toast = Some(Toast::working(if queued > 1 {
+                format!("Restoring {id} ({queued} queued)…")
+            } else {
+                format!("Restoring {id}…")
+            }));
         } else {
-            format!("Restoring {id}…")
-        }));
-        let _ = workers.action_tx.try_send(ActionCmd::RestoreStream {
-            id,
-            park_first: None,
-            open_target,
-        });
+            state.toast = Some(Toast::error("Action queue is busy — try again in a moment"));
+        }
     }
 }
 
@@ -1148,13 +1151,22 @@ fn request_restore_all_stopped(state: &mut AppState, workers: &Workers) {
         return;
     }
     let count = to_restore.len();
-    for id in to_restore {
-        state.restoring_streams.insert(id);
+    if workers
+        .action_tx
+        .try_send(ActionCmd::RestoreAllStopped {
+            ids: to_restore.clone(),
+        })
+        .is_ok()
+    {
+        for id in to_restore {
+            state.restoring_streams.insert(id);
+        }
+        state.toast = Some(Toast::working(format!(
+            "Restoring {count} stopped stream(s) in background…"
+        )));
+    } else {
+        state.toast = Some(Toast::error("Action queue is busy — try again in a moment"));
     }
-    state.toast = Some(Toast::working(format!(
-        "Restoring {count} stopped stream(s) in background…"
-    )));
-    let _ = workers.action_tx.try_send(ActionCmd::RestoreAllStopped);
 }
 
 fn open_switch_modal(state: &mut AppState) {
@@ -1947,16 +1959,23 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                     } else {
                         OpenTarget::Focus
                     };
-                state.restoring_streams.insert(c.stream_id.clone());
-                state.toast = Some(Toast::working(match &c.gpu_conflict {
-                    Some(h) => format!("Parking {h} & restoring {}…", c.stream_id),
-                    None => format!("Restoring {}…", c.stream_id),
-                }));
-                let _ = workers.action_tx.try_send(ActionCmd::RestoreStream {
-                    id: c.stream_id.clone(),
-                    park_first: c.gpu_conflict.clone(),
-                    open_target,
-                });
+                if workers
+                    .action_tx
+                    .try_send(ActionCmd::RestoreStream {
+                        id: c.stream_id.clone(),
+                        park_first: c.gpu_conflict.clone(),
+                        open_target,
+                    })
+                    .is_ok()
+                {
+                    state.restoring_streams.insert(c.stream_id.clone());
+                    state.toast = Some(Toast::working(match &c.gpu_conflict {
+                        Some(h) => format!("Parking {h} & restoring {}…", c.stream_id),
+                        None => format!("Restoring {}…", c.stream_id),
+                    }));
+                } else {
+                    state.toast = Some(Toast::error("Action queue is busy — try again in a moment"));
+                }
                 return;
             }
             KeyCode::Char('e') if !c.in_desk => {
@@ -1985,28 +2004,54 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Tab | KeyCode::Up | KeyCode::Down => f.field = 1 - f.field,
             KeyCode::Left if f.field == 0 && !f.projects.is_empty() => {
                 f.project_idx = (f.project_idx + f.projects.len() - 1) % f.projects.len();
+                f.confirm_force = false;
+                f.park_holder_confirm = None;
             }
             KeyCode::Right if f.field == 0 && !f.projects.is_empty() => {
                 f.project_idx = (f.project_idx + 1) % f.projects.len();
+                f.confirm_force = false;
+                f.park_holder_confirm = None;
             }
             KeyCode::Backspace if f.field == 1 => {
                 f.name.pop();
+                f.confirm_force = false;
+                f.park_holder_confirm = None;
             }
-            KeyCode::Char(c) if f.field == 1 => f.name.push(c),
+            KeyCode::Char(c) if f.field == 1 => {
+                f.name.push(c);
+                f.confirm_force = false;
+                f.park_holder_confirm = None;
+            }
             KeyCode::Enter => {
                 let proj = f.selected_project().to_string();
                 if !proj.is_empty() {
-                    state.toast = Some(Toast::working(format!("Moving {} into {proj}…", f.heading)));
-                    let _ = workers.action_tx.try_send(ActionCmd::MoveOutsideTab {
-                        session_id: f.session_id.clone(),
-                        project: proj,
-                        name: if f.name.trim().is_empty() {
-                            None
-                        } else {
-                            Some(f.name.trim().to_string())
-                        },
-                    });
-                    return;
+                    let conflict = f.gpu_conflict(state).map(str::to_string);
+                    let needs_gpu_confirm = conflict.is_some()
+                        && f.park_holder_confirm.as_deref() != conflict.as_deref();
+                    let needs_busy_confirm = f.is_busy && !f.confirm_force;
+                    if needs_gpu_confirm || needs_busy_confirm {
+                        f.park_holder_confirm = conflict;
+                        f.confirm_force = f.is_busy;
+                    } else {
+                        let park_first = f.park_holder_confirm.clone();
+                        let now = f.is_busy;
+                        state.toast = Some(Toast::working(match &park_first {
+                            Some(h) => format!("Parking {h} & moving {} into {proj}…", f.heading),
+                            None => format!("Moving {} into {proj}…", f.heading),
+                        }));
+                        let _ = workers.action_tx.try_send(ActionCmd::MoveOutsideTab {
+                            session_id: f.session_id.clone(),
+                            project: proj,
+                            name: if f.name.trim().is_empty() {
+                                None
+                            } else {
+                                Some(f.name.trim().to_string())
+                            },
+                            now,
+                            park_first,
+                        });
+                        return;
+                    }
                 }
             }
             _ => {}
@@ -6778,24 +6823,90 @@ mod tests {
         };
 
         handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        assert!(matches!(a_rx.try_recv(), Ok(ActionCmd::RestoreAllStopped)));
+        let ids = match a_rx.try_recv() {
+            Ok(ActionCmd::RestoreAllStopped { ids }) => ids,
+            other => panic!("expected RestoreAllStopped, got {other:?}"),
+        };
+        assert_eq!(ids, vec!["billing/s1".to_string(), "billing/s2".to_string()]);
         assert!(st.restoring_streams.contains("billing/s1"));
         assert!(st.restoring_streams.contains("billing/s2"));
         assert!(!st.restoring_streams.contains("billing/p1"), "parked stream must not be bulk-restored");
 
+        // An unrelated single-stream restore queued after RestoreAllStopped must keep its marker!
+        st.restoring_streams.insert("billing/p1".into());
         apply_action_outcome(
             ActionOutcome {
                 ok: true,
                 message: "Restored 2 stopped stream(s)".into(),
-                finished_restore_all: true,
+                finished_restores: ids,
                 ..Default::default()
             },
             &mut st,
             &mut pool,
             &tmux,
         );
-        assert!(st.restoring_streams.is_empty());
+        assert!(!st.restoring_streams.contains("billing/s1"));
+        assert!(!st.restoring_streams.contains("billing/s2"));
+        assert!(st.restoring_streams.contains("billing/p1"), "unrelated restore marker must stay intact");
         assert_eq!(st.focus, FocusTarget::Rail);
+    }
+
+    #[test]
+    fn move_tab_confirms_busy_and_gpu_conflict_before_dispatching_now_and_park_first() {
+        let mut st = sample_state();
+        let mut cfg = config::UserConfig::default();
+        cfg.harnesses.insert(
+            "local-gpu".into(),
+            config::HarnessConfig {
+                binary: Some("claude-local".into()),
+                claude_like: Some(true),
+                exclusive_slot: Some("gpu".into()),
+                ..Default::default()
+            },
+        );
+        config::apply_in_memory(cfg);
+
+        // Live GPU holder inside Desk + busy outside local-gpu tab.
+        st.fleet.streams.insert(
+            "acme/gpu-holder".into(),
+            make_stream("acme/gpu-holder", "acme", "gpu-holder", "local-gpu", "idle", false),
+        );
+        let mut outside = make_stream("tab-1234", "acme", "tab-1234", "local-gpu", "busy", false);
+        outside.in_desk = false;
+        st.fleet.streams.insert(outside.id.clone(), outside.clone());
+
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        st.modal = Some(ModalState::MoveTab(MoveTabForm::from_stream(&st, &outside)));
+
+        // First Enter requests confirmation without dispatching.
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        assert!(a_rx.try_recv().is_err());
+        assert!(matches!(
+            &st.modal,
+            Some(ModalState::MoveTab(f)) if f.confirm_force && f.park_holder_confirm.as_deref() == Some("acme/gpu-holder")
+        ));
+
+        // Second Enter dispatches MoveOutsideTab with now=true and park_first=Some("acme/gpu-holder").
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        match a_rx.try_recv().expect("second Enter should dispatch MoveOutsideTab") {
+            ActionCmd::MoveOutsideTab {
+                session_id,
+                now,
+                park_first,
+                ..
+            } => {
+                assert_eq!(session_id, "tab-1234");
+                assert!(now);
+                assert_eq!(park_first.as_deref(), Some("acme/gpu-holder"));
+            }
+            other => panic!("expected MoveOutsideTab, got {other:?}"),
+        }
+        config::apply_in_memory(config::UserConfig::default());
     }
 
     #[test]

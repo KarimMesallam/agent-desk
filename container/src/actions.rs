@@ -39,7 +39,9 @@ pub enum ActionCmd {
         park_first: Option<String>,
         open_target: OpenTarget,
     },
-    RestoreAllStopped,
+    RestoreAllStopped {
+        ids: Vec<String>,
+    },
     EndOutsideTab {
         session_id: String,
         now: bool,
@@ -48,6 +50,8 @@ pub enum ActionCmd {
         session_id: String,
         project: String,
         name: Option<String>,
+        now: bool,
+        park_first: Option<String>,
     },
     SwitchHarness {
         id: String,
@@ -116,7 +120,6 @@ pub struct ActionOutcome {
     pub detach_session: Option<String>,
     pub removed_stream: Option<String>,
     pub finished_restores: Vec<String>,
-    pub finished_restore_all: bool,
     pub usage: Option<UsageState>,
     pub saved_chats: Option<Vec<SavedChat>>,
 }
@@ -337,7 +340,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 },
             }
         }
-        ActionCmd::RestoreAllStopped => match run_desk(bin, &["restore".into()]) {
+        ActionCmd::RestoreAllStopped { ids } => match run_desk(bin, &["restore".into()]) {
             Ok(out) => {
                 let mut restored = 0usize;
                 let mut skipped = 0usize;
@@ -358,14 +361,14 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 ActionOutcome {
                     ok: true,
                     message: msg,
-                    finished_restore_all: true,
+                    finished_restores: ids,
                     ..Default::default()
                 }
             }
             Err(e) => ActionOutcome {
                 ok: false,
                 message: e,
-                finished_restore_all: true,
+                finished_restores: ids,
                 ..Default::default()
             },
         },
@@ -383,12 +386,22 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
             session_id,
             project,
             name,
+            now,
+            park_first,
         } => {
+            if let Some(holder) = &park_first
+                && let Err(e) = run_desk(bin, &["park".into(), holder.clone()])
+            {
+                return err_outcome(format!("could not park {holder}: {e}"));
+            }
             let mut args = vec!["move".into(), session_id, project];
             if let Some(n) = name
                 && !n.trim().is_empty()
             {
                 args.push(n.trim().to_string());
+            }
+            if now {
+                args.push("--now".into());
             }
             match run_desk(bin, &args) {
                 Ok(msg) => {
@@ -397,6 +410,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                         ok: true,
                         message: msg,
                         open_stream: new_id.map(|id| (id, OpenTarget::Focus)),
+                        detach_session: park_first,
                         ..Default::default()
                     }
                 }

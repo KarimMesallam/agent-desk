@@ -380,8 +380,13 @@ class InitAndUninstallSafety(unittest.TestCase):
             "INSERT INTO conversation_summaries VALUES ('resumed-conv-2', ?, '', 0)",
             (json.dumps([f"file://{self.root}"]),),
         )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('claimed-by-other', ?, '', 0)",
+            (json.dumps([f"file://{self.root}"]),),
+        )
         conn.commit()
         conn.close()
+        (agy_dir / "brain" / "claimed-by-other").mkdir(parents=True)
 
         env = {
             "DESK_HOME": str(self.state),

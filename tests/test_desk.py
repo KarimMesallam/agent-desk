@@ -3066,3 +3066,174 @@ class ContainerIntegration(unittest.TestCase):
         with mock.patch.object(desk, "tmux", side_effect=fake_tmux):
             screens = desk.capture_screens(["%13"])
         self.assertEqual(screens, {"%13": "Quick safety check"})
+
+    def test_unlisted_and_move_detect_custom_claude_like_harness_from_process_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            proj = root / "webapp"
+            state.mkdir()
+            proj.mkdir()
+            desk.write_json(
+                state / "config.json",
+                {
+                    "harnesses": {
+                        "local-gpu": {
+                            "binary": "claude-local",
+                            "claude_like": True,
+                            "exclusive_slot": "gpu",
+                            "health_url": "http://127.0.0.1:8081/health",
+                            "label": "Local GPU",
+                        }
+                    }
+                },
+            )
+            agents = {
+                "11111111-1111-1111-1111-111111111111": {
+                    "kind": "interactive",
+                    "status": "idle",
+                    "cwd": str(proj),
+                    "pid": 4242,
+                    "name": "gpu-tab",
+                },
+                "22222222-2222-2222-2222-222222222222": {
+                    "kind": "interactive",
+                    "status": "idle",
+                    "cwd": str(proj),
+                    "pid": 4343,
+                    "name": "cloud-tab",
+                },
+            }
+
+            def fake_env(pid):
+                if pid == 4242:
+                    return {"ANTHROPIC_BASE_URL": "http://localhost:8081"}
+                return {}
+
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "is_alive", return_value=True),
+                mock.patch.object(desk, "panes_by_tty", return_value={}),
+                mock.patch.object(desk, "transcript_of", return_value=None),
+                mock.patch.object(desk, "process_env", side_effect=fake_env, create=True),
+            ):
+                rows = desk.unlisted({}, agents, {"webapp": str(proj)})
+            by_name = {r["name"]: r["agent"] for r in rows}
+            self.assertEqual(by_name, {"gpu-tab": "local-gpu", "cloud-tab": "claude"})
+
+            # Moving an outside custom-harness tab into Desk preserves its detected harness!
+            desk.write_json(state / "projects.json", {"webapp": str(proj)})
+            adopted: list[tuple[str, str]] = []
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "outside_desk", return_value=("11111111-1111-1111-1111-111111111111", agents["11111111-1111-1111-1111-111111111111"])),
+                mock.patch.object(desk, "has_conversation", return_value=True),
+                mock.patch.object(desk, "open_sessions", return_value={}),
+                mock.patch.object(desk, "process_env", side_effect=fake_env),
+                mock.patch.object(desk, "still_running", return_value=False),
+                mock.patch.object(os, "kill"),
+                mock.patch.object(desk, "adopt", side_effect=lambda key, sid, _f, _p, _r, agent="claude": adopted.append((key, agent))),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(desk.main(["move", "gpu-tab", "webapp", "gpu-stream"]), 0)
+            self.assertEqual(adopted, [("webapp/gpu-stream", "local-gpu")])
+
+    def test_claude_busy_with_completed_turn_in_transcript_is_idle_and_movable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "webapp"
+            proj.mkdir()
+            tr = root / "session.jsonl"
+            tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "assistant", "timestamp": "2026-12-05T10:00:00Z", "message": {"stop_reason": "end_turn"}}),
+                        json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": "2026-12-05T10:00:01Z"}),
+                        json.dumps({"type": "bridge-session"}),
+                    ]
+                )
+                + "\n"
+            )
+            agents = {
+                "aaaa1111-1111-1111-1111-111111111111": {
+                    "kind": "interactive",
+                    "status": "busy",
+                    "cwd": str(proj),
+                    "pid": 5151,
+                    "name": "bg-server-tab",
+                }
+            }
+            with (
+                mock.patch.object(desk, "is_alive", return_value=True),
+                mock.patch.object(desk, "panes_by_tty", return_value={}),
+                mock.patch.object(desk, "transcript_of", return_value=str(tr)),
+                mock.patch.object(desk, "process_env", return_value={}),
+            ):
+                rows = desk.unlisted({}, agents, {"webapp": str(proj)})
+            self.assertEqual(rows[0]["state"], "idle")
+
+    def test_restore_does_not_kill_exited_pane_when_local_server_offline_and_persists_aoe_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "webapp"
+            state = root / "state"
+            proj.mkdir()
+            state.mkdir()
+            desk.write_json(
+                state / "config.json",
+                {
+                    "harnesses": {
+                        "local-gpu": {
+                            "binary": "claude-local",
+                            "claude_like": True,
+                            "exclusive_slot": "gpu",
+                            "health_url": "http://127.0.0.1:8081/health",
+                        }
+                    }
+                },
+            )
+            desk.write_json(
+                state / "streams.json",
+                {
+                    "webapp/gpu": {
+                        "id": "webapp/gpu",
+                        "project": "webapp",
+                        "stream": "gpu",
+                        "dir": str(proj),
+                        "parked": False,
+                        "history": [desk.segment("local-gpu", "11111111-1111-1111-1111-111111111111")],
+                    },
+                    "webapp/aoe-s": {
+                        "id": "webapp/aoe-s",
+                        "project": "webapp",
+                        "stream": "aoe-s",
+                        "dir": str(proj),
+                        "runner": "aoe",
+                        "parked": False,
+                        "history": [desk.segment("claude", "22222222-2222-2222-2222-222222222222")],
+                    },
+                },
+            )
+            killed: list[str] = []
+            shell_name = Path(os.environ.get("SHELL") or "/bin/sh").name
+
+            def fake_start(entry, resume, **kw):
+                if entry.get("runner") == "aoe":
+                    entry["aoe"] = "aoe-new-id-99"
+
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(
+                    desk,
+                    "open_sessions",
+                    return_value={"webapp/gpu": {"attached": False, "command": shell_name, "pane": "%5"}},
+                ),
+                mock.patch.object(desk, "probe_harness_health", return_value={"online": False}),
+                mock.patch.object(desk, "kill_session_tree", side_effect=killed.append),
+                mock.patch.object(desk, "start", side_effect=fake_start),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(desk.main(["restore"]), 0)
+            self.assertEqual(killed, [], "exited GPU session must not be killed when skipped offline")
+            saved = desk.read_json(state / "streams.json")
+            self.assertEqual(saved["webapp/aoe-s"].get("aoe"), "aoe-new-id-99")

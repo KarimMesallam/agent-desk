@@ -727,22 +727,43 @@ fn render_close(frame: &mut Frame, area: Rect, c: &ClosePrompt) {
 }
 
 fn render_move_tab(frame: &mut Frame, area: Rect, f: &MoveTabForm) {
-    let rect = centered(area, 66, 11);
+    let has_warn = f.confirm_force || f.park_holder_confirm.is_some();
+    let rect = centered(area, 74, if has_warn { 14 } else { 11 });
     frame.render_widget(Clear, rect);
     let block = modal_block("Move Outside Tab into Desk");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(""),
-        Line::from(Span::styled(format!(" Session: {}", f.heading), Style::default().fg(theme::QUIET))),
+        Line::from(Span::styled(
+            format!(" Session: {} [{}]", f.heading, f.agent),
+            Style::default().fg(theme::QUIET),
+        )),
         Line::from(""),
         field_line("Project", f.selected_project().to_string(), f.field == 0, "←/→ cycle"),
         field_line("Name", f.name.clone(), f.field == 1, "(blank: derive from title)"),
-        Line::from(""),
-        Line::from(Span::styled(" Enter: move · Esc: cancel", Style::default().fg(theme::MUTED))),
     ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    if let Some(holder) = &f.park_holder_confirm {
+        let extra = if f.is_busy { " & force move (--now)" } else { " & move" };
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" ⚠ Local GPU held by {holder}. Press Enter again to park {holder}{extra}."),
+            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+        )));
+    } else if f.confirm_force {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " ⚠ Tab reports busy (may have a background command). Press Enter again to force move (--now).",
+            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " Enter: move · Esc: cancel",
+        Style::default().fg(theme::MUTED),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm) {

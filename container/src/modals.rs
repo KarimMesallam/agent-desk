@@ -278,10 +278,15 @@ impl ClosePrompt {
 pub struct MoveTabForm {
     pub session_id: String,
     pub heading: String,
+    pub agent: String,
+    pub is_busy: bool,
     pub projects: Vec<String>,
     pub project_idx: usize,
     pub name: String,
     pub field: usize, // 0=project, 1=name
+    /// Set on first Enter when tab reports busy or another stream holds the local GPU slot.
+    pub confirm_force: bool,
+    pub park_holder_confirm: Option<String>,
 }
 
 impl MoveTabForm {
@@ -294,10 +299,14 @@ impl MoveTabForm {
         Self {
             session_id: s.id.clone(),
             heading: s.heading().to_string(),
+            agent: s.agent.clone(),
+            is_busy: s.normalized_label() == "Working",
             projects,
             project_idx,
             name: String::new(),
             field: 1,
+            confirm_force: false,
+            park_holder_confirm: None,
         }
     }
 
@@ -306,6 +315,23 @@ impl MoveTabForm {
             .get(self.project_idx)
             .map(String::as_str)
             .unwrap_or("")
+    }
+
+    pub fn gpu_conflict<'a>(&self, state: &'a AppState) -> Option<&'a str> {
+        if !state.fleet.harness_is_gpu_slot(&self.agent) {
+            return None;
+        }
+        state
+            .fleet
+            .streams
+            .values()
+            .find(|s| {
+                s.in_desk
+                    && s.is_open_live()
+                    && state.fleet.harness_is_gpu_slot(&s.agent)
+                    && s.id != self.session_id
+            })
+            .map(|s| s.id.as_str())
     }
 }
 
@@ -701,9 +727,9 @@ impl ResumeChatForm {
         let Some(chat) = self.selected_chat().cloned() else {
             return Err("No matching saved chat selected.".into());
         };
-        if chat.live && chat.agent == "claude" {
+        if chat.live && !matches!(chat.agent.as_str(), "agy" | "codex") {
             return Err(
-                "That Claude chat is still open in a terminal — close it there or Move it from the rail."
+                "That session is still open in a terminal — close it there or Move it from the rail."
                     .into(),
             );
         }
@@ -1017,10 +1043,14 @@ impl SettingsForm {
                 if expanded.is_empty() || !std::path::Path::new(&expanded).is_dir() {
                     return Err(format!("Folder does not exist: {expanded}"));
                 }
-                let mut map: BTreeMap<String, String> = self.projects.iter().cloned().collect();
-                map.insert(name.clone(), expanded.clone());
-                self.persist_projects_map(&map, &format!("Updated {name} folder"))?;
-                self.projects[r].1 = expanded;
+                let updated = self.mutate_projects(
+                    &format!("Updated {name} folder"),
+                    |map| {
+                        map.insert(name.clone(), expanded.clone());
+                        Ok(())
+                    },
+                )?;
+                self.sync_projects_from_map(&updated, Some(&name));
                 Ok(true)
             }
             _ => Ok(false),
@@ -1072,30 +1102,50 @@ impl SettingsForm {
             self.status_msg = Some((format!("✕ {msg}"), true));
             return Err(msg);
         }
-        let mut map: BTreeMap<String, String> = self.projects.iter().cloned().collect();
-        map.remove(&name);
-        self.persist_projects_map(&map, &format!("Removed project '{name}'"))?;
-        self.projects.remove(self.row);
+        let updated = self.mutate_projects(
+            &format!("Removed project '{name}'"),
+            |map| {
+                map.remove(&name);
+                Ok(())
+            },
+        )?;
+        self.sync_projects_from_map(&updated, None);
         if self.row >= self.projects.len() && self.row > 0 {
             self.row -= 1;
         }
         Ok(name)
     }
 
-    fn persist_projects_map(
+    fn mutate_projects<F>(
         &mut self,
-        map: &BTreeMap<String, String>,
         ok_msg: &str,
-    ) -> Result<(), String> {
-        match config::save_projects_map(map) {
-            Ok(_) => {
+        mutator: F,
+    ) -> Result<BTreeMap<String, String>, String>
+    where
+        F: FnOnce(&mut BTreeMap<String, String>) -> Result<(), String>,
+    {
+        match config::mutate_projects_and_save(mutator) {
+            Ok(fresh) => {
                 self.status_msg = Some((format!("✓ {ok_msg}"), false));
-                Ok(())
+                Ok(fresh)
             }
             Err(e) => {
                 self.status_msg = Some((format!("✕ {e}"), true));
                 Err(e)
             }
+        }
+    }
+
+    fn sync_projects_from_map(
+        &mut self,
+        map: &BTreeMap<String, String>,
+        select_name: Option<&str>,
+    ) {
+        self.projects = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        if let Some(target) = select_name
+            && let Some(idx) = self.projects.iter().position(|(k, _)| k == target)
+        {
+            self.row = idx;
         }
     }
 }

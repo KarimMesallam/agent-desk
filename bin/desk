@@ -655,8 +655,7 @@ def remember_conversation(registry: dict, entry: dict, wait: float = 0) -> str |
                 def _pin(disk: dict, _sid: str = sid, _found: str = found) -> bool:
                     disk_entry = disk.get(_sid)
                     if not disk_entry:
-                        disk[_sid] = entry
-                        return True
+                        return False
                     if conversation_of(disk_entry) is None:
                         current(disk_entry)["conversation"] = _found
                         return True
@@ -792,6 +791,53 @@ def busy_on_screen(harness: str, screen: str) -> bool:
     return harness == "agy" and bool(AGY_WORKING.search(foot))
 
 
+def _claude_turn_finished(session_id: str | None) -> bool:
+    """True when a Claude transcript's last timestamped record marks a completed turn (`turn_duration` /
+    `stop_hook_summary`) at least 2 s ago. Claude Code keeps reporting `status: busy` while a background
+    command (like a dev server) is alive even after the agent's turn has ended."""
+    if not session_id:
+        return False
+    transcript = transcript_of(session_id)
+    if not transcript:
+        return False
+    try:
+        with open(transcript, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 16 * 1024))
+            tail = fh.read().decode(errors="replace")
+    except OSError:
+        return False
+    for line in reversed(tail.splitlines()):
+        if not line.startswith("{"):
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        ts = rec.get("timestamp")
+        if not isinstance(ts, str) or not ts:
+            continue
+        if rec.get("type") == "system" and rec.get("subtype") in (
+            "turn_duration",
+            "stop_hook_summary",
+            "away_summary",
+        ):
+            try:
+                return (time.time() - epoch(ts)) >= 2.0
+            except ValueError:
+                return False
+        return False
+    return False
+
+
+def _claude_effective_status(session_id: str | None, seen: dict) -> str:
+    raw = seen.get("status") or seen.get("state") or "open"
+    if raw == "busy" and _claude_turn_finished(session_id):
+        return "idle"
+    return raw
+
+
 def state_of(
     entry: dict, open_sessions: dict[str, dict], agents: dict[str, dict]
 ) -> tuple[str, str]:
@@ -827,7 +873,7 @@ def state_of(
     waiting = seen.get("waitingFor")
     if waiting:
         return (f"needs you: {waiting}", attached)
-    return (seen.get("status") or seen.get("state") or "open", attached)
+    return (_claude_effective_status(conversation_of(entry), seen), attached)
 
 
 def follow_clears(
@@ -1817,7 +1863,14 @@ def cmd_move(args: argparse.Namespace) -> None:
     key, projects, registry = adoptable(args.project, stream)
     if not has_conversation(session_id):
         raise Refused(f"no saved conversation {session_id}")
-    if row.get("status") == "busy" and not args.now:
+    detected_agent = detect_claude_harness(row.get("pid"))
+    if detected_agent in gpu_slot_harnesses():
+        holder = local_slot_holder(registry, open_sessions())
+        if holder:
+            raise Refused(
+                f"the local GPU slot is exclusive and {holder} is using it: desk park {holder} first"
+            )
+    if _claude_effective_status(session_id, row) == "busy" and not args.now:
         raise Refused(
             f"{name} is working: wait for it, or desk move {args.session} {args.project} {stream} --now"
         )
@@ -1827,9 +1880,9 @@ def cmd_move(args: argparse.Namespace) -> None:
         time.sleep(0.1)
     if still_running(row["pid"]):
         raise Refused(f"{name} did not stop: close it in its terminal, then desk adopt")
-    adopt(key, session_id, None, projects, registry)
+    adopt(key, session_id, None, projects, registry, agent=detected_agent)
     print(
-        f"{key} is running with its conversation, moved from its terminal. Open it with: desk attach {key}"
+        f"{key} is running ({detected_agent}) with its conversation, moved from its terminal. Open it with: desk attach {key}"
     )
 
 
@@ -1843,6 +1896,64 @@ def project_of(folder: str, projects: dict[str, str]) -> str:
     return max(holding, key=lambda name: len(projects[name]), default="other")
 
 
+def process_env(pid: int | None) -> dict[str, str]:
+    """Read a live process's environment from `/proc/<pid>/environ` on Linux (empty dict when unavailable)."""
+    if not pid:
+        return {}
+    path = Path(f"/proc/{pid}/environ")
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return {}
+    env: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        if b"=" not in item:
+            continue
+        k, v = item.split(b"=", 1)
+        env[k.decode(errors="replace")] = v.decode(errors="replace")
+    return env
+
+
+def _url_origin(url: str | None) -> tuple[str, str] | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    parsed = urllib.parse.urlparse(url.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    if host in ("localhost", "::1"):
+        host = "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    return (parsed.scheme.lower(), f"{host}:{port}")
+
+
+def detect_claude_harness(
+    pid: int | None, harnesses: dict[str, dict] | None = None
+) -> str:
+    """Identify whether a live Claude Code process is running under a configured custom `claude_like`
+    harness (e.g. local GPU endpoint via `ANTHROPIC_BASE_URL` matching `health_url`, or `DESK_HARNESS`)."""
+    spec_map = harnesses if harnesses is not None else configured_harnesses()
+    custom = {
+        name: spec
+        for name, spec in spec_map.items()
+        if name != "claude" and spec.get("claude_like")
+    }
+    if not custom or not pid:
+        return "claude"
+    env = process_env(pid)
+    if not env:
+        return "claude"
+    explicit = env.get("DESK_HARNESS", "").strip()
+    if explicit and explicit in custom:
+        return explicit
+    base_origin = _url_origin(env.get("ANTHROPIC_BASE_URL"))
+    if base_origin:
+        for name, spec in sorted(custom.items()):
+            if _url_origin(spec.get("health_url")) == base_origin:
+                return name
+    return "claude"
+
+
 def unlisted(
     registry: dict, agents: dict[str, dict], projects: dict[str, str]
 ) -> list[dict]:
@@ -1851,6 +1962,7 @@ def unlisted(
         s.get("conversation") for entry in registry.values() for s in entry["history"]
     }
     panes = panes_by_tty()
+    harnesses = configured_harnesses()
     rows = []
     # A demo or test Desk can keep to Claude sessions under one folder (claude agents lists the whole machine).
     under = os.environ.get("DESK_TABS_UNDER")
@@ -1874,10 +1986,10 @@ def unlisted(
                 "id": session_id,
                 "project": project,
                 "name": seen.get("name") or session_id[:8],
-                "agent": "claude",
+                "agent": detect_claude_harness(seen.get("pid"), harnesses),
                 "state": f"needs you: {waiting}"
                 if waiting
-                else seen.get("status") or "open",
+                else _claude_effective_status(session_id, seen),
                 "attached": "",
                 "dir": folder,
                 "in_desk": False,
@@ -2155,9 +2267,10 @@ def list_saved_chats(
             if conv:
                 claimed[str(conv)] = key
 
-    live_claude_ids = {
-        sid for sid, seen in claude_agents().items() if is_alive(seen)
+    live_claude_map = {
+        sid: seen for sid, seen in claude_agents().items() if is_alive(seen)
     }
+    harnesses = configured_harnesses()
 
     chats: list[dict] = []
     seen_ids: set[str] = set()
@@ -2218,17 +2331,23 @@ def list_saved_chats(
                     continue
                 display_title = title or preview or cid[:8]
                 seen_ids.add(cid)
+                live_seen = live_claude_map.get(cid)
+                detected_agent = (
+                    detect_claude_harness(live_seen.get("pid"), harnesses)
+                    if live_seen
+                    else "claude"
+                )
                 chats.append(
                     {
                         "id": cid,
-                        "agent": "claude",
+                        "agent": detected_agent,
                         "project": proj,
                         "dir": folder,
                         "title": display_title,
                         "preview": preview,
                         "updated_at": int(mtime),
                         "in_stream": claimed.get(cid),
-                        "live": cid in live_claude_ids,
+                        "live": live_seen is not None,
                         "suggested_name": unique_stream_name(
                             proj, display_title, cid, registry
                         ),
@@ -3448,10 +3567,10 @@ def cmd_restore(args: argparse.Namespace) -> None:
     health_cache: dict[str, bool] = {}
     for entry in chosen:
         name = session_name(entry, sessions)
+        exited_session: str | None = None
         if name in sessions:
             if runner_of(entry) == "tmux" and agent_exited(sessions[name]):
-                kill_session_tree(name)
-                sessions.pop(name, None)
+                exited_session = name
             else:
                 print(f"{entry['id']} is already open")
                 continue
@@ -3479,6 +3598,9 @@ def cmd_restore(args: argparse.Namespace) -> None:
                     raise Refused(msg)
                 print(f"{entry['id']} not restored: {msg}")
                 continue
+        if exited_session:
+            kill_session_tree(exited_session)
+            sessions.pop(exited_session, None)
         conversation = remember_conversation(registry, entry)
         resume = (
             bool(entry.get("aoe"))
@@ -3497,8 +3619,14 @@ def cmd_restore(args: argparse.Namespace) -> None:
         current(entry).pop("reading", None)
         sid = entry["id"]
         saved_conv = conversation_of(entry)
+        saved_aoe = entry.get("aoe")
 
-        def _mark_restored(disk: dict, _sid: str = sid, _conv: str | None = saved_conv) -> bool:
+        def _mark_restored(
+            disk: dict,
+            _sid: str = sid,
+            _conv: str | None = saved_conv,
+            _aoe: str | None = saved_aoe,
+        ) -> bool:
             d_entry = disk.get(_sid)
             if not d_entry:
                 return False
@@ -3506,6 +3634,8 @@ def cmd_restore(args: argparse.Namespace) -> None:
             current(d_entry).pop("reading", None)
             if _conv and conversation_of(d_entry) != _conv:
                 current(d_entry)["conversation"] = _conv
+            if _aoe is not None:
+                d_entry["aoe"] = _aoe
             return True
 
         update_registry(_mark_restored)

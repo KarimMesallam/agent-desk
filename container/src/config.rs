@@ -441,13 +441,27 @@ where
     }
 }
 
-/// Atomically write the project map (`name -> dir`) to `projects.json`.
-pub fn save_projects_map(projects: &BTreeMap<String, String>) -> Result<Option<PathBuf>, String> {
+/// Read-modify-write `projects.json` against the latest file on disk so concurrent `desk project`
+/// changes are preserved and a malformed `projects.json` is never overwritten.
+pub fn mutate_projects_and_save<F>(mutator: F) -> Result<BTreeMap<String, String>, String>
+where
+    F: FnOnce(&mut BTreeMap<String, String>) -> Result<(), String>,
+{
     let Some(path) = projects_target_file() else {
-        return Ok(None);
+        let mut map = BTreeMap::new();
+        mutator(&mut map)?;
+        return Ok(map);
     };
-    write_json_atomic(&path, projects)?;
-    Ok(Some(path))
+    let mut map: BTreeMap<String, String> = match std::fs::read_to_string(&path) {
+        Ok(raw) if raw.trim().is_empty() => BTreeMap::new(),
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid projects.json (fix syntax before saving): {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
+    };
+    mutator(&mut map)?;
+    write_json_atomic(&path, &map)?;
+    Ok(map)
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -1025,15 +1039,43 @@ mod tests {
             0o600
         );
 
-        // projects.json round-trip
+        // projects.json read-modify-write: preserves external edits and refuses malformed JSON.
         let proj_path = dir.join("projects.json");
         set_test_projects_path(Some(proj_path.clone()));
-        let mut map = BTreeMap::new();
-        map.insert("acme".into(), "/tmp/acme".into());
-        save_projects_map(&map).unwrap();
+        let saved = mutate_projects_and_save(|m| {
+            m.insert("acme".into(), "/tmp/acme".into());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved.get("acme").map(String::as_str), Some("/tmp/acme"));
+
+        // External CLI edit adds a second project while desk-ui is open.
+        std::fs::write(
+            &proj_path,
+            "{\n  \"acme\": \"/tmp/acme\",\n  \"beta\": \"/tmp/beta\"\n}\n",
+        )
+        .unwrap();
+        let merged = mutate_projects_and_save(|m| {
+            m.insert("acme".into(), "/tmp/acme-v2".into());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(merged.get("acme").map(String::as_str), Some("/tmp/acme-v2"));
+        assert_eq!(merged.get("beta").map(String::as_str), Some("/tmp/beta"));
         let disk_projects: BTreeMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(&proj_path).unwrap()).unwrap();
-        assert_eq!(disk_projects, map);
+        assert_eq!(disk_projects, merged);
+
+        // Malformed projects.json must never be overwritten.
+        let broken_projects = "{\n  \"acme\": \"/tmp/acme\",\n}\n";
+        std::fs::write(&proj_path, broken_projects).unwrap();
+        let err = mutate_projects_and_save(|m| {
+            m.remove("acme");
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("Invalid projects.json"), "unexpected err: {err}");
+        assert_eq!(std::fs::read_to_string(&proj_path).unwrap(), broken_projects);
 
         set_test_config_path(None);
         set_test_projects_path(None);
