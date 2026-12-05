@@ -124,6 +124,30 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 spans.push(Span::styled(" · clean", Style::default().fg(theme::MUTED)));
             }
             lines.push(Line::from(spans));
+
+            let md_docs: Vec<(&str, &str)> = git
+                .files
+                .iter()
+                .filter(|f| {
+                    let low = f.path.to_ascii_lowercase();
+                    low.ends_with(".md") || low.ends_with(".markdown")
+                })
+                .take(6)
+                .map(|f| (f.xy.as_str(), f.path.as_str()))
+                .collect();
+            if !md_docs.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "CHANGED DOCS (click to open)",
+                    Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
+                )));
+                for (st, p) in md_docs {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{:<2} ", st.trim()), Style::default().fg(theme::AMBER)),
+                        Span::styled(p.to_string(), Style::default().fg(theme::TEXT)),
+                    ]));
+                }
+            }
         }
 
         if let Some(limit) = &s.limit {

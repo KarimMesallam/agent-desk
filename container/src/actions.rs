@@ -6,7 +6,7 @@ use std::thread;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::desk_api;
-use crate::model::UsageState;
+use crate::model::{SavedChat, UsageState};
 
 #[derive(Debug, Clone)]
 pub enum ActionCmd {
@@ -83,6 +83,17 @@ pub enum ActionCmd {
     RefreshUsage {
         force_refresh: bool,
     },
+    /// Load saved past chats (`desk chats --json --limit 120`) for the Resume Chat modal.
+    LoadSavedChats,
+    /// Resume a saved chat into a new Desk stream (`desk adopt`).
+    AdoptChat {
+        session_id: String,
+        project: String,
+        stream: String,
+        agent: String,
+        dir: Option<String>,
+        park_first: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +103,7 @@ pub enum OpenTarget {
     Background,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ActionOutcome {
     pub ok: bool,
     pub message: String,
@@ -100,6 +111,7 @@ pub struct ActionOutcome {
     pub renamed: Option<(String, String)>,
     pub detach_session: Option<String>,
     pub usage: Option<UsageState>,
+    pub saved_chats: Option<Vec<SavedChat>>,
 }
 
 pub fn desk_bin() -> String {
@@ -218,6 +230,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                     renamed: None,
                     detach_session: park_first,
                     usage: None,
+                    saved_chats: None,
                 },
                 Err(e) => err_outcome(e),
             }
@@ -252,6 +265,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                     renamed: Some((old_id, new_id)),
                     detach_session: None,
                     usage: None,
+                    saved_chats: None,
                 },
                 Err(e) => err_outcome(e),
             }
@@ -264,6 +278,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 renamed: None,
                 detach_session: Some(id),
                 usage: None,
+                saved_chats: None,
             },
             Err(e) => err_outcome(e),
         },
@@ -280,6 +295,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                     renamed: None,
                     detach_session: Some(id),
                     usage: None,
+                    saved_chats: None,
                 },
                 Err(e) => err_outcome(e),
             }
@@ -301,6 +317,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                     renamed: None,
                     detach_session: park_first,
                     usage: None,
+                    saved_chats: None,
                 },
                 Err(e) => err_outcome(e),
             }
@@ -336,6 +353,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                         renamed: None,
                         detach_session: None,
                         usage: None,
+                        saved_chats: None,
                     }
                 }
                 Err(e) => err_outcome(e),
@@ -378,6 +396,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                     renamed: None,
                     detach_session: Some(id),
                     usage: None,
+                    saved_chats: None,
                 },
                 Err(e) => err_outcome(e),
             }
@@ -454,16 +473,68 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 renamed: None,
                 detach_session: None,
                 usage: Some(usage),
+                saved_chats: None,
             },
             Err(e) => err_outcome(format!("Usage refresh failed: {e}")),
         },
+        ActionCmd::LoadSavedChats => {
+            match run_desk(bin, &["chats".into(), "--json".into(), "--limit".into(), "120".into()]) {
+                Ok(raw) => match serde_json::from_str::<Vec<SavedChat>>(&raw) {
+                    Ok(chats) => ActionOutcome {
+                        ok: true,
+                        saved_chats: Some(chats),
+                        ..Default::default()
+                    },
+                    Err(e) => err_outcome(format!("Invalid saved chats JSON: {e}")),
+                },
+                Err(e) => err_outcome(format!("Could not list saved chats: {e}")),
+            }
+        }
+        ActionCmd::AdoptChat {
+            session_id,
+            project,
+            stream,
+            agent,
+            dir,
+            park_first,
+        } => {
+            if let Some(holder) = &park_first
+                && let Err(e) = run_desk(bin, &["park".into(), holder.clone()])
+            {
+                return err_outcome(format!("could not park {holder}: {e}"));
+            }
+            let full_id = format!("{project}/{stream}");
+            let mut args = vec![
+                "adopt".into(),
+                session_id,
+                project,
+                stream,
+                "--agent".into(),
+                agent,
+            ];
+            if let Some(d) = dir
+                && !d.trim().is_empty()
+            {
+                args.push("--dir".into());
+                args.push(d);
+            }
+            match run_desk(bin, &args) {
+                Ok(_) => ActionOutcome {
+                    ok: true,
+                    message: match &park_first {
+                        Some(h) => format!("Parked {h} & resumed {full_id}"),
+                        None => format!("Resumed {full_id}"),
+                    },
+                    open_stream: Some((full_id, OpenTarget::Focus)),
+                    detach_session: park_first,
+                    ..Default::default()
+                },
+                Err(e) => err_outcome(e),
+            }
+        }
         ActionCmd::MarkSeen(_) | ActionCmd::ConsumeShellRequest(_) => ActionOutcome {
             ok: true,
-            message: String::new(),
-            open_stream: None,
-            renamed: None,
-            detach_session: None,
-            usage: None,
+            ..Default::default()
         },
     }
 }
@@ -472,10 +543,7 @@ fn ok_outcome(msg: String) -> ActionOutcome {
     ActionOutcome {
         ok: true,
         message: msg,
-        open_stream: None,
-        renamed: None,
-        detach_session: None,
-        usage: None,
+        ..Default::default()
     }
 }
 
@@ -483,10 +551,7 @@ fn err_outcome(msg: String) -> ActionOutcome {
     ActionOutcome {
         ok: false,
         message: msg,
-        open_stream: None,
-        renamed: None,
-        detach_session: None,
-        usage: None,
+        ..Default::default()
     }
 }
 

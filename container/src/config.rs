@@ -161,6 +161,13 @@ impl UserConfig {
             == Some("gpu")
     }
 
+    pub fn harness_is_claude_like(&self, agent: &str) -> bool {
+        self.harnesses
+            .get(agent)
+            .and_then(|c| c.claude_like)
+            == Some(true)
+    }
+
     pub fn gpu_harnesses(&self) -> Vec<(String, String)> {
         let mut rows: Vec<(String, String)> = self
             .harnesses
@@ -248,6 +255,10 @@ pub fn harness_native_bidi(agent: &str) -> bool {
 
 pub fn harness_is_gpu_slot(agent: &str) -> bool {
     user_config().harness_is_gpu_slot(agent)
+}
+
+pub fn harness_is_claude_like(agent: &str) -> bool {
+    user_config().harness_is_claude_like(agent)
 }
 
 pub fn gpu_harnesses() -> Vec<(String, String)> {

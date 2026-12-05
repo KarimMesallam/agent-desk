@@ -51,7 +51,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
     }
 
     let mut osc8_links = Vec::new();
-    let mut link_panes: Vec<Rect> = Vec::new();
+    let mut link_panes: Vec<(Rect, Option<String>)> = Vec::new();
     let mut skip_bidi_rects: Vec<Rect> = Vec::new();
 
     // Skim preview activates ONLY when Rail and Stage are visible side-by-side (never on mobile/narrow).
@@ -79,11 +79,20 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
         });
         osc8_links.extend(stage::render_companion_shell(frame, shell_area, state, pty_pool));
         if shell_area.width > 2 && shell_area.height > 2 {
-            link_panes.push(Rect::new(
-                shell_area.x + 1,
-                shell_area.y + 1,
-                shell_area.width - 2,
-                shell_area.height - 2,
+            let shell_key = state.active_shell_key();
+            let shell_dir = state
+                .shell_cwd_overrides
+                .get(&shell_key)
+                .cloned()
+                .or_else(|| state.active_stream().and_then(|s| s.dir.clone()));
+            link_panes.push((
+                Rect::new(
+                    shell_area.x + 1,
+                    shell_area.y + 1,
+                    shell_area.width - 2,
+                    shell_area.height - 2,
+                ),
+                shell_dir,
             ));
         }
     }
@@ -91,11 +100,15 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
     if let Some(insp_area) = areas.inspector {
         inspector::render(frame, insp_area, state);
         if insp_area.width > 2 && insp_area.height > 3 {
-            link_panes.push(Rect::new(
-                insp_area.x + 1,
-                insp_area.y + 2,
-                insp_area.width - 2,
-                insp_area.height - 3,
+            let insp_dir = state.active_stream().and_then(|s| s.dir.clone());
+            link_panes.push((
+                Rect::new(
+                    insp_area.x + 1,
+                    insp_area.y + 2,
+                    insp_area.width - 2,
+                    insp_area.height - 3,
+                ),
+                insp_dir,
             ));
         }
     }
@@ -130,9 +143,15 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
     }
     crate::bidi::reorder_buffer_except(frame.buffer_mut(), &skip_bidi_rects);
 
-    // Auto-detect & underline clickable URLs on the final visual buffer (only when no modal covers panes).
+    // Auto-detect & underline clickable URLs and existing .md file paths on the final visual
+    // buffer (only when no modal covers panes).
     if state.modal.is_none() {
-        state.link_hits = links::detect_and_style_links(frame.buffer_mut(), &link_panes, osc8_links);
+        let pane_rects: Vec<Rect> = link_panes.iter().map(|(r, _)| *r).collect();
+        let mut hits =
+            links::detect_and_style_links(frame.buffer_mut(), &pane_rects, osc8_links);
+        let md_hits = links::detect_and_style_md_links(frame.buffer_mut(), &link_panes, &hits);
+        hits.extend(md_hits);
+        state.link_hits = hits;
     }
     if let Some(drag) = state.resize_drag {
         highlight_resize_border(frame.buffer_mut(), &areas, drag);

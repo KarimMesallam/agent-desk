@@ -14,7 +14,7 @@ use crate::{theme, vt_render};
 pub struct StageRenderOut {
     pub osc8_links: Vec<LinkHit>,
     pub skip_bidi_rects: Vec<Rect>,
-    pub link_panes: Vec<Rect>,
+    pub link_panes: Vec<(Rect, Option<String>)>,
     /// Inner pane rect of a skimmed (non-active) Rail preview so `ui/mod.rs` paints the grey veil.
     pub skim_rect: Option<Rect>,
     /// Read-only live capture target when skimming a running stream that isn't already warm in `PtyPool`.
@@ -213,7 +213,7 @@ pub fn render(
         if is_skim_slot {
             out.skim_rect = Some(inner);
         } else {
-            out.link_panes.push(inner);
+            out.link_panes.push((inner, stream.dir.clone()));
         }
         if stream.is_open_live() && crate::bidi::harness_handles_bidi_natively(&stream.agent) {
             out.skip_bidi_rects.push(inner);

@@ -41,7 +41,7 @@ use crate::git::{GitQuery, GitSnapshot, spawn_git_worker};
 use crate::layout::{ShellAreas, wall_grid};
 use crate::modals::{
     ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
-    PaletteAction, PaletteState, RUNNERS, RenameForm, SwitchForm,
+    PaletteAction, PaletteState, RUNNERS, RenameForm, ResumeChatForm, SwitchForm,
 };
 use crate::model::{
     AppState, ClickTarget, FocusTarget, InspectorTab, RailRow, ResizeDrag, StreamInfo,
@@ -358,6 +358,20 @@ fn apply_action_outcome(
     pty_pool: &mut PtyPool,
     tmux: &TmuxClient,
 ) {
+    if let Some(chats) = outcome.saved_chats {
+        if let Some(ModalState::ResumeChat(form)) = &mut state.modal {
+            form.set_chats(chats);
+        }
+        return;
+    }
+    if !outcome.ok
+        && outcome.message.starts_with("Could not list saved chats:")
+        && let Some(ModalState::ResumeChat(form)) = &mut state.modal
+    {
+        form.loading = false;
+        form.error = Some(outcome.message);
+        return;
+    }
     let hovered_rail_row = if state.focus == FocusTarget::Rail {
         state.rail_row_at(state.rail_cursor)
     } else {
@@ -955,6 +969,21 @@ fn paste_into_modal(modal: &mut ModalState, text: &str) {
             }
             _ => {}
         },
+        ModalState::ResumeChat(f) => match f.field {
+            0 => {
+                f.query.push_str(text);
+                f.cursor = 0;
+                f.scroll = 0;
+                f.sync_selection(false);
+                f.error = None;
+            }
+            1 => {
+                f.stream_name.push_str(text);
+                f.custom_name_edited = true;
+                f.error = None;
+            }
+            _ => {}
+        },
         ModalState::Rename(f) => f.new_name.push_str(text),
         ModalState::MoveTab(f) if f.field == 1 => f.name.push_str(text),
         ModalState::SwitchHarness(f) if f.field == 1 => f.note.push_str(text),
@@ -1073,6 +1102,9 @@ fn handle_key(
             KeyCode::Char('P') => {
                 state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
             }
+            KeyCode::Char('o') => {
+                open_resume_chat_modal(state, workers, None);
+            }
             KeyCode::Char('u') => {
                 open_usage_modal(state, workers);
             }
@@ -1134,6 +1166,10 @@ fn handle_key(
             }
             KeyCode::Char('N') => {
                 state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
+                return;
+            }
+            KeyCode::Char('o') => {
+                open_resume_chat_modal(state, workers, None);
                 return;
             }
             KeyCode::Char('u') => {
@@ -1524,6 +1560,128 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             },
             _ => {}
         },
+        ModalState::ResumeChat(f) => match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Tab => f.field = (f.field + 1) % 3,
+            KeyCode::BackTab => f.field = (f.field + 2) % 3,
+            KeyCode::Down => {
+                let len = f.filtered_chats().len();
+                if len > 0 {
+                    f.cursor = (f.cursor + 1).min(len - 1);
+                    f.sync_selection(false);
+                    f.error = None;
+                }
+            }
+            KeyCode::Up => {
+                if f.cursor > 0 {
+                    f.cursor -= 1;
+                    f.sync_selection(false);
+                    f.error = None;
+                }
+            }
+            KeyCode::Left => match f.field {
+                0 if !f.projects.is_empty() => {
+                    f.project_idx = (f.project_idx + f.projects.len() - 1) % f.projects.len();
+                    f.cursor = 0;
+                    f.scroll = 0;
+                    f.sync_selection(false);
+                    f.error = None;
+                }
+                2 if !f.agent_choices.is_empty() => {
+                    f.agent_idx =
+                        (f.agent_idx + f.agent_choices.len() - 1) % f.agent_choices.len();
+                    f.error = None;
+                    f.park_holder_confirm = None;
+                }
+                _ => {}
+            },
+            KeyCode::Right => match f.field {
+                0 if !f.projects.is_empty() => {
+                    f.project_idx = (f.project_idx + 1) % f.projects.len();
+                    f.cursor = 0;
+                    f.scroll = 0;
+                    f.sync_selection(false);
+                    f.error = None;
+                }
+                2 if !f.agent_choices.is_empty() => {
+                    f.agent_idx = (f.agent_idx + 1) % f.agent_choices.len();
+                    f.error = None;
+                    f.park_holder_confirm = None;
+                }
+                _ => {}
+            },
+            KeyCode::Backspace => match f.field {
+                0 => {
+                    f.query.pop();
+                    f.cursor = 0;
+                    f.scroll = 0;
+                    f.sync_selection(false);
+                    f.error = None;
+                }
+                1 => {
+                    f.stream_name.pop();
+                    f.custom_name_edited = true;
+                    f.error = None;
+                }
+                _ => {}
+            },
+            KeyCode::Enter => match f.validate() {
+                Ok((chat, project, stream, agent)) => {
+                    let park_first = if let Some(holder) = f.gpu_conflict(state).map(str::to_string)
+                    {
+                        if f.park_holder_confirm.as_deref() == Some(holder.as_str()) {
+                            Some(holder)
+                        } else {
+                            f.park_holder_confirm = Some(holder);
+                            f.error = None;
+                            state.modal = Some(modal);
+                            return;
+                        }
+                    } else {
+                        None
+                    };
+                    state.toast = Some(Toast::working(match &park_first {
+                        Some(h) => {
+                            format!("Parking {h} & resuming {project}/{stream} ({agent})…")
+                        }
+                        None => format!("Resuming {project}/{stream} ({agent})…"),
+                    }));
+                    let _ = workers.action_tx.try_send(ActionCmd::AdoptChat {
+                        session_id: chat.id,
+                        project,
+                        stream,
+                        agent,
+                        dir: if chat.dir.is_empty() {
+                            None
+                        } else {
+                            Some(chat.dir)
+                        },
+                        park_first,
+                    });
+                    return;
+                }
+                Err(e) => {
+                    f.error = Some(e);
+                    f.park_holder_confirm = None;
+                }
+            },
+            KeyCode::Char(c) => match f.field {
+                0 => {
+                    f.query.push(c);
+                    f.cursor = 0;
+                    f.scroll = 0;
+                    f.sync_selection(false);
+                    f.error = None;
+                }
+                1 => {
+                    f.stream_name.push(c);
+                    f.custom_name_edited = true;
+                    f.error = None;
+                }
+                _ => {}
+            },
+            _ => {}
+        },
         ModalState::Usage => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return,
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::ALT) => return,
@@ -1784,6 +1942,7 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
         PaletteAction::NewProject => {
             state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
         }
+        PaletteAction::ResumeChat => open_resume_chat_modal(state, workers, None),
         PaletteAction::ShowUsage => open_usage_modal(state, workers),
         PaletteAction::RenameStream => open_rename_modal(state),
         PaletteAction::CloseStream => open_close_modal(state),
@@ -1931,6 +2090,13 @@ fn handle_wall_key(
         }
         KeyCode::Char('P') => {
             state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
+        }
+        KeyCode::Char('o') => {
+            let proj = matching
+                .get(state.wall_cursor)
+                .and_then(|id| state.fleet.streams.get(id))
+                .map(|s| s.project.clone());
+            open_resume_chat_modal(state, workers, proj.as_deref());
         }
         KeyCode::Char('R') => open_rename_modal(state),
         KeyCode::Char('x') => open_close_modal(state),
@@ -2166,6 +2332,16 @@ fn handle_rail_key(
         }
         KeyCode::Char('P') => {
             state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
+        }
+        KeyCode::Char('o') => {
+            let proj = match rows.get(state.rail_cursor) {
+                Some(RailRow::ProjectHeader { name, .. }) => Some(name.clone()),
+                Some(RailRow::Stream(id) | RailRow::AttentionStream(id)) => {
+                    state.fleet.streams.get(id).map(|s| s.project.clone())
+                }
+                _ => None,
+            };
+            open_resume_chat_modal(state, workers, proj.as_deref());
         }
         KeyCode::Char('R') => open_rename_modal(state),
         KeyCode::Char('x') => open_close_modal(state),
@@ -2616,6 +2792,28 @@ fn copy_and_toast(state: &mut AppState, text: &str) {
 }
 
 fn open_link_and_toast(state: &mut AppState, url: &str) {
+    if let Some(abs_path) = url.strip_prefix("md://") {
+        match links::open_md_file(abs_path, state.fleet.desk_connected, &desk_api::desk_url()) {
+            Ok(browser) => {
+                let name = std::path::Path::new(abs_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(abs_path);
+                let mode = if state.fleet.desk_connected {
+                    "Desk viewer"
+                } else {
+                    "HTML preview"
+                };
+                state.toast = Some(Toast::success(format!(
+                    "Opened {name} in {browser} ({mode})"
+                )));
+            }
+            Err(err) => {
+                state.toast = Some(Toast::error(err));
+            }
+        }
+        return;
+    }
     match links::open_url(url) {
         Ok(browser) => {
             let short = if url.chars().count() > 64 {
@@ -2768,6 +2966,26 @@ fn open_usage_modal(state: &mut AppState, workers: &Workers) {
             .action_tx
             .try_send(ActionCmd::RefreshUsage { force_refresh: false });
     }
+}
+
+fn open_resume_chat_modal(state: &mut AppState, workers: &Workers, preferred_project: Option<&str>) {
+    let rail_proj = if preferred_project.is_none() && state.focus == FocusTarget::Rail {
+        let rows = state
+            .fleet
+            .rail_rows(&state.rail_filter, &state.collapsed_projects);
+        match rows.get(state.rail_cursor) {
+            Some(RailRow::ProjectHeader { name, .. }) => Some(name.clone()),
+            Some(RailRow::Stream(id) | RailRow::AttentionStream(id)) => {
+                state.fleet.streams.get(id).map(|s| s.project.clone())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let form = ResumeChatForm::for_state(state, preferred_project.or(rail_proj.as_deref()));
+    state.modal = Some(ModalState::ResumeChat(form));
+    let _ = workers.action_tx.try_send(ActionCmd::LoadSavedChats);
 }
 
 fn jump_next_urgent(state: &mut AppState) {
@@ -5041,5 +5259,253 @@ mod tests {
             st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::RailProjectAdd(_))),
             "RailProjectAdd hit region missing"
         );
+    }
+
+    #[test]
+    fn resume_chat_modal_opens_filters_renders_and_dispatches_adopt_chat() {
+        let mut st = sample_state();
+        st.fleet.projects = vec![
+            crate::model::ProjectInfo {
+                name: "acme".into(),
+                dir: "/tmp/acme".into(),
+            },
+            crate::model::ProjectInfo {
+                name: "desk".into(),
+                dir: "/tmp/desk".into(),
+            },
+        ];
+        st.slots = vec!["acme/watch".into()];
+        st.active_slot = 0;
+
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        let tmux = TmuxClient::from_env();
+
+        // Press Alt+o to open Resume Past Chat modal (defaults to active project `acme`).
+        handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(matches!(st.modal, Some(ModalState::ResumeChat(_))));
+        assert!(matches!(a_rx.try_recv(), Ok(ActionCmd::LoadSavedChats)));
+
+        // Deliver saved chats from worker.
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                saved_chats: Some(vec![
+                    crate::model::SavedChat {
+                        id: "11111111-2222-3333-4444-555555555555".into(),
+                        agent: "claude".into(),
+                        project: "acme".into(),
+                        dir: "/tmp/acme".into(),
+                        title: "Billing reconciliation audit".into(),
+                        preview: "Audit billing reconciliation".into(),
+                        suggested_name: "billing-audit".into(),
+                        updated_at: now_ts - 600,
+                        in_stream: None,
+                        live: false,
+                    },
+                    crate::model::SavedChat {
+                        id: "aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+                        agent: "agy".into(),
+                        project: "desk".into(),
+                        dir: "/tmp/desk".into(),
+                        title: "Sidebar typography polish".into(),
+                        preview: "Sidebar typography polish".into(),
+                        suggested_name: "sidebar-polish".into(),
+                        updated_at: now_ts - 120,
+                        in_stream: None,
+                        live: false,
+                    },
+                ]),
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux,
+        );
+
+        // Modal should still be open, filtered to `acme` (1 item) with suggested stream name.
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..36 {
+            for x in 0..120 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(
+            screen.contains("Resume Past Chat into Desk"),
+            "modal title missing:\n{screen}"
+        );
+        assert!(
+            screen.contains("Billing reconciliation audit"),
+            "filtered acme chat missing:\n{screen}"
+        );
+        assert!(
+            !screen.contains("Sidebar typography polish"),
+            "desk chat should be hidden while filtered to acme:\n{screen}"
+        );
+
+        // Cycle project filter right (`acme` -> `desk`), verify `agy` chat appears, then press Enter.
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(st.modal.is_none(), "modal should close on valid Enter");
+        match a_rx.try_recv().expect("Enter should dispatch AdoptChat") {
+            ActionCmd::AdoptChat {
+                session_id,
+                project,
+                stream,
+                agent,
+                dir,
+                park_first,
+            } => {
+                assert_eq!(session_id, "aaaa1111-bbbb-cccc-dddd-eeeeeeeeeeee");
+                assert_eq!(project, "desk");
+                assert_eq!(stream, "sidebar-polish");
+                assert_eq!(agent, "agy");
+                assert_eq!(dir.as_deref(), Some("/tmp/desk"));
+                assert!(park_first.is_none());
+            }
+            other => panic!("expected ActionCmd::AdoptChat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inspector_lists_changed_md_docs_as_clickable_links_and_opens_on_click() {
+        let tmp = std::env::temp_dir().join(format!(
+            "desk-insp-md-click-{}",
+            std::process::id()
+        ));
+        let drafts = tmp.join("drafts");
+        let _ = std::fs::create_dir_all(&drafts);
+        let doc = drafts.join("2026-12-05-ask.md");
+        std::fs::write(&doc, "# Draft Ask\n\n| File | Status |\n| --- | --- |\n| `a.md` | Done |\n")
+            .unwrap();
+
+        let mut st = sample_state();
+        st.slots = vec!["acme/watch".into()];
+        st.active_slot = 0;
+        st.show_inspector = true;
+        st.inspector_tab = InspectorTab::Overview;
+        st.fleet.desk_connected = true;
+        let dir_str = tmp.to_string_lossy().into_owned();
+        if let Some(s) = st.fleet.streams.get_mut("acme/watch") {
+            s.dir = Some(dir_str.clone());
+        }
+        st.git_cache.insert(
+            dir_str.clone(),
+            GitSnapshot {
+                dir: dir_str,
+                is_repo: true,
+                branch: "main".into(),
+                ahead: 0,
+                behind: 0,
+                files: vec![crate::git::GitFileStatus {
+                    xy: " M".into(),
+                    path: "drafts/2026-12-05-ask.md".into(),
+                }],
+                diff_lines: vec![],
+                commits: vec![],
+            },
+        );
+
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        let mut term = Terminal::new(TestBackend::new(220, 42)).unwrap();
+        let mut areas_out = None;
+        term.draw(|f| {
+            let (a, _) = ui::draw(f, &mut st, &mut pool);
+            areas_out = Some(a);
+        })
+        .unwrap();
+
+        let canon = std::fs::canonicalize(&doc).unwrap();
+        let expected_url = format!("md://{}", canon.display());
+        let hit = st
+            .link_hits
+            .iter()
+            .find(|h| h.url == expected_url)
+            .cloned()
+            .expect("expected clickable md:// link in Inspector CHANGED DOCS");
+        let (row, x0, _) = hit.spans[0];
+
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x0,
+                row,
+                modifiers: KeyModifiers::CONTROL,
+            },
+            &mut st,
+            &mut pool,
+            &workers,
+            areas_out.as_ref(),
+        );
+        let toast_text = st.toast.as_ref().map(|t| t.text.as_str()).unwrap_or("");
+        assert!(
+            toast_text.contains("Opened 2026-12-05-ask.md") && toast_text.contains("Desk viewer"),
+            "unexpected toast: {toast_text:?}"
+        );
+
+        // Also verify standalone fallback mode generates an HTML preview without Phoenix.
+        st.fleet.desk_connected = false;
+        st.toast = None;
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x0,
+                row,
+                modifiers: KeyModifiers::CONTROL,
+            },
+            &mut st,
+            &mut pool,
+            &workers,
+            areas_out.as_ref(),
+        );
+        let toast_text = st.toast.as_ref().map(|t| t.text.as_str()).unwrap_or("");
+        assert!(
+            toast_text.contains("Opened 2026-12-05-ask.md") && toast_text.contains("HTML preview"),
+            "unexpected standalone toast: {toast_text:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

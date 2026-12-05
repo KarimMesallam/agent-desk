@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
 
@@ -208,7 +209,13 @@ fn positions_to_spans(positions: &[(u16, u16)]) -> Vec<(u16, u16, u16)> {
     spans
 }
 
-fn style_spans(buf: &mut Buffer, spans: &[(u16, u16, u16)], max_x: u16, max_y: u16) {
+fn style_spans_with_color(
+    buf: &mut Buffer,
+    spans: &[(u16, u16, u16)],
+    max_x: u16,
+    max_y: u16,
+    accent: ratatui::style::Color,
+) {
     for &(y, x0, x1) in spans {
         if y >= max_y {
             continue;
@@ -220,10 +227,593 @@ fn style_spans(buf: &mut Buffer, spans: &[(u16, u16, u16)], max_x: u16, max_y: u
                 cell.fg,
                 ratatui::style::Color::Reset | theme::TEXT | theme::QUIET
             ) {
-                cell.set_fg(theme::BLUE);
+                cell.set_fg(accent);
             }
         }
     }
+}
+
+fn style_spans(buf: &mut Buffer, spans: &[(u16, u16, u16)], max_x: u16, max_y: u16) {
+    style_spans_with_color(buf, spans, max_x, max_y, theme::BLUE);
+}
+
+/// Scan every visible pane for existing `.md` / `.markdown` file paths (relative to that pane's
+/// stream directory, `~/...`, or absolute), underline them in mint, and return clickable `md://`
+/// `LinkHit` regions. Skips spans already covered by HTTP URLs.
+pub fn detect_and_style_md_links(
+    buf: &mut Buffer,
+    pane_dirs: &[(Rect, Option<String>)],
+    existing_hits: &[LinkHit],
+) -> Vec<LinkHit> {
+    let mut hits: Vec<LinkHit> = Vec::new();
+    let mut resolve_cache: HashMap<(Option<String>, String), Option<PathBuf>> = HashMap::new();
+    let area = buf.area;
+    let max_x = area.x.saturating_add(area.width);
+    let max_y = area.y.saturating_add(area.height);
+
+    for (pane, base_dir) in pane_dirs {
+        let px0 = pane.x.max(area.x);
+        let px1 = pane.x.saturating_add(pane.width).min(max_x);
+        let py0 = pane.y.max(area.y);
+        let py1 = pane.y.saturating_add(pane.height).min(max_y);
+        if px1 <= px0 + 3 || py1 <= py0 {
+            continue;
+        }
+
+        for y in py0..py1 {
+            let mut x = px0;
+            while x < px1 {
+                let sym = buf[(x, y)].symbol();
+                let ch = sym.chars().next().unwrap_or(' ');
+                if sym.chars().count() != 1 || !is_md_path_char(ch) {
+                    x += 1;
+                    continue;
+                }
+
+                let start_x = x;
+                let mut raw = String::new();
+                let mut positions: Vec<(u16, u16)> = Vec::new();
+                while x < px1 {
+                    let s = buf[(x, y)].symbol();
+                    let c = s.chars().next().unwrap_or(' ');
+                    if s.chars().count() != 1 || !is_md_path_char(c) {
+                        break;
+                    }
+                    raw.push(c);
+                    positions.push((y, x));
+                    x += UnicodeWidthStr::width(s).max(1) as u16;
+                }
+
+                let Some(clean_len) = extract_md_path_len(&raw) else {
+                    continue;
+                };
+                let candidate = &raw[..clean_len];
+                if candidate.contains("://") {
+                    continue;
+                }
+                let spans = positions_to_spans(&positions[..clean_len]);
+                if spans.iter().any(|&(sy, sx0, sx1)| {
+                    (sx0..sx1).any(|cx| existing_hits.iter().any(|h| h.contains(cx, sy)))
+                }) {
+                    continue;
+                }
+
+                let cache_key = (base_dir.clone(), candidate.to_string());
+                let resolved = resolve_cache
+                    .entry(cache_key)
+                    .or_insert_with(|| resolve_existing_md_path(candidate, base_dir.as_deref()))
+                    .clone();
+                if let Some(canon) = resolved {
+                    style_spans_with_color(buf, &spans, max_x, max_y, theme::MINT);
+                    hits.push(LinkHit {
+                        url: format!("md://{}", canon.display()),
+                        spans,
+                    });
+                }
+                if x == start_x {
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    hits
+}
+
+#[inline]
+fn is_md_path_char(c: char) -> bool {
+    c.is_ascii_graphic()
+        && !matches!(
+            c,
+            '<' | '>' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | ',' | ';'
+        )
+}
+
+/// Returns the byte length of the clean `.md` / `.markdown` path prefix inside `raw`
+/// (stripping trailing punctuation, optional `#fragment`, and optional `:line[:col]`),
+/// or `None` if `raw` does not refer to a Markdown filename.
+fn extract_md_path_len(raw: &str) -> Option<usize> {
+    let mut s = raw;
+    // Strip trailing prose punctuation
+    while let Some(last) = s.chars().next_back() {
+        if matches!(last, '.' | ':' | '!' | '?') {
+            s = &s[..s.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    // Strip optional `#anchor`
+    if let Some(idx) = s.find('#') {
+        s = &s[..idx];
+    }
+    // Strip optional `:line` or `:line:col` suffix
+    if let Some((prefix, tail)) = s.rsplit_once(':')
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        s = prefix;
+        if let Some((prefix2, tail2)) = s.rsplit_once(':')
+            && !tail2.is_empty()
+            && tail2.bytes().all(|b| b.is_ascii_digit())
+        {
+            s = prefix2;
+        }
+    }
+
+    let lower = s.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".markdown")
+        .or_else(|| lower.strip_suffix(".md"))?;
+    // Require a real filename before `.md` (reject bare `.md` or `/.md`).
+    let last_seg = stem.rsplit('/').next().unwrap_or("");
+    if last_seg.is_empty() || last_seg == "." {
+        return None;
+    }
+    Some(s.len())
+}
+
+fn resolve_existing_md_path(candidate: &str, base_dir: Option<&str>) -> Option<PathBuf> {
+    let path = if candidate.starts_with('/') {
+        PathBuf::from(candidate)
+    } else if let Some(rest) = candidate.strip_prefix("~/") {
+        let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+        PathBuf::from(home).join(rest)
+    } else {
+        let base = base_dir.filter(|d| !d.is_empty())?;
+        Path::new(base).join(candidate)
+    };
+    if !path.is_file() {
+        return None;
+    }
+    Some(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Open a local Markdown file in the browser:
+/// - When Desk's Phoenix server is connected, opens `/files?path=...` (full MDEx GFM viewer).
+/// - In standalone mode, renders a clean self-contained dark HTML preview in `/tmp/desk-md-preview/`
+///   and opens it directly in the host browser (handling WSL `wslpath -w` UNC URLs automatically).
+pub fn open_md_file(
+    abs_path: &str,
+    desk_connected: bool,
+    desk_url: &str,
+) -> Result<&'static str, String> {
+    let path = Path::new(abs_path);
+    if !path.is_file() {
+        return Err(format!("Markdown file not found: {abs_path}"));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "md" | "markdown" | "mdx") {
+        return Err("Only Markdown (.md / .markdown) files can be opened here.".into());
+    }
+
+    if desk_connected {
+        let base = desk_url.trim_end_matches('/');
+        let url = format!("{base}/files?path={}", percent_encode_query(abs_path));
+        return open_url(&url);
+    }
+
+    let content =
+        std::fs::read_to_string(path).map_err(|e| format!("Could not read {abs_path}: {e}"))?;
+    let title = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Document");
+    let preview_path = write_standalone_md_preview(abs_path, title, &content)?;
+    open_local_preview_file(&preview_path)
+}
+
+fn write_standalone_md_preview(
+    abs_path: &str,
+    title: &str,
+    markdown: &str,
+) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("desk-md-preview");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create preview dir: {e}"))?;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in abs_path.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let out_path = dir.join(format!("{hash:016x}.html"));
+    let html = render_standalone_markdown_html(title, abs_path, markdown);
+    std::fs::write(&out_path, html).map_err(|e| format!("Could not write preview HTML: {e}"))?;
+    Ok(out_path)
+}
+
+fn open_local_preview_file(preview_path: &Path) -> Result<&'static str, String> {
+    let Some((exe, label)) = resolve_browser_launcher() else {
+        return Err("No browser launcher found (set DESK_BROWSER to override).".to_string());
+    };
+
+    #[cfg(test)]
+    {
+        let _ = (exe, preview_path);
+        return Ok(label);
+    }
+
+    #[cfg(not(test))]
+    {
+        let target_arg = if exe.starts_with("/mnt/c/") {
+            wsl_path_to_file_url(preview_path)
+                .unwrap_or_else(|| format!("file://{}", preview_path.display()))
+        } else {
+            format!("file://{}", preview_path.display())
+        };
+        let _ = std::thread::Builder::new()
+            .name("open-md-preview".into())
+            .spawn(move || {
+                let _ = Command::new(&exe)
+                    .arg(&target_arg)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            });
+        Ok(label)
+    }
+}
+
+#[cfg(not(test))]
+fn wsl_path_to_file_url(path: &Path) -> Option<String> {
+    let out = Command::new("wslpath").arg("-w").arg(path).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let win = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if win.is_empty() {
+        return None;
+    }
+    let slashed = win.replace('\\', "/");
+    if slashed.starts_with("//") {
+        Some(format!("file:{slashed}"))
+    } else {
+        Some(format!("file:///{slashed}"))
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_inline_md(s: &str) -> String {
+    let escaped = html_escape(s);
+    // Inline code spans first so markers inside backticks stay literal.
+    let mut out = String::with_capacity(escaped.len() + 32);
+    let mut rest = escaped.as_str();
+    while let Some(start) = rest.find('`') {
+        out.push_str(&format_inline_noncode(&rest[..start]));
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('`') {
+            out.push_str("<code>");
+            out.push_str(&after[..end]);
+            out.push_str("</code>");
+            rest = &after[end + 1..];
+        } else {
+            out.push('`');
+            rest = after;
+        }
+    }
+    out.push_str(&format_inline_noncode(rest));
+    out
+}
+
+fn format_inline_noncode(s: &str) -> String {
+    // Convert **bold** and [label](https://...) links cleanly.
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if s[i..].starts_with("**")
+            && let Some(end) = s[i + 2..].find("**")
+            && end > 0
+        {
+            out.push_str("<strong>");
+            out.push_str(&s[i + 2..i + 2 + end]);
+            out.push_str("</strong>");
+            i += end + 4;
+            continue;
+        }
+        if bytes[i] == b'['
+            && let Some(mid) = s[i + 1..].find("](")
+            && let Some(close) = s[i + 1 + mid + 2..].find(')')
+        {
+            let label = &s[i + 1..i + 1 + mid];
+            let href = &s[i + 1 + mid + 2..i + 1 + mid + 2 + close];
+            if href.starts_with("http://") || href.starts_with("https://") {
+                out.push_str("<a href=\"");
+                out.push_str(href);
+                out.push_str("\" target=\"_blank\" rel=\"noopener\">");
+                out.push_str(label);
+                out.push_str("</a>");
+                i = i + 1 + mid + 2 + close + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_table_sep_line(line: &str) -> bool {
+    let trimmed = line.trim().trim_matches('|');
+    if !trimmed.contains('-') {
+        return false;
+    }
+    trimmed.split('|').all(|cell| {
+        let c = cell.trim();
+        !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':'))
+    })
+}
+
+fn split_table_cells(line: &str) -> Vec<&str> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+    inner.split('|').map(str::trim).collect()
+}
+
+/// Lightweight zero-dependency Markdown → HTML renderer for standalone Core preview mode
+/// (supports headings, GFM pipe tables, fenced code, blockquotes, task/bullet/numbered lists).
+pub fn render_standalone_markdown_html(title: &str, abs_path: &str, md: &str) -> String {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut body = String::with_capacity(md.len() + 512);
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Fenced code block
+        if trimmed.starts_with("```") {
+            body.push_str("<pre><code>");
+            i += 1;
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                body.push_str(&html_escape(lines[i]));
+                body.push('\n');
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            body.push_str("</code></pre>\n");
+            continue;
+        }
+
+        // Horizontal rule
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-' || c == ' ')
+                || trimmed.chars().all(|c| c == '*' || c == ' '))
+            && trimmed.chars().filter(|&c| c == '-' || c == '*').count() >= 3
+        {
+            body.push_str("<hr/>\n");
+            i += 1;
+            continue;
+        }
+
+        // ATX Heading
+        if let Some(level) = trimmed
+            .bytes()
+            .take_while(|&b| b == b'#')
+            .count()
+            .checked_sub(0)
+            .filter(|&n| (1..=6).contains(&n) && trimmed.as_bytes().get(n) == Some(&b' '))
+        {
+            let text = trimmed[level + 1..].trim();
+            body.push_str(&format!("<h{level}>{}</h{level}>\n", render_inline_md(text)));
+            i += 1;
+            continue;
+        }
+
+        // GFM Pipe Table
+        if line.contains('|') && i + 1 < lines.len() && is_table_sep_line(lines[i + 1]) {
+            let headers = split_table_cells(line);
+            body.push_str("<div class=\"table-wrap\"><table><thead><tr>");
+            for h in headers {
+                body.push_str(&format!("<th>{}</th>", render_inline_md(h)));
+            }
+            body.push_str("</tr></thead><tbody>\n");
+            i += 2;
+            while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+                body.push_str("<tr>");
+                for cell in split_table_cells(lines[i]) {
+                    body.push_str(&format!("<td>{}</td>", render_inline_md(cell)));
+                }
+                body.push_str("</tr>\n");
+                i += 1;
+            }
+            body.push_str("</tbody></table></div>\n");
+            continue;
+        }
+
+        // Blockquote
+        if trimmed.starts_with('>') {
+            body.push_str("<blockquote>");
+            let mut q_lines = Vec::new();
+            while i < lines.len() && lines[i].trim().starts_with('>') {
+                let stripped = lines[i].trim().strip_prefix('>').unwrap_or("").trim_start();
+                q_lines.push(render_inline_md(stripped));
+                i += 1;
+            }
+            body.push_str(&format!("<p>{}</p></blockquote>\n", q_lines.join("<br/>")));
+            continue;
+        }
+
+        // Unordered list / tasklist
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            body.push_str("<ul>\n");
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let item = t.strip_prefix("- ").or_else(|| t.strip_prefix("* "));
+                let Some(item) = item else { break };
+                if let Some(rest) = item.strip_prefix("[x] ").or_else(|| item.strip_prefix("[X] ")) {
+                    body.push_str(&format!(
+                        "<li><input type=\"checkbox\" checked disabled/> {}</li>\n",
+                        render_inline_md(rest)
+                    ));
+                } else if let Some(rest) = item.strip_prefix("[ ] ") {
+                    body.push_str(&format!(
+                        "<li><input type=\"checkbox\" disabled/> {}</li>\n",
+                        render_inline_md(rest)
+                    ));
+                } else {
+                    body.push_str(&format!("<li>{}</li>\n", render_inline_md(item)));
+                }
+                i += 1;
+            }
+            body.push_str("</ul>\n");
+            continue;
+        }
+
+        // Ordered list
+        if let Some((num, rest)) = trimmed.split_once(". ")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            let _ = rest;
+            body.push_str("<ol>\n");
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let Some((n, r)) = t.split_once(". ") else {
+                    break;
+                };
+                if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                    break;
+                }
+                body.push_str(&format!("<li>{}</li>\n", render_inline_md(r)));
+                i += 1;
+            }
+            body.push_str("</ol>\n");
+            continue;
+        }
+
+        // Paragraph
+        let mut p_lines = Vec::new();
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t.is_empty()
+                || t.starts_with('#')
+                || t.starts_with("```")
+                || t.starts_with('>')
+                || t.starts_with("- ")
+                || t.starts_with("* ")
+                || (lines[i].contains('|')
+                    && i + 1 < lines.len()
+                    && is_table_sep_line(lines[i + 1]))
+            {
+                break;
+            }
+            p_lines.push(render_inline_md(t));
+            i += 1;
+        }
+        body.push_str(&format!("<p>{}</p>\n", p_lines.join(" ")));
+    }
+
+    let raw_esc = html_escape(md);
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>{title_esc} · Desk Preview</title>
+<style>
+:root{{--bg:#0F1113;--card:#15181C;--raised:#1C2026;--line:#262B33;--text:#E6E9EF;--quiet:#9DA5B4;--muted:#6C7484;--amber:#E5A93B;--mint:#4EC994;--blue:#6CB2FF}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif;line-height:1.65}}
+.bar{{position:sticky;top:0;background:rgba(15,17,19,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 18px;display:flex;justify-content:space-between;align-items:center;gap:12px}}
+.path{{font-size:13px;color:var(--quiet);font-family:ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.btn{{border:1px solid var(--line);background:var(--raised);color:var(--text);font-size:12px;padding:5px 10px;border-radius:6px;cursor:pointer}}
+.btn:hover{{border-color:var(--muted)}}
+.shell{{max-width:940px;margin:20px auto 56px;padding:0 16px}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:26px 30px}}
+.hidden{{display:none}}
+h1,h2,h3{{color:#F4F6FA;line-height:1.3}}
+h1{{border-bottom:1px solid var(--line);padding-bottom:.3em}}
+h3{{color:var(--amber)}}
+a{{color:var(--blue);text-decoration:none}} a:hover{{text-decoration:underline}}
+code{{font-family:ui-monospace,monospace;font-size:.88em;background:var(--raised);color:#F0C674;padding:2px 5px;border-radius:4px}}
+pre{{position:relative;background:#0D0F12;border:1px solid var(--line);border-radius:8px;padding:14px 16px;overflow-x:auto;font-family:ui-monospace,monospace;font-size:13px}}
+pre code{{background:transparent;color:inherit;padding:0}}
+blockquote{{position:relative;margin:1em 0;padding:10px 44px 10px 16px;border-left:3px solid var(--amber);background:rgba(229,169,59,.05);border-radius:0 8px 8px 0}}
+.table-wrap{{overflow-x:auto;border:1px solid var(--line);border-radius:8px;margin:1em 0}}
+table{{width:100%;border-collapse:collapse;font-size:13.5px}}
+th{{background:var(--raised);text-align:left;padding:9px 12px;border-bottom:1px solid var(--line)}}
+td{{padding:9px 12px;border-bottom:1px solid rgba(38,43,51,.75);vertical-align:top}}
+.chip{{position:absolute;top:8px;right:8px;border:1px solid var(--line);background:var(--raised);color:var(--quiet);font-size:11px;padding:3px 8px;border-radius:5px;cursor:pointer}}
+</style>
+</head>
+<body>
+<header class="bar"><span class="path">{path_esc}</span><div><button class="btn" id="tog">Raw</button> <button class="btn" id="cp">Copy Markdown</button></div></header>
+<main class="shell"><article class="card"><div id="v">{body}</div><pre id="r" class="hidden"><code>{raw_esc}</code></pre></article></main>
+<textarea id="src" style="position:absolute;left:-9999px">{raw_esc}</textarea>
+<script>
+const cp=(t,b,l)=>navigator.clipboard&&navigator.clipboard.writeText(t).then(()=>{{b.textContent='Copied ✓';setTimeout(()=>b.textContent=l,1300)}});
+document.getElementById('cp').onclick=e=>cp(document.getElementById('src').value,e.target,'Copy Markdown');
+document.getElementById('tog').onclick=e=>{{const r=document.getElementById('r'),v=document.getElementById('v'),s=!r.classList.contains('hidden');r.classList.toggle('hidden',s);v.classList.toggle('hidden',!s);e.target.textContent=s?'Raw':'Rendered'}};
+document.querySelectorAll('#v pre,#v blockquote').forEach(el=>{{const b=document.createElement('button');b.className='chip';b.textContent='Copy';b.onclick=()=>{{const c=el.cloneNode(true);c.querySelectorAll('.chip').forEach(x=>x.remove());cp(c.innerText.trim(),b,'Copy')}};el.appendChild(b)}});
+</script>
+</body>
+</html>"#,
+        title_esc = html_escape(title),
+        path_esc = html_escape(abs_path),
+    )
 }
 
 /// Resolve the browser launcher across macOS (`open`), WSL (Windows Chrome / `explorer.exe` / `wslview`),
@@ -363,5 +953,62 @@ mod tests {
             assert!(exe.ends_with("chrome.exe"), "got {exe}");
             assert_eq!(label, "Windows Chrome");
         }
+    }
+
+    #[test]
+    fn detects_existing_md_files_inside_tables_and_backticks_without_false_positives() {
+        let tmp = std::env::temp_dir().join(format!(
+            "desk-md-links-test-{}",
+            std::process::id()
+        ));
+        let drafts = tmp.join("drafts");
+        let _ = std::fs::create_dir_all(&drafts);
+        let readme = tmp.join("README.md");
+        let draft = drafts.join("2026-12-05-ask.md");
+        std::fs::write(&readme, "# Readme\n").unwrap();
+        std::fs::write(&draft, "# Draft Ask\n").unwrap();
+
+        let lines = &[
+            "│ README.md                    │ Updated checklist                       │",
+            "│ drafts/2026-12-05-ask.md     │ Review `README.md:12` & missing.md      │",
+            "  Web link: https://example.com/README.md (keep as HTTP URL)",
+        ];
+        let mut buf = make_buf(lines, 100);
+        let pane = Rect::new(0, 0, 100, 3);
+        let http_hits = detect_and_style_links(&mut buf, &[pane], vec![]);
+        let md_hits = detect_and_style_md_links(
+            &mut buf,
+            &[(pane, Some(tmp.to_string_lossy().into_owned()))],
+            &http_hits,
+        );
+
+        assert_eq!(http_hits.len(), 1);
+        assert_eq!(http_hits[0].url, "https://example.com/README.md");
+
+        // Expect: README.md (row 0), drafts/2026-12-05-ask.md (row 1), README.md:12 (row 1).
+        // `missing.md` doesn't exist and `https://example.com/README.md` is already an HTTP link.
+        assert_eq!(md_hits.len(), 3, "got {md_hits:?}");
+        let canon_readme = std::fs::canonicalize(&readme).unwrap();
+        let canon_draft = std::fs::canonicalize(&draft).unwrap();
+        assert_eq!(md_hits[0].url, format!("md://{}", canon_readme.display()));
+        assert_eq!(md_hits[1].url, format!("md://{}", canon_draft.display()));
+        assert_eq!(md_hits[2].url, format!("md://{}", canon_readme.display()));
+        assert_eq!(buf[(3, 0)].fg, theme::MINT);
+        assert!(buf[(3, 0)].modifier.contains(Modifier::UNDERLINED));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn renders_standalone_markdown_preview_with_tables_and_escapes_html() {
+        let md = "# Summary\n\n| File | Change |\n| --- | --- |\n| `README.md` | **Updated** <script>alert(1)</script> |\n\n> Copyable draft\n";
+        let html = render_standalone_markdown_html("README.md", "/tmp/demo/README.md", md);
+        assert!(html.contains("<h1>Summary</h1>"));
+        assert!(html.contains("<div class=\"table-wrap\"><table>"));
+        assert!(html.contains("<td><code>README.md</code></td>"));
+        assert!(html.contains("<strong>Updated</strong>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("<blockquote><p>Copyable draft</p></blockquote>"));
     }
 }

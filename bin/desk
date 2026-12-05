@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -1535,11 +1536,38 @@ def adoptable(project: str, stream: str) -> tuple[str, dict, dict]:
 
 
 def adopt(
-    key: str, session_id: str, folder: str | None, projects: dict, registry: dict
+    key: str,
+    session_id: str,
+    folder: str | None,
+    projects: dict,
+    registry: dict,
+    agent: str = "claude",
 ) -> None:
-    """Open a saved Claude conversation as the stream `key`, in the folder it was held in."""
-    if not has_conversation(session_id):
-        raise Refused(f"no saved conversation {session_id}")
+    """Open a saved conversation as the stream `key`, in the folder it was held in."""
+    harnesses = configured_harnesses()
+    if agent not in harnesses:
+        raise Refused(f"agent {agent!r}: choose one of {', '.join(harnesses)}")
+    if agent in gpu_slot_harnesses():
+        holder = local_slot_holder(registry, open_sessions())
+        if holder:
+            raise Refused(
+                f"the local GPU slot is exclusive and {holder} is using it: desk park {holder} first"
+            )
+    detected_folder: str | None = None
+    if agent in claude_like_harnesses():
+        if not has_conversation(session_id):
+            raise Refused(f"no saved conversation {session_id}")
+        detected_folder = conversation_folder(session_id)
+    elif agent == "codex":
+        detected_folder = codex_conversation_folder(session_id)
+        if detected_folder is None:
+            raise Refused(f"no saved codex conversation {session_id}")
+    elif agent == "agy":
+        if not has_agy_conversation(session_id):
+            raise Refused(f"no saved agy conversation {session_id}")
+        detected_folder = agy_conversation_folder(session_id)
+    else:
+        raise Refused(f"resuming saved conversations is not supported for {agent!r}")
     project, stream = key.split("/", 1)
     entry = {
         "id": key,
@@ -1548,9 +1576,9 @@ def adopt(
         "dir": str(
             Path(folder).expanduser().resolve()
             if folder
-            else Path(conversation_folder(session_id) or projects[project])
+            else Path(detected_folder or projects[project])
         ),
-        "history": [segment("claude", session_id)],
+        "history": [segment(agent, session_id)],
         "created": int(time.time()),
         "parked": False,
         "worktree": None,
@@ -1561,17 +1589,36 @@ def adopt(
 
 
 def cmd_adopt(args: argparse.Namespace) -> None:
-    key, projects, registry = adoptable(args.project, args.stream)
-    agents = claude_agents()
-    session_id = pick_conversation(args.session_id, agents, saved_conversations())
-    live = agents.get(session_id)
-    if is_alive(live):
-        raise Refused(
-            f"{live.get('name') or session_id} is still open in a terminal: exit it there first, then adopt, "
-            f"or desk move {args.session_id} {args.project} {args.stream}"
-        )
-    adopt(key, session_id, args.dir, projects, registry)
-    print(f"{key} is running with its conversation. Open it with: desk attach {key}")
+    agent = getattr(args, "agent", None) or "claude"
+    harnesses = configured_harnesses()
+    if agent not in harnesses:
+        raise Refused(f"agent {agent!r}: choose one of {', '.join(harnesses)}")
+    if agent in claude_like_harnesses():
+        agents = claude_agents()
+        session_id = pick_conversation(args.session_id, agents, saved_conversations())
+        live = agents.get(session_id)
+        if is_alive(live):
+            raise Refused(
+                f"{live.get('name') or session_id} is still open in a terminal: exit it there first, then adopt, "
+                f"or desk move {args.session_id} {args.project} {args.stream or ''}".rstrip()
+            )
+        default_title = title_of(transcript_of(session_id))
+    elif agent == "codex":
+        session_id = pick_conversation(args.session_id, {}, saved_codex_conversations())
+        default_title = None
+    elif agent == "agy":
+        session_id = pick_conversation(args.session_id, {}, saved_agy_conversations())
+        default_title = agy_title(session_id)
+    else:
+        raise Refused(f"resuming saved conversations is not supported for {agent!r}")
+
+    registry = read_json(registry_file())
+    stream = args.stream or unique_stream_name(
+        args.project, default_title, session_id, registry
+    )
+    key, projects, registry = adoptable(args.project, stream)
+    adopt(key, session_id, args.dir, projects, registry, agent=agent)
+    print(f"{key} is running ({agent}) with its conversation. Open it with: desk attach {key}")
 
 
 def cmd_move(args: argparse.Namespace) -> None:
@@ -1684,6 +1731,467 @@ def stream_name_from(title: str | None, session_id: str) -> str:
     while len(words) > 32 and "-" in words:
         words = words.rsplit("-", 1)[0]
     return words[:32] or f"session-{session_id[:8]}"
+
+
+def unique_stream_name(
+    project: str, title: str | None, session_id: str, registry: dict
+) -> str:
+    """Pick a valid stream name under `project` that does not collide with an existing stream."""
+    cleaned = title or ""
+    if project and cleaned.lower().startswith(project.lower() + "/"):
+        cleaned = cleaned[len(project) + 1 :]
+    base = stream_name_from(cleaned, session_id)
+    if f"{project}/{base}" not in registry:
+        return base
+    for n in range(2, 100):
+        suffix = f"-{n}"
+        cand = base[: 48 - len(suffix)].rstrip("-") + suffix
+        if f"{project}/{cand}" not in registry:
+            return cand
+    return f"chat-{session_id[:8]}"
+
+
+def _clean_snippet(raw: str | None, limit: int = 110) -> str:
+    if not raw:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", raw)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        return text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _claude_chat_info(path: Path) -> tuple[str | None, str, str | None]:
+    """Fast head+tail summary of a saved Claude transcript: (title, preview, cwd)."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(32 * 1024).decode(errors="replace")
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 64 * 1024))
+            tail = fh.read().decode(errors="replace")
+    except OSError:
+        return None, "", None
+
+    filed_under = path.parent.name
+    cwd: str | None = None
+    fallback_cwd: str | None = None
+    preview = ""
+    for line in head.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not cwd:
+            row_cwd = row.get("cwd")
+            if isinstance(row_cwd, str) and row_cwd:
+                if stored_as(row_cwd) == filed_under:
+                    cwd = row_cwd
+                elif not fallback_cwd:
+                    fallback_cwd = row_cwd
+        if not preview and row.get("type") == "user":
+            content = (row.get("message") or {}).get("content")
+            if isinstance(content, str):
+                cand = _clean_snippet(content)
+            elif isinstance(content, list):
+                joined = " ".join(
+                    str(c.get("text") or "")
+                    for c in content
+                    if isinstance(c, dict) and c.get("type") == "text"
+                )
+                cand = _clean_snippet(joined)
+            else:
+                cand = ""
+            if cand and not cand.startswith("[Request interrupted"):
+                preview = cand
+        if cwd and preview:
+            break
+
+    title: str | None = None
+    for pat in (
+        r'"type":\s*"custom-title",\s*"customTitle":\s*("(?:[^"\\]|\\.)*")',
+        r'"type":\s*"ai-title",\s*"aiTitle":\s*("(?:[^"\\]|\\.)*")',
+    ):
+        found = re.findall(pat, tail)
+        if found:
+            try:
+                title = json.loads(found[-1])
+                break
+            except ValueError:
+                pass
+    return title, preview, cwd or fallback_cwd
+
+
+def saved_codex_conversations() -> list[str]:
+    root = codex_sessions()
+    if not root.is_dir():
+        return []
+    ids: list[str] = []
+    for path in root.glob("*/*/*/rollout-*.jsonl"):
+        meta = codex_meta(path)
+        if meta and not meta.get("forked_from_id") and meta.get("id"):
+            ids.append(str(meta["id"]))
+    return ids
+
+
+def codex_conversation_folder(session_id: str) -> str | None:
+    root = codex_sessions()
+    if not root.is_dir():
+        return None
+    for path in root.glob(f"*/*/*/rollout-*{session_id}*.jsonl"):
+        meta = codex_meta(path)
+        if meta and meta.get("id") == session_id:
+            return str(meta.get("cwd") or "")
+    for path in root.glob("*/*/*/rollout-*.jsonl"):
+        meta = codex_meta(path)
+        if meta and meta.get("id") == session_id:
+            return str(meta.get("cwd") or "")
+    return None
+
+
+def _parse_uri_path(uri: str) -> str | None:
+    if not isinstance(uri, str) or not uri:
+        return None
+    if uri.startswith("file://"):
+        parsed = urllib.parse.urlparse(uri)
+        return urllib.parse.unquote(parsed.path)
+    return uri if uri.startswith("/") else None
+
+
+def _parse_db_timestamp(raw: str | None) -> int:
+    if not raw:
+        return 0
+    s = str(raw).strip().replace(" ", "T")
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", s)
+    if not m:
+        return 0
+    try:
+        return epoch(m.group(1))
+    except ValueError:
+        return 0
+
+
+def has_agy_conversation(session_id: str) -> bool:
+    if (agy_home() / "brain" / session_id).is_dir():
+        return True
+    return agy_title(session_id) is not None
+
+
+def saved_agy_conversations() -> list[str]:
+    brain = agy_home() / "brain"
+    found: set[str] = set()
+    if brain.is_dir():
+        for p in brain.iterdir():
+            if p.is_dir() and not p.name.startswith("."):
+                found.add(p.name)
+    return sorted(found)
+
+
+def agy_conversation_folder(session_id: str) -> str | None:
+    db_path = agy_home() / "conversation_summaries.db"
+    if not db_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
+                (session_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    try:
+        uris = json.loads(row[0])
+    except ValueError:
+        return None
+    if isinstance(uris, list):
+        for uri in uris:
+            p = _parse_uri_path(uri)
+            if p:
+                return p
+    return None
+
+
+def _codex_chat_preview(path: Path) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx == 0:
+                    continue
+                if idx > 35:
+                    break
+                if '"role":"user"' not in line and '"role": "user"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                payload = row.get("payload") or {}
+                if payload.get("role") != "user":
+                    continue
+                content = payload.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict):
+                            txt = _clean_snippet(part.get("text"))
+                            if txt and not txt.startswith("# AGENTS"):
+                                return txt
+                elif isinstance(content, str):
+                    txt = _clean_snippet(content)
+                    if txt:
+                        return txt
+    except OSError:
+        pass
+    return ""
+
+
+def list_saved_chats(
+    project: str | None = None,
+    agent_filter: str | None = None,
+    limit: int = 80,
+    include_in_desk: bool = False,
+) -> list[dict]:
+    """List saved conversations across Claude, agy, and Codex, newest first."""
+    projects = read_json(config_file())
+    if project and project not in projects:
+        raise Refused(f"no project {project!r}: desk project {project} <folder>")
+    registry = read_json(registry_file())
+    claimed: dict[str, str] = {}
+    for key, entry in registry.items():
+        for seg in entry.get("history", []):
+            conv = seg.get("conversation")
+            if conv:
+                claimed[str(conv)] = key
+
+    live_claude_ids = {
+        sid for sid, seen in claude_agents().items() if is_alive(seen)
+    }
+
+    chats: list[dict] = []
+    seen_ids: set[str] = set()
+    scan_cap = max(limit * 2, 60)
+
+    # 1) Saved Claude transcripts (~/.claude/projects/*/*.jsonl)
+    if not agent_filter or agent_filter in claude_like_harnesses():
+        claude_root = Path.home() / ".claude" / "projects"
+        if claude_root.is_dir():
+            if project:
+                slug = stored_as(projects[project])
+                dirs = [
+                    d
+                    for d in claude_root.iterdir()
+                    if d.is_dir()
+                    and (d.name == slug or d.name.startswith(slug + "--claude-worktrees-"))
+                ]
+            else:
+                dirs = [
+                    d
+                    for d in claude_root.iterdir()
+                    if d.is_dir() and not d.name.startswith("-tmp-")
+                ]
+            candidates: list[tuple[float, Path]] = []
+            for d in dirs:
+                for path in d.glob("*.jsonl"):
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    if st.st_size < 256:
+                        continue
+                    candidates.append((st.st_mtime, path))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for mtime, path in candidates[:scan_cap]:
+                cid = path.stem
+                if cid in seen_ids:
+                    continue
+                if not include_in_desk and cid in claimed:
+                    continue
+                title, preview, cwd = _claude_chat_info(path)
+                if not title and not preview:
+                    continue
+                folder = cwd or (projects[project] if project else "")
+                proj = project or project_of(folder, projects)
+                if project and proj != project:
+                    continue
+                if proj == "other" and (folder == "/tmp" or folder.startswith("/tmp/")):
+                    continue
+                display_title = title or preview or cid[:8]
+                seen_ids.add(cid)
+                chats.append(
+                    {
+                        "id": cid,
+                        "agent": "claude",
+                        "project": proj,
+                        "dir": folder,
+                        "title": display_title,
+                        "preview": preview,
+                        "updated_at": int(mtime),
+                        "in_stream": claimed.get(cid),
+                        "live": cid in live_claude_ids,
+                        "suggested_name": unique_stream_name(
+                            proj, display_title, cid, registry
+                        ),
+                    }
+                )
+
+    # 2) Saved agy conversations (conversation_summaries.db)
+    if not agent_filter or agent_filter == "agy":
+        db_path = agy_home() / "conversation_summaries.db"
+        brain_root = agy_home() / "brain"
+        if db_path.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+                try:
+                    rows = conn.execute(
+                        "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status "
+                        "FROM conversation_summaries "
+                        "WHERE parent_conversation_id = '' AND nesting_depth = 0 "
+                        "AND (title != '' OR step_count >= 4) "
+                        "ORDER BY last_modified_time DESC LIMIT ?",
+                        (scan_cap * 2,),
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                rows = []
+            for cid, raw_title, raw_preview, raw_time, raw_uris, raw_status in rows:
+                cid = str(cid or "")
+                if not cid or cid in seen_ids:
+                    continue
+                if not include_in_desk and cid in claimed:
+                    continue
+                if brain_root.is_dir() and not (brain_root / cid).is_dir():
+                    continue
+                folder = ""
+                try:
+                    uris = json.loads(raw_uris or "[]")
+                except ValueError:
+                    uris = []
+                if isinstance(uris, list):
+                    for uri in uris:
+                        p = _parse_uri_path(uri)
+                        if p:
+                            folder = p
+                            break
+                proj = project_of(folder, projects) if folder else "other"
+                if project and proj != project:
+                    continue
+                if proj == "other" and (folder == "/tmp" or folder.startswith("/tmp/")):
+                    continue
+                title = _clean_snippet(raw_title or raw_preview, 90) or cid[:8]
+                preview = _clean_snippet(raw_preview, 110)
+                seen_ids.add(cid)
+                chats.append(
+                    {
+                        "id": cid,
+                        "agent": "agy",
+                        "project": proj,
+                        "dir": folder or (projects.get(proj, "") if proj != "other" else ""),
+                        "title": title,
+                        "preview": preview,
+                        "updated_at": _parse_db_timestamp(raw_time),
+                        "in_stream": claimed.get(cid),
+                        "live": str(raw_status or "") == "CASCADE_RUN_STATUS_RUNNING",
+                        "suggested_name": unique_stream_name(proj, title, cid, registry),
+                    }
+                )
+
+    # 3) Saved Codex conversations (~/.codex/sessions/*/*/*/rollout-*.jsonl)
+    if not agent_filter or agent_filter == "codex":
+        codex_root = codex_sessions()
+        if codex_root.is_dir():
+            rollouts: list[tuple[float, Path]] = []
+            for path in codex_root.glob("*/*/*/rollout-*.jsonl"):
+                try:
+                    rollouts.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+            rollouts.sort(key=lambda item: item[0], reverse=True)
+            for mtime, path in rollouts[:scan_cap]:
+                meta = codex_meta(path)
+                if not meta or meta.get("forked_from_id"):
+                    continue
+                cid = str(meta.get("id") or "")
+                if not cid or cid in seen_ids:
+                    continue
+                if not include_in_desk and cid in claimed:
+                    continue
+                folder = str(meta.get("cwd") or "")
+                proj = project_of(folder, projects) if folder else "other"
+                if project and proj != project:
+                    continue
+                if proj == "other" and (folder == "/tmp" or folder.startswith("/tmp/")):
+                    continue
+                preview = _codex_chat_preview(path)
+                title = preview[:80] if preview else cid[:8]
+                seen_ids.add(cid)
+                chats.append(
+                    {
+                        "id": cid,
+                        "agent": "codex",
+                        "project": proj,
+                        "dir": folder,
+                        "title": title,
+                        "preview": preview,
+                        "updated_at": int(mtime),
+                        "in_stream": claimed.get(cid),
+                        "live": False,
+                        "suggested_name": unique_stream_name(proj, title, cid, registry),
+                    }
+                )
+
+    chats.sort(key=lambda item: (item["updated_at"], item["id"]), reverse=True)
+    return chats[:limit]
+
+
+def _relative_age(ts: int) -> str:
+    if ts <= 0:
+        return "—"
+    diff = max(int(time.time()) - ts, 0)
+    if diff < 60:
+        return "just now"
+    if diff < 3600:
+        return f"{diff // 60}m ago"
+    if diff < 86_400:
+        return f"{diff // 3600}h ago"
+    return f"{diff // 86_400}d ago"
+
+
+def cmd_chats(args: argparse.Namespace) -> None:
+    chats = list_saved_chats(
+        project=args.project,
+        agent_filter=args.agent,
+        limit=args.limit,
+        include_in_desk=args.all,
+    )
+    if args.json:
+        print(json.dumps(chats, indent=2))
+        return
+    if not chats:
+        scope = f" for {args.project}" if args.project else ""
+        print(f"no saved chats found{scope}")
+        return
+    for item in chats:
+        age = _relative_age(item["updated_at"])
+        tag = f" [in {item['in_stream']}]" if item.get("in_stream") else ""
+        live = " [live]" if item.get("live") else ""
+        print(
+            f"{item['id'][:8]}  {item['agent']:6}  {item['project']:14}  {age:8}  {item['title']}{tag}{live}"
+        )
+        if not item.get("in_stream"):
+            proj = item["project"] if item["project"] != "other" else "<project>"
+            agent_flag = f" --agent {item['agent']}" if item["agent"] != "claude" else ""
+            print(
+                f"          desk adopt {item['id'][:8]} {proj} {item['suggested_name']}{agent_flag}"
+            )
 
 
 def cmd_tabs(_: argparse.Namespace) -> None:
@@ -4410,12 +4918,21 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("extra", nargs="*", help="after --, passed to the agent as it is")
     p.set_defaults(run=cmd_new)
 
-    p = sub.add_parser("adopt", help="bring a saved Claude conversation in as a stream")
+    p = sub.add_parser("adopt", help="bring a saved conversation in as a stream")
     p.add_argument("session_id")
     p.add_argument("project")
-    p.add_argument("stream")
+    p.add_argument("stream", nargs="?")
+    p.add_argument("--agent", default="claude", help="harness to resume in (claude, agy, codex, or custom)")
     p.add_argument("--dir")
     p.set_defaults(run=cmd_adopt)
+
+    p = sub.add_parser("chats", help="list saved conversations that can be resumed into a stream")
+    p.add_argument("project", nargs="?", help="filter to one registered project")
+    p.add_argument("--agent", help="filter to one harness (claude, agy, codex)")
+    p.add_argument("--limit", type=int, default=60, help="maximum chats to return")
+    p.add_argument("--all", action="store_true", help="include chats already attached to a desk stream")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(run=cmd_chats)
 
     p = sub.add_parser(
         "move",

@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use crate::config;
 use crate::modals::{
     ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
-    PaletteState, RenameForm, SwitchForm,
+    PaletteState, RenameForm, ResumeChatForm, SwitchForm,
 };
 use crate::model::{
     AppState, format_context_len, format_reset_countdown, short_model_name,
@@ -22,6 +22,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
     match modal {
         ModalState::NewStream(f) => render_new_stream(frame, area, state, f),
         ModalState::NewProject(f) => render_new_project(frame, area, state, f),
+        ModalState::ResumeChat(f) => render_resume_chat(frame, area, state, f),
         ModalState::Rename(f) => render_rename(frame, area, f),
         ModalState::Close(c) => render_close(frame, area, c),
         ModalState::MoveTab(f) => render_move_tab(frame, area, f),
@@ -889,8 +890,253 @@ fn render_palette(frame: &mut Frame, area: Rect, state: &AppState, p: &PaletteSt
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn format_rel_age(ts: i64) -> String {
+    if ts <= 0 {
+        return "—".into();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(ts);
+    let secs = (now - ts).max(0);
+    if secs < 60 {
+        "now".into()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else if secs < 86_400 * 14 {
+        format!("{}d", secs / 86_400)
+    } else {
+        format!("{}w", secs / (86_400 * 7))
+    }
+}
+
+fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &ResumeChatForm) {
+    let rect = centered(area, 94, 28);
+    frame.render_widget(Clear, rect);
+    let block = modal_block("Resume Past Chat into Desk");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let proj_filter = f.selected_project_filter();
+    let proj_color = if proj_filter == "all" {
+        theme::AMBER
+    } else {
+        theme::project_color(proj_filter)
+    };
+    let proj_hint = format!("←/→ ({}/{})", f.project_idx + 1, f.projects.len().max(1));
+
+    let items = f.filtered_chats();
+    let total_all = f.chats.len();
+    let list_budget = inner.height.saturating_sub(11).max(3) as usize;
+    let cursor = f.cursor.min(items.len().saturating_sub(1));
+    let scroll = if cursor >= f.scroll + list_budget {
+        cursor + 1 - list_budget
+    } else if cursor < f.scroll {
+        cursor
+    } else {
+        f.scroll
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let cursor_q = if f.field == 0 { "█" } else { "" };
+    lines.push(Line::from(vec![
+        Span::styled(
+            " Project: ",
+            Style::default()
+                .fg(if f.field == 0 { theme::AMBER } else { theme::QUIET })
+                .add_modifier(if f.field == 0 { Modifier::BOLD } else { Modifier::empty() }),
+        ),
+        Span::styled(
+            format!(" {proj_filter} "),
+            Style::default()
+                .fg(proj_color)
+                .bg(theme::RAISED)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {proj_hint}   "), Style::default().fg(theme::MUTED)),
+        Span::styled("Filter: ", Style::default().fg(theme::QUIET)),
+        Span::styled(
+            format!("{}{cursor_q}", f.query),
+            Style::default().fg(theme::TEXT).add_modifier(if f.field == 0 {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+        ),
+        Span::styled(
+            format!("  ({}/{total_all})", items.len()),
+            Style::default().fg(theme::MUTED),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner.width as usize),
+        Style::default().fg(theme::LINE),
+    )));
+
+    let w = inner.width as usize;
+    if f.loading {
+        lines.push(Line::from(Span::styled(
+            "  Loading saved Claude, agy, and Codex chats…",
+            Style::default().fg(theme::QUIET),
+        )));
+    } else if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No matching past chats. Press ←/→ to switch project filter or clear query.",
+            Style::default().fg(theme::MUTED),
+        )));
+    } else {
+        for (idx, chat) in items.iter().enumerate().skip(scroll).take(list_budget) {
+            let sel = idx == cursor;
+            let bg = if sel { theme::WARM_BG } else { theme::CARD };
+            let badge_w = 5usize;
+            let proj_w = 14usize;
+            let age_str = format_rel_age(chat.updated_at);
+            let live_tag = if chat.live { " ●live" } else { "" };
+            let right = format!("{live_tag} {:>4} ", age_str);
+            let prefix_w = 3 + badge_w + 1 + proj_w + 1;
+            let title_w = w.saturating_sub(prefix_w + right.chars().count() + 1).max(12);
+            let title_trim: String = if chat.title.chars().count() > title_w {
+                format!(
+                    "{}…",
+                    chat.title.chars().take(title_w.saturating_sub(1)).collect::<String>()
+                )
+            } else {
+                chat.title.clone()
+            };
+            let proj_trim: String = if chat.project.chars().count() > proj_w {
+                format!(
+                    "{}…",
+                    chat.project.chars().take(proj_w.saturating_sub(1)).collect::<String>()
+                )
+            } else {
+                chat.project.clone()
+            };
+            let agent_short = config::harness_tag(&chat.agent);
+            let agent_col = match chat.agent.as_str() {
+                "agy" => theme::BLUE,
+                "codex" => theme::MINT,
+                _ => theme::AMBER,
+            };
+            let pcol = if chat.project == "other" {
+                theme::MUTED
+            } else {
+                theme::project_color(&chat.project)
+            };
+            let used = prefix_w + title_trim.chars().count() + right.chars().count();
+            let pad = w.saturating_sub(used);
+            lines.push(
+                Line::from(vec![
+                    Span::styled(
+                        if sel { " ▸ " } else { "   " },
+                        Style::default().fg(if sel { theme::AMBER } else { theme::MUTED }),
+                    ),
+                    Span::styled(
+                        format!("[{:<2}] ", agent_short.chars().take(2).collect::<String>()),
+                        Style::default().fg(agent_col),
+                    ),
+                    Span::styled(format!("{:<width$} ", proj_trim, width = proj_w), Style::default().fg(pcol)),
+                    Span::styled(
+                        title_trim,
+                        Style::default()
+                            .fg(if sel { theme::TEXT } else { theme::QUIET })
+                            .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                    ),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(
+                        live_tag.to_string(),
+                        Style::default().fg(theme::MINT),
+                    ),
+                    Span::styled(
+                        format!(" {:>4} ", age_str),
+                        Style::default().fg(theme::MUTED),
+                    ),
+                ])
+                .style(Style::default().bg(bg)),
+            );
+        }
+    }
+
+    // Pad list area so the footer fields stay pinned at the bottom of the modal.
+    let target_list_lines = 2 + list_budget;
+    while lines.len() < target_list_lines {
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner.width as usize),
+        Style::default().fg(theme::LINE),
+    )));
+
+    // Selected chat details preview
+    if let Some(chat) = f.selected_chat() {
+        let short_id: String = chat.id.chars().take(12).collect();
+        let target_proj = f
+            .target_project_for_selected()
+            .unwrap_or_else(|| "—".into());
+        let dir_short = if chat.dir.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", chat.dir)
+        };
+        let meta = format!(" {short_id} → {target_proj}/{}{dir_short}", f.stream_name);
+        let meta_trim: String = meta.chars().take(w.saturating_sub(1)).collect();
+        lines.push(Line::from(Span::styled(
+            meta_trim,
+            Style::default().fg(theme::QUIET),
+        )));
+    } else {
+        lines.push(Line::from(""));
+    }
+
+    lines.push(field_line(
+        "Stream",
+        f.stream_name.clone(),
+        f.field == 1,
+        "Tab to edit name",
+    ));
+    let agent = f.selected_agent();
+    let agent_hint = if f.agent_choices.len() > 1 {
+        let base = format!("←/→ ({}/{})", f.agent_idx + 1, f.agent_choices.len());
+        let status = agent_status_hint(state, agent, None);
+        if status.is_empty() {
+            base
+        } else {
+            format!("{base} · {status}")
+        }
+    } else {
+        let status = agent_status_hint(state, agent, None);
+        if status.is_empty() {
+            "native harness".into()
+        } else {
+            status
+        }
+    };
+    lines.push(field_line("Harness", agent.into(), f.field == 2, &agent_hint));
+
+    if let Some(err) = &f.error {
+        lines.push(Line::from(Span::styled(
+            format!(" ✕ {err}"),
+            Style::default().fg(theme::CORAL),
+        )));
+    } else if let Some(holder) = &f.park_holder_confirm {
+        lines.push(Line::from(Span::styled(
+            format!(" ⚠ Local GPU held by {holder}. Press Enter again to park it & resume, or Esc."),
+            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            " ↑↓ pick · ←/→ project/harness · Tab field · Enter resume into Desk · Esc cancel",
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn render_help(frame: &mut Frame, area: Rect) {
-    let rect = centered(area, 88, 29);
+    let rect = centered(area, 88, 30);
     frame.render_widget(Clear, rect);
     let block = modal_block("Desk Harness Container — Shortcuts (Esc or ? to close)");
     let inner = block.inner(rect);
@@ -908,7 +1154,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Alt+h / Alt+l / Alt+q", "Move focus between splits / close active split slot"),
         ("Alt+z / Ctrl+Space z", "Zen Zoom full-screen on active harness"),
         ("Mouse, Links & Layout", ""),
-        ("Click / Ctrl+Click URL", "Open any link across all harnesses in your browser"),
+        ("Click / Ctrl+Click", "Open any URL or .md file across all harnesses in your browser"),
         ("Drag borders / Alt+[ ] { }", "Resize Left/Right sidebars (or < > in sidebar; Alt+0 reset)"),
         ("Drag / 2x / 3x click", "Select & auto-copy text inside any pane (logical UTF-8)"),
         ("Drawers & Fleet Ops", ""),
@@ -916,6 +1162,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Alt+u / Ctrl+Space u", "Harness Consumption & Limits (Claude, Gemini, Codex, local)"),
         ("Alt+t / Ctrl+Space t", "Toggle per-stream Companion Shell (Alt+y pastes agent cmd)"),
         ("Alt+n / Alt+N", "New stream modal / New project modal (Ctrl+Space P)"),
+        ("Alt+o / Ctrl+Space o", "Resume past chat (Claude, agy, Codex) into a Desk stream"),
         ("Alt+r / F2 / Ctrl+Space $", "Rename current stream live (zero agent restart)"),
         ("Alt+x / Ctrl+Space X", "Close modal (Park / Remove / End / Move)"),
         ("Alt+s", "Switch harness (claude ↔ codex ↔ agy ↔ local claude-like)"),

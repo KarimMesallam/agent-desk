@@ -162,6 +162,26 @@ pub struct ProjectInfo {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SavedChat {
+    pub id: String,
+    pub agent: String,
+    pub project: String,
+    #[serde(default)]
+    pub dir: String,
+    pub title: String,
+    #[serde(default)]
+    pub preview: String,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub in_stream: Option<String>,
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub suggested_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct QuestionOption {
     pub label: String,
     #[serde(default)]

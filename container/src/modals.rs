@@ -1,6 +1,6 @@
 use crate::actions::OpenTarget;
 use crate::config;
-use crate::model::{AppState, StreamInfo};
+use crate::model::{AppState, SavedChat, StreamInfo};
 
 pub const RUNNERS: [&str; 2] = ["tmux", "aoe"];
 
@@ -8,6 +8,7 @@ pub const RUNNERS: [&str; 2] = ["tmux", "aoe"];
 pub enum ModalState {
     NewStream(NewStreamForm),
     NewProject(NewProjectForm),
+    ResumeChat(ResumeChatForm),
     Rename(RenameForm),
     Close(ClosePrompt),
     MoveTab(MoveTabForm),
@@ -498,10 +499,227 @@ impl DirectiveForm {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResumeChatForm {
+    /// `"all"` followed by registered project names.
+    pub projects: Vec<String>,
+    pub project_idx: usize,
+    /// Target project when resuming an `"other"` (unregistered) chat.
+    pub target_projects: Vec<String>,
+    pub query: String,
+    pub chats: Vec<SavedChat>,
+    pub loading: bool,
+    pub cursor: usize,
+    pub scroll: usize,
+    pub stream_name: String,
+    pub custom_name_edited: bool,
+    pub agent_choices: Vec<String>,
+    pub agent_idx: usize,
+    /// 0=Filter & pick chat, 1=Stream name, 2=Harness
+    pub field: usize,
+    pub error: Option<String>,
+    pub park_holder_confirm: Option<String>,
+}
+
+impl ResumeChatForm {
+    pub fn for_state(state: &AppState, preferred_project: Option<&str>) -> Self {
+        let mut target_projects: Vec<String> =
+            state.fleet.projects.iter().map(|p| p.name.clone()).collect();
+        if target_projects.is_empty() {
+            for s in state.fleet.streams.values() {
+                if s.in_desk && !target_projects.contains(&s.project) {
+                    target_projects.push(s.project.clone());
+                }
+            }
+            target_projects.sort();
+        }
+        let mut projects = vec!["all".to_string()];
+        projects.extend(target_projects.iter().cloned());
+
+        let wanted = preferred_project.or_else(|| {
+            state
+                .active_stream()
+                .filter(|s| s.in_desk)
+                .map(|s| s.project.as_str())
+        });
+        let project_idx = wanted
+            .and_then(|w| projects.iter().position(|p| p == w))
+            .unwrap_or(0);
+
+        Self {
+            projects,
+            project_idx,
+            target_projects,
+            query: String::new(),
+            chats: Vec::new(),
+            loading: true,
+            cursor: 0,
+            scroll: 0,
+            stream_name: String::new(),
+            custom_name_edited: false,
+            agent_choices: vec!["claude".into()],
+            agent_idx: 0,
+            field: 0,
+            error: None,
+            park_holder_confirm: None,
+        }
+    }
+
+    pub fn selected_project_filter(&self) -> &str {
+        self.projects
+            .get(self.project_idx)
+            .map(String::as_str)
+            .unwrap_or("all")
+    }
+
+    pub fn filtered_chats(&self) -> Vec<&SavedChat> {
+        let proj = self.selected_project_filter();
+        let q = self.query.trim().to_lowercase();
+        self.chats
+            .iter()
+            .filter(|c| {
+                if proj != "all" && c.project != proj {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                c.title.to_lowercase().contains(&q)
+                    || c.preview.to_lowercase().contains(&q)
+                    || c.project.to_lowercase().contains(&q)
+                    || c.agent.to_lowercase().contains(&q)
+                    || c.id.to_lowercase().starts_with(&q)
+            })
+            .collect()
+    }
+
+    pub fn selected_chat(&self) -> Option<&SavedChat> {
+        let list = self.filtered_chats();
+        list.get(self.cursor.min(list.len().saturating_sub(1)))
+            .copied()
+    }
+
+    pub fn selected_agent(&self) -> &str {
+        self.agent_choices
+            .get(self.agent_idx)
+            .map(String::as_str)
+            .unwrap_or("claude")
+    }
+
+    pub fn gpu_conflict<'a>(&self, state: &'a AppState) -> Option<&'a str> {
+        let agent = self.selected_agent();
+        if !state.fleet.harness_is_gpu_slot(agent) {
+            return None;
+        }
+        state
+            .fleet
+            .gpu_holder()
+            .or(state.fleet.usage.gpu_holder.as_deref())
+    }
+
+    pub fn target_project_for_selected(&self) -> Option<String> {
+        let chat = self.selected_chat()?;
+        if chat.project != "other" && self.target_projects.contains(&chat.project) {
+            return Some(chat.project.clone());
+        }
+        let filter = self.selected_project_filter();
+        if filter != "all" && self.target_projects.iter().any(|p| p == filter) {
+            return Some(filter.to_string());
+        }
+        self.target_projects.first().cloned()
+    }
+
+    pub fn set_chats(&mut self, chats: Vec<SavedChat>) {
+        self.chats = chats;
+        self.loading = false;
+        self.cursor = 0;
+        self.scroll = 0;
+        // If current project filter has 0 saved chats, automatically widen to "all" so user sees options.
+        if self.filtered_chats().is_empty() && !self.chats.is_empty() && self.project_idx != 0 {
+            self.project_idx = 0;
+        }
+        self.sync_selection(true);
+    }
+
+    pub fn sync_selection(&mut self, reset_name: bool) {
+        let list_len = self.filtered_chats().len();
+        if list_len == 0 {
+            self.cursor = 0;
+            self.scroll = 0;
+            if reset_name {
+                self.stream_name.clear();
+                self.custom_name_edited = false;
+            }
+            self.agent_choices = vec!["claude".into()];
+            self.agent_idx = 0;
+            self.park_holder_confirm = None;
+            return;
+        }
+        if self.cursor >= list_len {
+            self.cursor = list_len - 1;
+        }
+        let (suggested, agent) = {
+            let c = self.filtered_chats()[self.cursor];
+            (c.suggested_name.clone(), c.agent.clone())
+        };
+        if reset_name || !self.custom_name_edited {
+            self.stream_name = suggested;
+            self.custom_name_edited = false;
+        }
+        self.agent_choices = if agent == "claude" || config::harness_is_claude_like(&agent) {
+            let mut choices: Vec<String> = config::configured_agents()
+                .into_iter()
+                .filter(|a| a == "claude" || config::harness_is_claude_like(a))
+                .collect();
+            if !choices.contains(&agent) {
+                choices.insert(0, agent.clone());
+            }
+            choices
+        } else {
+            vec![agent.clone()]
+        };
+        self.agent_idx = self
+            .agent_choices
+            .iter()
+            .position(|a| a == &agent)
+            .unwrap_or(0);
+        self.park_holder_confirm = None;
+    }
+
+    pub fn validate(&self) -> Result<(SavedChat, String, String, String), String> {
+        let Some(chat) = self.selected_chat().cloned() else {
+            return Err("No matching saved chat selected.".into());
+        };
+        if chat.live && chat.agent == "claude" {
+            return Err(
+                "That Claude chat is still open in a terminal — close it there or Move it from the rail."
+                    .into(),
+            );
+        }
+        let Some(project) = self.target_project_for_selected() else {
+            return Err("Register a project first (Alt+N).".into());
+        };
+        let stream = if self.stream_name.trim().is_empty() {
+            chat.suggested_name.clone()
+        } else {
+            self.stream_name.trim().to_string()
+        };
+        if !is_valid_name(&stream) {
+            return Err(
+                "Stream name must be lowercase letters, digits, dot, dash or underscore (max 48)."
+                    .into(),
+            );
+        }
+        let agent = self.selected_agent().to_string();
+        Ok((chat, project, stream, agent))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum PaletteAction {
     OpenStream(String),
     NewStream,
     NewProject,
+    ResumeChat,
     RenameStream,
     CloseStream,
     RestoreStream,
@@ -555,6 +773,7 @@ impl PaletteState {
 
         let cmds = [
             ("New stream", "Alt+n · add stream to a project", PaletteAction::NewStream),
+            ("Resume past chat", "Alt+o / Ctrl+Space o · adopt saved Claude/agy/Codex chat", PaletteAction::ResumeChat),
             ("New project", "Alt+N / Ctrl+Space P · register a project folder", PaletteAction::NewProject),
             ("Harness consumption & limits", "Alt+u / Ctrl+Space u · Claude, Gemini, Codex, local harnesses", PaletteAction::ShowUsage),
             ("Rename stream", "Alt+r · live rename current stream", PaletteAction::RenameStream),

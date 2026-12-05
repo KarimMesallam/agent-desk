@@ -2725,3 +2725,125 @@ class ContainerIntegration(unittest.TestCase):
             os.environ.pop("DESK_TABS_UNDER", None)
             rows = desk.unlisted({}, agents, {"app": "/work/app"})
         self.assertEqual([r["id"] for r in rows], ["ccc33333"])
+
+    def test_desk_chats_lists_and_adopts_across_claude_agy_and_codex(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "webapp"
+            proj_dir.mkdir()
+            desk_home = root / "desk-state"
+            desk_home.mkdir()
+            (desk_home / "projects.json").write_text(json.dumps({"webapp": str(proj_dir)}))
+            (desk_home / "streams.json").write_text(json.dumps({}))
+
+            # 1) Saved Claude transcript
+            claude_proj = root / ".claude" / "projects" / desk.stored_as(str(proj_dir))
+            claude_proj.mkdir(parents=True)
+            claude_id = "11111111-1111-1111-1111-111111111111"
+            (claude_proj / f"{claude_id}.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "cwd": str(proj_dir), "message": {"content": "Fix auth flow in webapp " + ("x" * 240)}}),
+                        json.dumps({"type": "ai-title", "aiTitle": "Auth Flow Fix", "sessionId": claude_id}),
+                    ]
+                )
+                + "\n"
+            )
+
+            # 2) Saved agy conversation in conversation_summaries.db + brain dir
+            agy_dir = root / "agy-home"
+            agy_id = "22222222-2222-2222-2222-222222222222"
+            (agy_dir / "brain" / agy_id).mkdir(parents=True)
+            (agy_dir / "brain" / "33333333-3333-3333-3333-333333333333").mkdir(parents=True)
+            conn = sqlite3.connect(agy_dir / "conversation_summaries.db")
+            conn.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id text, title text, preview text, step_count int, "
+                "last_modified_time text, workspace_uris text, status text, "
+                "parent_conversation_id text, nesting_depth int)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    agy_id,
+                    "Sidebar Polish",
+                    "Make sidebar clean",
+                    12,
+                    "2026-12-05 19:00:00+00:00",
+                    json.dumps([f"file://{proj_dir}"]),
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "",
+                    0,
+                ),
+            )
+            # One-shot headless probe (no title, step_count=2) must be excluded.
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    "33333333-3333-3333-3333-333333333333",
+                    "",
+                    "headless prompt",
+                    2,
+                    "2026-12-05 19:05:00+00:00",
+                    json.dumps([f"file://{proj_dir}"]),
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "",
+                    0,
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            # 3) Saved Codex rollout
+            codex_dir = root / "codex-home" / "sessions" / "2026" / "12" / "05"
+            codex_dir.mkdir(parents=True)
+            codex_id = "44444444-4444-4444-4444-444444444444"
+            (codex_dir / f"rollout-2026-12-05T18-00-00-{codex_id}.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "session_meta", "payload": {"id": codex_id, "cwd": str(proj_dir), "timestamp": "2026-12-05T18:00:00Z"}}),
+                        json.dumps({"type": "response_item", "payload": {"role": "user", "content": [{"text": "Refactor billing worker"}]}}),
+                    ]
+                )
+                + "\n"
+            )
+
+            started = []
+            env = {
+                "DESK_HOME": str(desk_home),
+                "DESK_AGY_HOME": str(agy_dir),
+                "CODEX_HOME": str(root / "codex-home"),
+                "HOME": str(root),
+            }
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(desk, "claude_agents", return_value={}),
+                mock.patch.object(desk, "open_sessions", return_value={}),
+                mock.patch.object(desk, "start", side_effect=lambda entry, resume=False, **kw: started.append((entry["id"], desk.harness_of(entry), desk.conversation_of(entry), resume))),
+            ):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(desk.main(["chats", "webapp", "--json"]), 0)
+                listed = json.loads(out.getvalue())
+                self.assertEqual(
+                    {(c["id"], c["agent"]) for c in listed},
+                    {(claude_id, "claude"), (agy_id, "agy"), (codex_id, "codex")},
+                )
+
+                # Adopt agy chat with auto-derived stream name
+                self.assertEqual(desk.main(["adopt", agy_id[:8], "webapp", "--agent", "agy"]), 0)
+                # Adopt codex chat with explicit stream name
+                self.assertEqual(desk.main(["adopt", codex_id[:8], "webapp", "billing", "--agent", "codex"]), 0)
+                # Adopt claude chat by prefix
+                self.assertEqual(desk.main(["adopt", claude_id[:8], "webapp", "auth-fix"]), 0)
+
+            self.assertEqual(
+                started,
+                [
+                    ("webapp/sidebar-polish", "agy", agy_id, True),
+                    ("webapp/billing", "codex", codex_id, True),
+                    ("webapp/auth-fix", "claude", claude_id, True),
+                ],
+            )
