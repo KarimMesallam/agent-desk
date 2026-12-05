@@ -370,8 +370,15 @@ pub fn render_companion_shell(
     let block = Block::default()
         .title(Line::from(title_spans))
         .title_top(
-            Line::from(Span::styled(" Alt+t to hide ", Style::default().fg(theme::MUTED)))
-                .alignment(Alignment::Right),
+            Line::from(Span::styled(
+                if focused {
+                    " Alt+l:agent · Alt+t:hide "
+                } else {
+                    " Alt+t to focus "
+                },
+                Style::default().fg(theme::MUTED),
+            ))
+            .alignment(Alignment::Right),
         )
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

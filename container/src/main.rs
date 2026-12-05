@@ -2534,13 +2534,16 @@ fn toggle_wall(state: &mut AppState) {
 
 fn toggle_shell(state: &mut AppState) {
     let key = state.active_shell_key();
-    let open = !state.open_companion_shells.contains(&key);
-    state.set_companion_shell_open(&key, open);
-    if open {
+    if state.open_companion_shells.contains(&key) && state.focus == FocusTarget::CompanionShell {
+        state.set_companion_shell_open(&key, false);
+        state.focus = FocusTarget::Stage(state.active_slot);
+    } else {
+        if state.mode == WorkspaceMode::Zen {
+            state.mode = state.prev_non_zen_mode;
+        }
+        state.set_companion_shell_open(&key, true);
         state.rail_skim_force = false;
         state.focus = FocusTarget::CompanionShell;
-    } else if state.focus == FocusTarget::CompanionShell {
-        state.focus = FocusTarget::Stage(state.active_slot);
     }
 }
 
@@ -3839,6 +3842,23 @@ mod tests {
             !st.is_companion_shell_open(),
             "agent-initiated companion shell on desk/improve leaked onto acme/watch!"
         );
+
+        // Alt+t matches Alt+i: closed -> open+focus; open+unfocused -> focus; open+focused -> hide.
+        handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert!(st.is_companion_shell_open());
+        assert_eq!(st.focus, FocusTarget::CompanionShell);
+        // Move focus back to agent via Alt+l (shell stays open).
+        handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert!(st.is_companion_shell_open());
+        assert_eq!(st.focus, FocusTarget::Stage(0));
+        // Alt+t while open+unfocused focuses the shell instead of closing it!
+        handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert!(st.is_companion_shell_open());
+        assert_eq!(st.focus, FocusTarget::CompanionShell);
+        // Second Alt+t while already focused hides it and returns to Stage!
+        handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert!(!st.is_companion_shell_open());
+        assert_eq!(st.focus, FocusTarget::Stage(0));
     }
 
     #[test]
