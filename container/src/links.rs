@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(not(test))]
 use std::process::{Command, Stdio};
 #[cfg(not(test))]
 use std::sync::{Mutex, OnceLock};
@@ -875,10 +874,8 @@ pub fn open_file_link(
         return Err("Binary files cannot be opened in the text viewer.".into());
     }
 
-    if !is_markdown_path(path)
-        && crate::config::code_opener() == "editor"
-        && let Some(template) = crate::config::editor_cmd()
-    {
+    if !is_markdown_path(path) && crate::config::code_opener() == "editor" {
+        let template = crate::config::effective_editor_cmd();
         return open_in_editor(&template, abs_path, fragment);
     }
 
@@ -1342,40 +1339,18 @@ document.querySelectorAll('#v pre,#v blockquote').forEach(el=>{{const b=document
     )
 }
 
-fn split_command_words(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in cmd.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => cur.push(ch),
-            None if matches!(ch, '"' | '\'') => quote = Some(ch),
-            None if ch.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            None => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn open_in_editor(
+fn build_editor_command(
     template: &str,
     abs_path: &str,
     fragment: Option<&str>,
-) -> Result<&'static str, String> {
+) -> Result<(String, Vec<String>), String> {
     let line_num = fragment
         .and_then(|f| f.strip_prefix('L').or_else(|| f.strip_prefix('l')))
         .map(|rest| rest.split('-').next().unwrap_or("1"))
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
 
-    let raw_words = split_command_words(template);
+    let raw_words = crate::config::split_shell_words(template)
+        .map_err(|e| format!("Invalid editor command quoting: {e}"))?;
     if raw_words.is_empty() {
         return Err("Editor command is empty (configure in Settings -> Interface & Files).".into());
     }
@@ -1397,27 +1372,42 @@ fn open_in_editor(
     if !has_path {
         words.push(abs_path.to_string());
     }
+    let exe = words.remove(0);
+    Ok((exe, words))
+}
+
+fn spawn_editor_command(exe: &str, args: &[String]) -> Result<&'static str, String> {
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not launch editor '{exe}': {e}"))?;
+    let _ = std::thread::Builder::new()
+        .name("reap-editor".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok("editor")
+}
+
+fn open_in_editor(
+    template: &str,
+    abs_path: &str,
+    fragment: Option<&str>,
+) -> Result<&'static str, String> {
+    let (exe, args) = build_editor_command(template, abs_path, fragment)?;
 
     #[cfg(test)]
     {
-        let _ = words;
+        let _ = (exe, args);
         return Ok("editor");
     }
 
     #[cfg(not(test))]
     {
-        let exe = words.remove(0);
-        let _ = std::thread::Builder::new()
-            .name("open-editor".into())
-            .spawn(move || {
-                let _ = Command::new(&exe)
-                    .args(&words)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-            });
-        Ok("editor")
+        spawn_editor_command(&exe, &args)
     }
 }
 
@@ -1656,5 +1646,41 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("<blockquote><p>Copyable draft</p></blockquote>"));
+    }
+
+    #[test]
+    fn builds_editor_command_with_line_anchors_and_reports_missing_binary_errors() {
+        let (exe, args) = build_editor_command(
+            crate::config::DEFAULT_EDITOR_CMD,
+            "/tmp/my repo/main.rs",
+            Some("L42-L55"),
+        )
+        .unwrap();
+        assert_eq!(exe, "code");
+        assert_eq!(args, vec!["-g", "/tmp/my repo/main.rs:42"]);
+
+        let (exe2, args2) = build_editor_command(
+            crate::config::DEFAULT_EDITOR_CMD,
+            "/tmp/main.rs",
+            None,
+        )
+        .unwrap();
+        assert_eq!(exe2, "code");
+        assert_eq!(args2, vec!["-g", "/tmp/main.rs"]);
+
+        let (exe3, args3) = build_editor_command(
+            "\"/opt/My Editor/bin/ed\" +{line}",
+            "/tmp/app.py",
+            Some("L19"),
+        )
+        .unwrap();
+        assert_eq!(exe3, "/opt/My Editor/bin/ed");
+        assert_eq!(args3, vec!["+19", "/tmp/app.py"]);
+
+        assert!(build_editor_command("code \"unterminated", "/tmp/a.rs", None).is_err());
+
+        let err = spawn_editor_command("desk-definitely-nonexistent-editor-xyz-999", &[])
+            .unwrap_err();
+        assert!(err.contains("Could not launch editor"));
     }
 }

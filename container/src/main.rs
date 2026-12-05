@@ -3230,7 +3230,14 @@ fn handle_settings_key(
         KeyCode::Char('d') if f.tab == SettingsTab::Projects => {
             if let Some((name, _)) = f.selected_project().cloned() {
                 if f.confirm_delete_project.as_deref() == Some(name.as_str()) {
-                    if f.delete_selected_project().is_ok() {
+                    let active_projects: Vec<String> = state
+                        .fleet
+                        .streams
+                        .values()
+                        .filter(|s| s.in_desk)
+                        .map(|s| s.project.clone())
+                        .collect();
+                    if f.delete_selected_project(&active_projects).is_ok() {
                         state.fleet.projects = f
                             .projects
                             .iter()
@@ -3248,7 +3255,7 @@ fn handle_settings_key(
         KeyCode::Char('o') if f.tab == SettingsTab::Projects => {
             if let Some(path) = config::config_file() {
                 if !path.is_file() {
-                    let _ = f.persist_cfg("Created config.json");
+                    let _ = f.apply_cfg_mutation("Created config.json", None, |_| Ok(()));
                 }
                 match links::open_file_link(
                     &path.to_string_lossy(),
@@ -3307,33 +3314,55 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             let len = f.harness_names.len() as isize;
             let next_idx = ((idx as isize + delta).rem_euclid(len)) as usize;
             let chosen = f.harness_names[next_idx].clone();
-            f.cfg.default_agent = Some(chosen.clone());
-            let _ = f.persist_cfg(&format!("Default harness → {chosen}"));
+            let _ = f.apply_cfg_mutation(&format!("Default harness → {chosen}"), None, |cfg| {
+                cfg.default_agent = Some(chosen);
+                Ok(())
+            });
         }
         (SettingsTab::General, 2) => {
-            f.cfg.default_worktree = !f.cfg.default_worktree;
-            let lbl = if f.cfg.default_worktree { "On" } else { "Off" };
-            let _ = f.persist_cfg(&format!("Default worktree → {lbl}"));
+            let next = !f.cfg.default_worktree;
+            let lbl = if next { "On" } else { "Off" };
+            let _ = f.apply_cfg_mutation(&format!("Default worktree → {lbl}"), None, |cfg| {
+                cfg.default_worktree = next;
+                Ok(())
+            });
         }
         (SettingsTab::General, 3) => {
-            f.cfg.sound.enabled = !f.cfg.sound.enabled;
-            state.sound_muted = !f.cfg.sound.enabled;
-            let lbl = if f.cfg.sound.enabled { "On" } else { "Muted" };
-            let _ = f.persist_cfg(&format!("Notification chime → {lbl}"));
+            let next_enabled = !f.cfg.sound.enabled;
+            let lbl = if next_enabled { "On" } else { "Muted" };
+            if f.apply_cfg_mutation(&format!("Notification chime → {lbl}"), None, |cfg| {
+                cfg.sound.enabled = next_enabled;
+                Ok(())
+            })
+            .is_ok()
+            {
+                state.sound_muted = !next_enabled;
+            }
         }
         (SettingsTab::General, 4) => {
             let step = (f.cfg.sound.volume * 10.0).round() as isize + delta;
             let clamped = step.clamp(0, 10) as f32 / 10.0;
-            f.cfg.sound.volume = clamped;
-            state.pending_sound_volume = Some(clamped);
             let pct = (clamped * 100.0).round() as usize;
-            let _ = f.persist_cfg(&format!("Chime volume → {pct}%"));
+            if f.apply_cfg_mutation(&format!("Chime volume → {pct}%"), None, |cfg| {
+                cfg.sound.volume = clamped;
+                Ok(())
+            })
+            .is_ok()
+            {
+                state.pending_sound_volume = Some(clamped);
+            }
         }
         (SettingsTab::General, 5) => {
-            f.cfg.sound.background_only = !f.cfg.sound.background_only;
-            state.sound_background_only = f.cfg.sound.background_only;
-            let lbl = if f.cfg.sound.background_only { "On" } else { "Off" };
-            let _ = f.persist_cfg(&format!("Background-only chime → {lbl}"));
+            let next = !f.cfg.sound.background_only;
+            let lbl = if next { "On" } else { "Off" };
+            if f.apply_cfg_mutation(&format!("Background-only chime → {lbl}"), None, |cfg| {
+                cfg.sound.background_only = next;
+                Ok(())
+            })
+            .is_ok()
+            {
+                state.sound_background_only = next;
+            }
         }
 
         // Tab 2: Interface & Files
@@ -3369,24 +3398,28 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             let idx = config::BIDI_MODES.iter().position(|m| *m == cur).unwrap_or(0);
             let next = ((idx as isize + delta).rem_euclid(config::BIDI_MODES.len() as isize)) as usize;
             let chosen = config::BIDI_MODES[next];
-            f.cfg.bidi = if chosen == "auto" {
-                None
-            } else {
-                Some(chosen.into())
-            };
-            let _ = f.persist_cfg(&format!("BiDi reordering → {chosen}"));
+            let _ = f.apply_cfg_mutation(&format!("BiDi reordering → {chosen}"), None, |cfg| {
+                cfg.bidi = if chosen == "auto" {
+                    None
+                } else {
+                    Some(chosen.into())
+                };
+                Ok(())
+            });
         }
         (SettingsTab::Interface, 4) => {
             let cur = f.cfg.effective_code_opener();
             let idx = config::CODE_OPENERS.iter().position(|m| *m == cur).unwrap_or(0);
             let next = ((idx as isize + delta).rem_euclid(config::CODE_OPENERS.len() as isize)) as usize;
             let chosen = config::CODE_OPENERS[next];
-            f.cfg.files.code_opener = if chosen == "browser" {
-                None
-            } else {
-                Some(chosen.into())
-            };
-            let _ = f.persist_cfg(&format!("Code file clicks → {chosen}"));
+            let _ = f.apply_cfg_mutation(&format!("Code file clicks → {chosen}"), None, |cfg| {
+                cfg.files.code_opener = if chosen == "browser" {
+                    None
+                } else {
+                    Some(chosen.into())
+                };
+                Ok(())
+            });
         }
         (SettingsTab::Interface, 7) => {
             state.rail_width = None;
@@ -3404,38 +3437,71 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
         }
         (SettingsTab::Harnesses, 5) => {
             let name = f.selected_harness_name().to_string();
-            let cur = f
+            let next = !f
                 .cfg
                 .harnesses
                 .get(&name)
                 .and_then(|h| h.claude_like)
                 .unwrap_or(name == "claude");
-            f.cfg.harnesses.entry(name.clone()).or_default().claude_like = Some(!cur);
-            let _ = f.persist_cfg(&format!("{name}: claude_like → {}", !cur));
+            let name_for_cfg = name.clone();
+            let _ = f.apply_cfg_mutation(
+                &format!("{name}: claude_like → {next}"),
+                Some(&name),
+                |cfg| {
+                    cfg.harnesses.entry(name_for_cfg).or_default().claude_like = Some(next);
+                    Ok(())
+                },
+            );
         }
         (SettingsTab::Harnesses, 6) => {
             let name = f.selected_harness_name().to_string();
-            let cur = f.cfg.harness_supports_worktree(&name);
-            f.cfg.harnesses.entry(name.clone()).or_default().worktree = Some(!cur);
-            let _ = f.persist_cfg(&format!("{name}: worktree → {}", !cur));
+            let next = !f.cfg.harness_supports_worktree(&name);
+            let name_for_cfg = name.clone();
+            let _ = f.apply_cfg_mutation(
+                &format!("{name}: worktree → {next}"),
+                Some(&name),
+                |cfg| {
+                    cfg.harnesses.entry(name_for_cfg).or_default().worktree = Some(next);
+                    Ok(())
+                },
+            );
         }
         (SettingsTab::Harnesses, 7) => {
             let name = f.selected_harness_name().to_string();
-            let cur = f.cfg.harness_native_bidi(&name);
-            f.cfg.harnesses.entry(name.clone()).or_default().native_bidi = Some(!cur);
-            let _ = f.persist_cfg(&format!("{name}: native_bidi → {}", !cur));
+            let next = !f.cfg.harness_native_bidi(&name);
+            let name_for_cfg = name.clone();
+            let _ = f.apply_cfg_mutation(
+                &format!("{name}: native_bidi → {next}"),
+                Some(&name),
+                |cfg| {
+                    cfg.harnesses.entry(name_for_cfg).or_default().native_bidi = Some(next);
+                    Ok(())
+                },
+            );
         }
         (SettingsTab::Harnesses, 8) => {
             let name = f.selected_harness_name().to_string();
-            let entry = f.cfg.harnesses.entry(name.clone()).or_default();
-            let next = if entry.exclusive_slot.as_deref() == Some("gpu") {
+            let next = if f
+                .cfg
+                .harnesses
+                .get(&name)
+                .and_then(|h| h.exclusive_slot.as_deref())
+                == Some("gpu")
+            {
                 None
             } else {
                 Some("gpu".to_string())
             };
             let lbl = next.as_deref().unwrap_or("none").to_string();
-            entry.exclusive_slot = next;
-            let _ = f.persist_cfg(&format!("{name}: exclusive_slot → {lbl}"));
+            let name_for_cfg = name.clone();
+            let _ = f.apply_cfg_mutation(
+                &format!("{name}: exclusive_slot → {lbl}"),
+                Some(&name),
+                |cfg| {
+                    cfg.harnesses.entry(name_for_cfg).or_default().exclusive_slot = next;
+                    Ok(())
+                },
+            );
         }
 
         // Tab 4: Projects (cycle project accent color!)
@@ -3455,12 +3521,14 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
                     .rem_euclid(config::PROJECT_COLOR_CHOICES.len() as isize))
                     as usize;
                 let chosen = config::PROJECT_COLOR_CHOICES[next];
-                if chosen == "auto" {
-                    f.cfg.project_colors.remove(&name);
-                } else {
-                    f.cfg.project_colors.insert(name.clone(), chosen.into());
-                }
-                let _ = f.persist_cfg(&format!("{name} color → {chosen}"));
+                let _ = f.apply_cfg_mutation(&format!("{name} color → {chosen}"), None, |cfg| {
+                    if chosen == "auto" {
+                        cfg.project_colors.remove(&name);
+                    } else {
+                        cfg.project_colors.insert(name, chosen.into());
+                    }
+                    Ok(())
+                });
             }
         }
         _ => {}
@@ -6260,5 +6328,105 @@ mod tests {
 
         // Restore default in-memory config for sibling unit tests.
         config::apply_in_memory(config::UserConfig::default());
+    }
+
+    #[test]
+    fn settings_modal_preserves_quoted_extra_args_guards_project_delete_and_refuses_corrupt_disk_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "desk-settings-ui-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let proj_path = dir.join("projects.json");
+        std::fs::write(&cfg_path, "{\"owner\": \"Alex\"}\n").unwrap();
+        std::fs::write(&proj_path, "{\"desk\": \"/tmp\", \"empty-proj\": \"/tmp\"}\n").unwrap();
+        config::set_test_config_path(Some(cfg_path.clone()));
+        config::set_test_projects_path(Some(proj_path.clone()));
+        config::reload_from_disk().unwrap();
+
+        let mut st = sample_state();
+        // sample_state() already has live in-desk streams under "desk"; add an unused "empty-proj"
+        // so we can verify both guarded refusal and clean deletion on disk.
+        st.fleet.projects = vec![
+            crate::model::ProjectInfo {
+                name: "desk".into(),
+                dir: "/tmp".into(),
+            },
+            crate::model::ProjectInfo {
+                name: "empty-proj".into(),
+                dir: "/tmp".into(),
+            },
+        ];
+
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        // 1) Tab 3: edit extra_args with quoted spaces and verify exact disk persistence.
+        handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        for _ in 0..4 {
+            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        }
+        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        for ch in "--system \"be terse\"".chars() {
+            handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        }
+        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        let disk_cfg = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            disk_cfg.harnesses["claude"].extra_args,
+            vec!["--system", "be terse"]
+        );
+        // Re-opening edit and pressing Enter without changes must NOT split "be terse"!
+        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        let disk_cfg2 = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            disk_cfg2.harnesses["claude"].extra_args,
+            vec!["--system", "be terse"]
+        );
+
+        // 2) Tab 4: deleting "desk" (has a live stream) must be refused; deleting "empty-proj" succeeds on disk.
+        handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(st.fleet.projects.iter().any(|p| p.name == "desk"));
+        handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(!st.fleet.projects.iter().any(|p| p.name == "empty-proj"));
+        let disk_projs: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&std::fs::read_to_string(&proj_path).unwrap()).unwrap();
+        assert!(!disk_projs.contains_key("empty-proj"));
+        assert!(disk_projs.contains_key("desk"));
+
+        // 3) Corrupt config.json on disk: toggling chime mute must fail cleanly without mutating state or clobbering disk!
+        let corrupt = "{ \"owner\": \"Alex\", }\n";
+        std::fs::write(&cfg_path, corrupt).unwrap();
+        handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        for _ in 0..3 {
+            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        }
+        assert!(!st.sound_muted);
+        handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(!st.sound_muted, "sound_muted must stay unchanged when save fails");
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), corrupt);
+        assert!(matches!(
+            &st.modal,
+            Some(ModalState::Settings(f)) if matches!(&f.status_msg, Some((m, true)) if m.contains("Invalid config.json"))
+        ));
+
+        config::set_test_config_path(None);
+        config::set_test_projects_path(None);
+        config::apply_in_memory(config::UserConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

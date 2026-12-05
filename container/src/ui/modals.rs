@@ -1521,10 +1521,10 @@ fn render_settings(
                     value: if h.extra_args.is_empty() {
                         "(none)".into()
                     } else {
-                        h.extra_args.join(" ")
+                        config::join_shell_words(&h.extra_args)
                     },
                     value_color: if h.extra_args.is_empty() { theme::MUTED } else { theme::TEXT },
-                    hint: "Enter edit · space-separated CLI flags".into(),
+                    hint: "Enter edit · shell-quoted CLI flags".into(),
                     swatch: None,
                 },
                 SettingRow {
@@ -1600,19 +1600,21 @@ fn render_settings(
     let footer_h = 2 + usize::from(show_detail_strip) + extra_footer;
     let body_budget = (inner.height as usize).saturating_sub(2 + footer_h).max(2);
 
-    // Compute visible scroll window around `f.row`
+    // Compute visible scroll window around `f.row` and persist scroll smoothly via Cell.
     let total_rows = rows.len();
     let cur_row = f.row.min(total_rows.saturating_sub(1));
     let take_n = body_budget.saturating_sub(usize::from(f.adding_harness.is_some())).max(1);
+    let prev_scroll = f.scroll.get();
     let scroll = if total_rows <= take_n {
         0
-    } else if cur_row >= f.scroll + take_n {
+    } else if cur_row >= prev_scroll + take_n {
         cur_row + 1 - take_n
-    } else if cur_row < f.scroll {
+    } else if cur_row < prev_scroll {
         cur_row
     } else {
-        f.scroll.min(total_rows.saturating_sub(take_n))
+        prev_scroll.min(total_rows.saturating_sub(take_n))
     };
+    f.scroll.set(scroll);
 
     // Top divider with subtle scroll indicator when rows overflow vertically
     let top_divider = if total_rows > take_n {

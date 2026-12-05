@@ -768,7 +768,7 @@ impl SettingsTab {
 pub struct SettingsForm {
     pub tab: SettingsTab,
     pub row: usize,
-    pub scroll: usize,
+    pub scroll: std::cell::Cell<usize>,
     pub cfg: config::UserConfig,
     pub show_rail: bool,
     pub show_inspector: bool,
@@ -785,7 +785,15 @@ pub struct SettingsForm {
 
 impl SettingsForm {
     pub fn for_state(state: &AppState) -> Self {
-        let cfg = config::snapshot();
+        let (mut cfg, load_err) = match config::reload_from_disk() {
+            Ok(fresh) => (fresh, None),
+            Err(e) => (config::snapshot(), Some((format!("✕ {e}"), true))),
+        };
+        // Keep Settings in sync with live runtime mute/background-only toggles (e.g. from Palette).
+        if load_err.is_none() {
+            cfg.sound.enabled = !state.sound_muted;
+            cfg.sound.background_only = state.sound_background_only;
+        }
         let harness_names = cfg.configured_agents();
         let def_agent = cfg.effective_default_agent();
         let harness_idx = harness_names
@@ -803,7 +811,7 @@ impl SettingsForm {
         Self {
             tab: SettingsTab::General,
             row: 0,
-            scroll: 0,
+            scroll: std::cell::Cell::new(0),
             cfg,
             show_rail: state.show_rail,
             show_inspector: state.show_inspector,
@@ -815,7 +823,7 @@ impl SettingsForm {
             projects,
             confirm_delete_project: None,
             editing: None,
-            status_msg: None,
+            status_msg: load_err,
         }
     }
 
@@ -831,7 +839,7 @@ impl SettingsForm {
     pub fn switch_tab(&mut self, tab: SettingsTab) {
         self.tab = tab;
         self.row = 0;
-        self.scroll = 0;
+        self.scroll.set(0);
         self.editing = None;
         self.adding_harness = None;
         self.confirm_delete_harness = None;
@@ -902,13 +910,33 @@ impl SettingsForm {
                 Some(self.selected_harness_cfg().label.unwrap_or_default())
             }
             (SettingsTab::Harnesses, 4) => {
-                Some(self.selected_harness_cfg().extra_args.join(" "))
+                Some(config::join_shell_words(&self.selected_harness_cfg().extra_args))
             }
             (SettingsTab::Harnesses, 9) => {
                 Some(self.selected_harness_cfg().health_url.unwrap_or_default())
             }
             (SettingsTab::Projects, r) => self.projects.get(r).map(|(_, dir)| dir.clone()),
             _ => None,
+        }
+    }
+
+    /// Re-read `config.json` from disk, apply `mutate`, persist atomically, and sync the form.
+    /// Leaves the form and disk untouched if `config.json` is malformed or the write fails.
+    pub fn apply_cfg_mutation<F>(&mut self, ok_msg: &str, select_harness: Option<&str>, mutate: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut config::UserConfig) -> Result<(), String>,
+    {
+        match config::mutate_and_save(mutate) {
+            Ok(saved) => {
+                self.cfg = saved;
+                self.refresh_harness_names(select_harness);
+                self.status_msg = Some((format!("✓ {ok_msg}"), false));
+                Ok(())
+            }
+            Err(e) => {
+                self.status_msg = Some((format!("✕ {e}"), true));
+                Err(e)
+            }
         }
     }
 
@@ -921,47 +949,64 @@ impl SettingsForm {
         };
         match (self.tab, self.row) {
             (SettingsTab::General, 0) => {
-                self.cfg.owner = opt_val;
-                self.persist_cfg("Saved owner name")?;
+                self.apply_cfg_mutation("Saved owner name", None, |cfg| {
+                    cfg.owner = opt_val;
+                    Ok(())
+                })?;
                 Ok(false)
             }
             (SettingsTab::Interface, 5) => {
-                self.cfg.files.editor_cmd = opt_val;
-                self.persist_cfg("Saved editor command")?;
+                if let Some(ref tpl) = opt_val {
+                    config::split_shell_words(tpl)
+                        .map_err(|e| format!("Invalid editor command quoting: {e}"))?;
+                }
+                self.apply_cfg_mutation("Saved editor command", None, |cfg| {
+                    cfg.files.editor_cmd = opt_val;
+                    Ok(())
+                })?;
                 Ok(false)
             }
             (SettingsTab::Interface, 6) => {
-                self.cfg.files.browser = opt_val;
-                self.persist_cfg("Saved browser override")?;
+                self.apply_cfg_mutation("Saved browser override", None, |cfg| {
+                    cfg.files.browser = opt_val;
+                    Ok(())
+                })?;
                 Ok(false)
             }
             (SettingsTab::Harnesses, row @ (1 | 2 | 3 | 4 | 9)) => {
                 let name = self.selected_harness_name().to_string();
-                let entry = self.cfg.harnesses.entry(name.clone()).or_default();
-                match row {
-                    1 => entry.binary = opt_val,
-                    2 => {
-                        entry.tag = opt_val.map(|t| t.chars().take(2).collect());
+                let parsed_args = if row == 4 {
+                    if trimmed.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        Some(
+                            config::split_shell_words(&trimmed)
+                                .map_err(|e| format!("Invalid extra args quoting: {e}"))?,
+                        )
                     }
-                    3 => entry.label = opt_val,
-                    4 => {
-                        entry.extra_args = trimmed
-                            .split_whitespace()
-                            .map(str::to_string)
-                            .collect();
-                    }
-                    9 => {
-                        if let Some(ref u) = opt_val
-                            && !u.starts_with("http://")
-                            && !u.starts_with("https://")
-                        {
-                            return Err("Health URL must start with http:// or https://".into());
-                        }
-                        entry.health_url = opt_val;
-                    }
-                    _ => {}
+                } else {
+                    None
+                };
+                if row == 9
+                    && let Some(ref u) = opt_val
+                    && !u.starts_with("http://")
+                    && !u.starts_with("https://")
+                {
+                    return Err("Health URL must start with http:// or https://".into());
                 }
-                self.persist_cfg(&format!("Updated harness {name}"))?;
+                let ok_msg = format!("Updated harness {name}");
+                self.apply_cfg_mutation(&ok_msg, Some(&name), |cfg| {
+                    let entry = cfg.harnesses.entry(name.clone()).or_default();
+                    match row {
+                        1 => entry.binary = opt_val,
+                        2 => entry.tag = opt_val.map(|t| t.chars().take(2).collect()),
+                        3 => entry.label = opt_val,
+                        4 => entry.extra_args = parsed_args.unwrap_or_default(),
+                        9 => entry.health_url = opt_val,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
                 Ok(false)
             }
             (SettingsTab::Projects, r) => {
@@ -972,8 +1017,10 @@ impl SettingsForm {
                 if expanded.is_empty() || !std::path::Path::new(&expanded).is_dir() {
                     return Err(format!("Folder does not exist: {expanded}"));
                 }
+                let mut map: BTreeMap<String, String> = self.projects.iter().cloned().collect();
+                map.insert(name.clone(), expanded.clone());
+                self.persist_projects_map(&map, &format!("Updated {name} folder"))?;
                 self.projects[r].1 = expanded;
-                self.persist_projects(&format!("Updated {name} folder"))?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -988,12 +1035,15 @@ impl SettingsForm {
         if self.harness_names.iter().any(|h| h == &name) {
             return Err(format!("Harness '{name}' already exists."));
         }
-        self.cfg
-            .harnesses
-            .insert(name.clone(), config::HarnessConfig::default());
-        self.refresh_harness_names(Some(&name));
-        self.persist_cfg(&format!("Added custom harness '{name}'"))?;
-        Ok(())
+        let ok_msg = format!("Added custom harness '{name}'");
+        self.apply_cfg_mutation(&ok_msg, Some(&name), |cfg| {
+            if cfg.harnesses.contains_key(&name) {
+                return Err(format!("Harness '{name}' already exists."));
+            }
+            cfg.harnesses
+                .insert(name.clone(), config::HarnessConfig::default());
+            Ok(())
+        })
     }
 
     pub fn delete_selected_harness(&mut self) -> Result<(), String> {
@@ -1001,45 +1051,43 @@ impl SettingsForm {
         if config::DEFAULT_AGENTS.contains(&name.as_str()) {
             return Err(format!("Built-in harness '{name}' cannot be removed."));
         }
-        self.cfg.harnesses.remove(&name);
-        if self.cfg.default_agent.as_deref() == Some(name.as_str()) {
-            self.cfg.default_agent = None;
-        }
-        self.refresh_harness_names(None);
         self.confirm_delete_harness = None;
-        self.persist_cfg(&format!("Removed custom harness '{name}'"))?;
-        Ok(())
+        let ok_msg = format!("Removed custom harness '{name}'");
+        self.apply_cfg_mutation(&ok_msg, None, |cfg| {
+            cfg.harnesses.remove(&name);
+            if cfg.default_agent.as_deref() == Some(name.as_str()) {
+                cfg.default_agent = None;
+            }
+            Ok(())
+        })
     }
 
-    pub fn delete_selected_project(&mut self) -> Result<String, String> {
+    pub fn delete_selected_project(&mut self, projects_with_streams: &[String]) -> Result<String, String> {
         let Some((name, _)) = self.projects.get(self.row).cloned() else {
             return Err("No project selected.".into());
         };
+        self.confirm_delete_project = None;
+        if projects_with_streams.iter().any(|p| p == &name) {
+            let msg = format!("Close/remove streams in '{name}' before unregistering it.");
+            self.status_msg = Some((format!("✕ {msg}"), true));
+            return Err(msg);
+        }
+        let mut map: BTreeMap<String, String> = self.projects.iter().cloned().collect();
+        map.remove(&name);
+        self.persist_projects_map(&map, &format!("Removed project '{name}'"))?;
         self.projects.remove(self.row);
         if self.row >= self.projects.len() && self.row > 0 {
             self.row -= 1;
         }
-        self.confirm_delete_project = None;
-        self.persist_projects(&format!("Removed project '{name}'"))?;
         Ok(name)
     }
 
-    pub fn persist_cfg(&mut self, ok_msg: &str) -> Result<(), String> {
-        match config::save_and_apply(self.cfg.clone()) {
-            Ok(_) => {
-                self.status_msg = Some((format!("✓ {ok_msg}"), false));
-                Ok(())
-            }
-            Err(e) => {
-                self.status_msg = Some((format!("✕ {e}"), true));
-                Err(e)
-            }
-        }
-    }
-
-    pub fn persist_projects(&mut self, ok_msg: &str) -> Result<(), String> {
-        let map: BTreeMap<String, String> = self.projects.iter().cloned().collect();
-        match config::save_projects_map(&map) {
+    fn persist_projects_map(
+        &mut self,
+        map: &BTreeMap<String, String>,
+        ok_msg: &str,
+    ) -> Result<(), String> {
+        match config::save_projects_map(map) {
             Ok(_) => {
                 self.status_msg = Some((format!("✓ {ok_msg}"), false));
                 Ok(())

@@ -191,6 +191,8 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 ```
 
 - **`owner`**: Name used in handoff notes (defaults to `"User"`).
+- **`default_agent`**: Default harness selected in `Alt+n` and `desk new` (defaults to `"claude"`).
+- **`default_worktree`**: Default state of the git worktree checkbox in `Alt+n` for Claude-like harnesses (`desk new` still uses `--worktree` explicitly).
 - **`project_colors`**: Optional palette overrides (`mint`, `blue`, `rose`, `amber`, `coral`, or `#RRGGBB`). Unlisted projects get a deterministic accent color.
 - **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or register custom harnesses (for example a local-GPU LLM wrapper with `"exclusive_slot": "gpu"` so only one stream holds your GPU at a time, and an optional `"health_url"` probed with a short timeout to display live online/offline status, context window, and loaded model name in `desk usage` and `desk-ui`).
 - **`sound`**: Optional subtle sonar notification bell when an agent finishes or waits for input (`enabled`, `volume`, and `background_only`). Plays via `paplay`/`pw-play`/`aplay` on Linux/WSL and `afplay` on macOS with zero external audio files.

@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(test))]
 use std::sync::{OnceLock, RwLock};
 
 use ratatui::style::Color;
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::theme;
@@ -13,12 +15,101 @@ pub const DEFAULT_SWITCHABLE: [&str; 3] = ["claude", "codex", "agy"];
 pub const PROJECT_COLOR_CHOICES: [&str; 6] = ["auto", "mint", "blue", "rose", "amber", "coral"];
 pub const BIDI_MODES: [&str; 3] = ["auto", "on", "off"];
 pub const CODE_OPENERS: [&str; 2] = ["browser", "editor"];
+pub const DEFAULT_EDITOR_CMD: &str = "code -g {path}:{line}";
+
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Deserialize an optional string loosely (accepting null, strings, numbers, bools) so
+/// configs that Python's `bin/desk` accepts never fail to parse in Rust.
+fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        Some(serde_json::Value::Bool(b)) => Some(b.to_string()),
+        Some(_) => None,
+    })
+}
+
+/// Deserialize `extra_args` loosely like Python's `[str(a) for a in extra_args]`,
+/// accepting strings, numbers, and booleans (ignoring `null`).
+fn deserialize_loose_args<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct LooseArgsVisitor;
+
+    impl<'de> Visitor<'de> for LooseArgsVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of command-line arguments or null")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(v) = seq.next_element::<serde_json::Value>()? {
+                match v {
+                    serde_json::Value::String(s) => out.push(s),
+                    serde_json::Value::Number(n) => out.push(n.to_string()),
+                    serde_json::Value::Bool(b) => out.push(b.to_string()),
+                    serde_json::Value::Null => {}
+                    other => out.push(other.to_string()),
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(LooseArgsVisitor)
+}
+
+fn deserialize_bool_or_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
+fn deserialize_bool_or_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+fn deserialize_f32_or_one<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or(1.0))
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct HarnessConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub binary: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_loose_args"
+    )]
     pub extra_args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_like: Option<bool>,
@@ -26,13 +117,29 @@ pub struct HarnessConfig {
     pub worktree: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_bidi: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub exclusive_slot: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub health_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub tag: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -67,12 +174,20 @@ fn is_false(b: &bool) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SoundConfig {
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_or_true"
+    )]
     pub enabled: bool,
-    #[serde(default = "default_sound_volume")]
+    #[serde(
+        default = "default_sound_volume",
+        deserialize_with = "deserialize_f32_or_one"
+    )]
     pub volume: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_or_false")]
     pub background_only: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for SoundConfig {
@@ -81,44 +196,81 @@ impl Default for SoundConfig {
             enabled: true,
             volume: 1.0,
             background_only: false,
+            extra: BTreeMap::new(),
         }
     }
 }
 
 impl SoundConfig {
     fn is_default(&self) -> bool {
-        self.enabled && (self.volume - 1.0).abs() < 0.005 && !self.background_only
+        self.enabled
+            && (self.volume - 1.0).abs() < 0.005
+            && !self.background_only
+            && self.extra.is_empty()
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FilesConfig {
     /// `"browser"` (Desk `/files` or standalone HTML preview) or `"editor"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub code_opener: Option<String>,
     /// External editor command template when `code_opener == "editor"`, e.g. `code -g {path}:{line}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub editor_cmd: Option<String>,
     /// Optional browser executable override (fallback when `DESK_BROWSER` env is unset).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub browser: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl FilesConfig {
     fn is_empty(&self) -> bool {
-        self.code_opener.is_none() && self.editor_cmd.is_none() && self.browser.is_none()
+        self.code_opener.is_none()
+            && self.editor_cmd.is_none()
+            && self.browser.is_none()
+            && self.extra.is_empty()
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UserConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub owner: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub default_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool_or_false"
+    )]
     pub default_worktree: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
     pub bidi: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_colors: BTreeMap<String, String>,
@@ -138,20 +290,32 @@ static USER_CONFIG: OnceLock<RwLock<UserConfig>> = OnceLock::new();
 #[cfg(test)]
 thread_local! {
     static TEST_CONFIG: std::cell::RefCell<UserConfig> = std::cell::RefCell::new(UserConfig::default());
+    static TEST_CONFIG_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_PROJECTS_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_config_path(path: Option<PathBuf>) {
+    TEST_CONFIG_PATH.with(|cell| *cell.borrow_mut() = path);
+}
+
+#[cfg(test)]
+pub fn set_test_projects_path(path: Option<PathBuf>) {
+    TEST_PROJECTS_PATH.with(|cell| *cell.borrow_mut() = path);
 }
 
 pub fn config_file() -> Option<PathBuf> {
-    if let Ok(h) = std::env::var("DESK_HOME")
-        && !h.is_empty()
-    {
-        return Some(PathBuf::from(h).join("config.json"));
-    }
     #[cfg(test)]
     {
-        None
+        TEST_CONFIG_PATH.with(|cell| cell.borrow().clone())
     }
     #[cfg(not(test))]
     {
+        if let Ok(h) = std::env::var("DESK_HOME")
+            && !h.is_empty()
+        {
+            return Some(PathBuf::from(h).join("config.json"));
+        }
         std::env::var("HOME")
             .ok()
             .filter(|h| !h.is_empty())
@@ -159,33 +323,62 @@ pub fn config_file() -> Option<PathBuf> {
     }
 }
 
-pub fn parse_config(raw: &str) -> UserConfig {
-    serde_json::from_str(raw).unwrap_or_default()
+fn projects_target_file() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_PROJECTS_PATH.with(|cell| cell.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        Some(crate::desk_api::projects_file())
+    }
+}
+
+pub fn parse_config_strict(raw: &str) -> Result<UserConfig, String> {
+    serde_json::from_str::<UserConfig>(raw)
+        .map_err(|e| format!("Invalid config.json (line {}, col {}): {e}", e.line(), e.column()))
+}
+
+fn read_disk_config(path: &Path) -> Result<Option<UserConfig>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(Some(UserConfig::default()));
+            }
+            parse_config_strict(&raw).map(Some)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Could not read {}: {e}", path.display())),
+    }
 }
 
 #[cfg(not(test))]
 fn config_lock() -> &'static RwLock<UserConfig> {
     USER_CONFIG.get_or_init(|| {
         let initial = config_file()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|raw| parse_config(&raw))
+            .and_then(|path| read_disk_config(&path).ok().flatten())
             .unwrap_or_default();
         RwLock::new(initial)
     })
 }
 
-pub fn snapshot() -> UserConfig {
+/// Zero-clone read access to the active in-memory config (fast enough for every render frame).
+pub fn with_config<R>(f: impl FnOnce(&UserConfig) -> R) -> R {
     #[cfg(test)]
     {
-        TEST_CONFIG.with(|cell| cell.borrow().clone())
+        TEST_CONFIG.with(|cell| f(&cell.borrow()))
     }
     #[cfg(not(test))]
     {
-        config_lock()
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        match config_lock().read() {
+            Ok(guard) => f(&guard),
+            Err(_) => f(&UserConfig::default()),
+        }
     }
+}
+
+pub fn snapshot() -> UserConfig {
+    with_config(Clone::clone)
 }
 
 /// Update in-memory configuration immediately without touching disk.
@@ -202,41 +395,89 @@ pub fn apply_in_memory(cfg: UserConfig) {
     }
 }
 
-/// Atomically persist `cfg` to `config.json` (when a config path is active) and hot-apply it in memory.
-pub fn save_and_apply(cfg: UserConfig) -> Result<Option<PathBuf>, String> {
-    let mut cleaned = cfg;
-    cleaned.harnesses.retain(|k, v| !k.trim().is_empty() && (!DEFAULT_AGENTS.contains(&k.as_str()) || !v.is_empty()));
-    cleaned.project_colors.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty() && v.trim() != "auto");
-
-    let saved_path = if let Some(path) = config_file() {
-        write_json_atomic(&path, &cleaned)?;
-        Some(path)
-    } else {
-        None
+/// Reload `config.json` from disk into memory so external edits (e.g. from `[o]` or another
+/// `desk-ui` instance) are immediately visible. Returns `Err` if `config.json` exists on disk
+/// with malformed JSON, leaving the current in-memory config untouched.
+pub fn reload_from_disk() -> Result<UserConfig, String> {
+    let Some(path) = config_file() else {
+        return Ok(snapshot());
     };
-    apply_in_memory(cleaned);
-    Ok(saved_path)
+    let disk = read_disk_config(&path)?;
+    let cfg = disk.unwrap_or_default();
+    apply_in_memory(cfg.clone());
+    Ok(cfg)
+}
+
+fn cleanup_for_save(cfg: &mut UserConfig) {
+    cfg.harnesses
+        .retain(|k, v| !k.trim().is_empty() && (!DEFAULT_AGENTS.contains(&k.as_str()) || !v.is_empty()));
+    cfg.project_colors
+        .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty() && v.trim() != "auto");
+}
+
+/// Read the latest `config.json` from disk, apply a targeted mutation, write atomically, and
+/// hot-apply in memory.
+///
+/// - Refuses to overwrite an existing `config.json` that fails to parse (preventing silent data loss).
+/// - Re-reads disk before applying `mutate` so external edits made via `[o]` or another process
+///   are preserved instead of clobbered.
+pub fn mutate_and_save<F>(mutate: F) -> Result<UserConfig, String>
+where
+    F: FnOnce(&mut UserConfig) -> Result<(), String>,
+{
+    if let Some(path) = config_file() {
+        let mut cfg = read_disk_config(&path)?.unwrap_or_default();
+        mutate(&mut cfg)?;
+        cleanup_for_save(&mut cfg);
+        write_json_atomic(&path, &cfg)?;
+        apply_in_memory(cfg.clone());
+        Ok(cfg)
+    } else {
+        let mut cfg = snapshot();
+        mutate(&mut cfg)?;
+        cleanup_for_save(&mut cfg);
+        apply_in_memory(cfg.clone());
+        Ok(cfg)
+    }
 }
 
 /// Atomically write the project map (`name -> dir`) to `projects.json`.
-pub fn save_projects_map(projects: &BTreeMap<String, String>) -> Result<PathBuf, String> {
-    let path = crate::desk_api::projects_file();
+pub fn save_projects_map(projects: &BTreeMap<String, String>) -> Result<Option<PathBuf>, String> {
+    let Some(path) = projects_target_file() else {
+        return Ok(None);
+    };
     write_json_atomic(&path, projects)?;
-    Ok(path)
+    Ok(Some(path))
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    // Follow symlinks (e.g. GNU stow / dotfiles repos) so atomic rename updates the target
+    // file rather than replacing the symlink with a plain file.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| format!("Could not serialize JSON: {e}"))?;
-    let partial = path.with_extension(format!("partial.{}", std::process::id()));
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial = target.with_extension(format!("partial.{}.{seq}", std::process::id()));
     std::fs::write(&partial, format!("{json}\n"))
         .map_err(|e| format!("Could not write {}: {e}", partial.display()))?;
-    std::fs::rename(&partial, path)
-        .map_err(|e| format!("Could not replace {}: {e}", path.display()))
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&partial, perms);
+    }
+    if let Err(e) = std::fs::rename(&partial, &target) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("Could not replace {}: {e}", target.display()));
+    }
+    Ok(())
 }
 
 impl UserConfig {
@@ -381,6 +622,15 @@ impl UserConfig {
             _ => "browser",
         }
     }
+
+    pub fn effective_editor_cmd(&self) -> &str {
+        self.files
+            .editor_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_EDITOR_CMD)
+    }
 }
 
 pub fn parse_color(raw: &str) -> Option<Color> {
@@ -401,92 +651,199 @@ pub fn parse_color(raw: &str) -> Option<Color> {
 }
 
 pub fn configured_agents() -> Vec<String> {
-    snapshot().configured_agents()
+    with_config(UserConfig::configured_agents)
 }
 
 pub fn default_agent() -> String {
-    snapshot().effective_default_agent()
+    with_config(UserConfig::effective_default_agent)
 }
 
 pub fn default_worktree() -> bool {
-    snapshot().default_worktree
+    with_config(|c| c.default_worktree)
 }
 
 pub fn switchable_agents() -> Vec<String> {
-    snapshot().switchable_agents()
+    with_config(UserConfig::switchable_agents)
 }
 
 pub fn project_color_override(project: &str) -> Option<Color> {
-    snapshot().project_color_override(project)
+    with_config(|c| c.project_color_override(project))
 }
 
 pub fn harness_supports_worktree(agent: &str) -> bool {
-    snapshot().harness_supports_worktree(agent)
+    with_config(|c| c.harness_supports_worktree(agent))
 }
 
 pub fn harness_native_bidi(agent: &str) -> bool {
-    snapshot().harness_native_bidi(agent)
+    with_config(|c| c.harness_native_bidi(agent))
 }
 
 pub fn harness_is_gpu_slot(agent: &str) -> bool {
-    snapshot().harness_is_gpu_slot(agent)
+    with_config(|c| c.harness_is_gpu_slot(agent))
 }
 
 pub fn harness_is_claude_like(agent: &str) -> bool {
-    snapshot().harness_is_claude_like(agent)
+    with_config(|c| c.harness_is_claude_like(agent))
 }
 
 pub fn gpu_harnesses() -> Vec<(String, String)> {
-    snapshot().gpu_harnesses()
+    with_config(UserConfig::gpu_harnesses)
 }
 
 pub fn has_gpu_harness() -> bool {
-    snapshot().has_gpu_harness()
+    with_config(UserConfig::has_gpu_harness)
 }
 
 pub fn harness_tag(agent: &str) -> String {
-    snapshot().harness_tag(agent)
+    with_config(|c| c.harness_tag(agent))
 }
 
 pub fn sound_enabled() -> bool {
-    snapshot().sound.enabled
+    with_config(|c| c.sound.enabled)
 }
 
 pub fn sound_volume() -> f32 {
-    snapshot().sound.volume
+    with_config(|c| c.sound.volume)
 }
 
 pub fn sound_background_only() -> bool {
-    snapshot().sound.background_only
+    with_config(|c| c.sound.background_only)
 }
 
 pub fn bidi_mode() -> String {
-    snapshot().effective_bidi_mode().to_string()
+    with_config(|c| c.effective_bidi_mode().to_string())
 }
 
 pub fn code_opener() -> String {
-    snapshot().effective_code_opener().to_string()
+    with_config(|c| c.effective_code_opener().to_string())
 }
 
-pub fn editor_cmd() -> Option<String> {
-    snapshot()
-        .files
-        .editor_cmd
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+pub fn effective_editor_cmd() -> String {
+    with_config(|c| c.effective_editor_cmd().to_string())
 }
 
 pub fn browser_override() -> Option<String> {
-    snapshot()
-        .files
-        .browser
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    with_config(|c| {
+        c.files
+            .browser
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Split a shell-quoted argument string into words (supporting single/double quotes and backslash
+/// escapes) and returning `Err` on an unterminated quote.
+pub fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    match chars.peek().copied() {
+                        Some(esc @ ('"' | '\\' | '$' | '`')) => {
+                            chars.next();
+                            cur.push(esc);
+                        }
+                        _ => cur.push('\\'),
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                '\\' => {
+                    in_word = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    } else {
+                        return Err("trailing backslash".into());
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    cur.push(ch);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if let Some(q) = quote {
+        return Err(format!("unclosed {q} quote"));
+    }
+    if in_word {
+        words.push(cur);
+    }
+    Ok(words)
+}
+
+/// Format CLI arguments losslessly so arguments containing spaces or quotes round-trip cleanly
+/// through `split_shell_words`.
+pub fn join_shell_words(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| {
+            let needs_quote = w.is_empty()
+                || w.chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+            if !needs_quote {
+                w.clone()
+            } else {
+                let mut out = String::with_capacity(w.len() + 2);
+                out.push('"');
+                for ch in w.chars() {
+                    if matches!(ch, '"' | '\\' | '$' | '`') {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+                out
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "desk-cfg-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn default_config_uses_standard_four_harnesses_without_gpu_slot() {
@@ -504,14 +861,18 @@ mod tests {
         assert_eq!(cfg.harness_tag("custom"), "cu");
         assert_eq!(cfg.effective_bidi_mode(), "auto");
         assert_eq!(cfg.effective_code_opener(), "browser");
+        assert_eq!(cfg.effective_editor_cmd(), DEFAULT_EDITOR_CMD);
+        assert!(cfg.sound.enabled);
+        assert!((cfg.sound.volume - 1.0).abs() < 1e-5);
+        assert!(!cfg.sound.background_only);
     }
 
     #[test]
-    fn parses_custom_harness_and_project_colors_from_json() {
+    fn parses_custom_harness_sound_files_and_python_loose_types_from_json() {
         let raw = r##"{
             "owner": "Alex",
             "default_agent": "local-llm",
-            "default_worktree": true,
+            "default_worktree": null,
             "bidi": "off",
             "project_colors": {
                 "webapp": "rose",
@@ -520,7 +881,7 @@ mod tests {
             "harnesses": {
                 "local-llm": {
                     "binary": "claude-local",
-                    "extra_args": ["--model", "qwen"],
+                    "extra_args": ["--ctx", 8192, "--flag", true],
                     "claude_like": true,
                     "exclusive_slot": "gpu",
                     "health_url": "http://127.0.0.1:8080/health",
@@ -528,22 +889,33 @@ mod tests {
                     "tag": "lg"
                 }
             },
+            "sound": {
+                "enabled": false,
+                "volume": 0.6,
+                "background_only": true,
+                "future_sound_opt": "chime2"
+            },
             "files": {
                 "code_opener": "editor",
-                "editor_cmd": "code -g {path}:{line}"
+                "editor_cmd": "code -g {path}:{line}",
+                "future_files_opt": true
             },
             "future_unknown_key": 42
         }"##;
-        let cfg = parse_config(raw);
+        let cfg = parse_config_strict(raw).expect("loose Python-compatible config should parse");
         assert_eq!(cfg.owner.as_deref(), Some("Alex"));
         assert_eq!(cfg.effective_default_agent(), "local-llm");
-        assert!(cfg.default_worktree);
+        assert!(!cfg.default_worktree);
         assert_eq!(cfg.effective_bidi_mode(), "off");
         assert_eq!(cfg.effective_code_opener(), "editor");
         assert_eq!(cfg.files.editor_cmd.as_deref(), Some("code -g {path}:{line}"));
         assert_eq!(cfg.project_color_override("webapp"), Some(theme::ROSE));
         assert_eq!(cfg.project_color_override("api"), Some(Color::Rgb(0x12, 0xAB, 0x34)));
         assert_eq!(cfg.project_color_override("unknown"), None);
+        assert_eq!(
+            cfg.harnesses["local-llm"].extra_args,
+            vec!["--ctx", "8192", "--flag", "true"]
+        );
         assert!(cfg.configured_agents().contains(&"local-llm".to_string()));
         assert_eq!(
             cfg.switchable_agents(),
@@ -555,15 +927,117 @@ mod tests {
         assert!(cfg.has_gpu_harness());
         assert_eq!(cfg.gpu_harnesses(), vec![("local-llm".into(), "Local GPU".into())]);
         assert_eq!(cfg.harness_tag("local-llm"), "lg");
-        assert!(cfg.sound.enabled);
+        assert!(!cfg.sound.enabled);
+        assert!((cfg.sound.volume - 0.6).abs() < 1e-5);
+        assert!(cfg.sound.background_only);
 
-        // Round-trip serialization preserves unknown keys and all custom harness properties.
+        // Round-trip serialization preserves unknown keys at top-level, sound, and files.
         let serialized = serde_json::to_string_pretty(&cfg).unwrap();
-        let reparsed = parse_config(&serialized);
+        let reparsed = parse_config_strict(&serialized).unwrap();
         assert_eq!(reparsed, cfg);
+        assert_eq!(reparsed.extra.get("future_unknown_key"), Some(&serde_json::json!(42)));
         assert_eq!(
-            reparsed.extra.get("future_unknown_key"),
-            Some(&serde_json::json!(42))
+            reparsed.sound.extra.get("future_sound_opt"),
+            Some(&serde_json::json!("chime2"))
         );
+        assert_eq!(
+            reparsed.files.extra.get("future_files_opt"),
+            Some(&serde_json::json!(true))
+        );
+    }
+
+    #[test]
+    fn mutate_and_save_refuses_to_overwrite_malformed_config_and_preserves_external_edits() {
+        let dir = temp_dir("guard");
+        let cfg_path = dir.join("config.json");
+        set_test_config_path(Some(cfg_path.clone()));
+
+        // 1) Malformed JSON on disk (e.g. trailing comma while hand-editing) must NEVER be clobbered.
+        let broken = "{\n  \"owner\": \"Alex\",\n}\n";
+        std::fs::write(&cfg_path, broken).unwrap();
+        let err = mutate_and_save(|c| {
+            c.default_agent = Some("agy".into());
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("Invalid config.json"), "unexpected err: {err}");
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
+
+        // 2) Valid initial config saved cleanly.
+        std::fs::write(&cfg_path, "{\"owner\": \"Alex\"}\n").unwrap();
+        let initial = reload_from_disk().unwrap();
+        assert_eq!(initial.owner.as_deref(), Some("Alex"));
+
+        // 3) External edit adds a custom harness and project color on disk while desk-ui is running.
+        std::fs::write(
+            &cfg_path,
+            r#"{"owner": "Alex", "project_colors": {"webapp": "mint"}, "harnesses": {"local": {"binary": "my-llm"}}}"#,
+        )
+        .unwrap();
+
+        // 4) Next Settings toggle mutates ONLY sound volume — external edits MUST survive!
+        let saved = mutate_and_save(|c| {
+            c.sound.volume = 0.5;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved.project_colors.get("webapp").map(String::as_str), Some("mint"));
+        assert_eq!(
+            saved.harnesses.get("local").and_then(|h| h.binary.as_deref()),
+            Some("my-llm")
+        );
+        assert!((saved.sound.volume - 0.5).abs() < 1e-5);
+
+        let on_disk = parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(on_disk, saved);
+
+        set_test_config_path(None);
+        apply_in_memory(UserConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_json_atomic_preserves_symlink_target_and_save_projects_map_round_trips() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = temp_dir("symlink");
+        let real_cfg = dir.join("dotfiles-config.json");
+        let link_cfg = dir.join("config.json");
+        std::fs::write(&real_cfg, "{\"owner\": \"Alex\"}\n").unwrap();
+        std::fs::set_permissions(&real_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real_cfg, &link_cfg).unwrap();
+
+        set_test_config_path(Some(link_cfg.clone()));
+        mutate_and_save(|c| {
+            c.default_agent = Some("codex".into());
+            Ok(())
+        })
+        .unwrap();
+
+        // Symlink itself must still be a symlink, target must contain updated JSON, mode kept.
+        assert!(std::fs::symlink_metadata(&link_cfg).unwrap().file_type().is_symlink());
+        let target_raw = std::fs::read_to_string(&real_cfg).unwrap();
+        let parsed = parse_config_strict(&target_raw).unwrap();
+        assert_eq!(parsed.default_agent.as_deref(), Some("codex"));
+        assert_eq!(
+            std::fs::metadata(&real_cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // projects.json round-trip
+        let proj_path = dir.join("projects.json");
+        set_test_projects_path(Some(proj_path.clone()));
+        let mut map = BTreeMap::new();
+        map.insert("acme".into(), "/tmp/acme".into());
+        save_projects_map(&map).unwrap();
+        let disk_projects: BTreeMap<String, String> =
+            serde_json::from_str(&std::fs::read_to_string(&proj_path).unwrap()).unwrap();
+        assert_eq!(disk_projects, map);
+
+        set_test_config_path(None);
+        set_test_projects_path(None);
+        apply_in_memory(UserConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
