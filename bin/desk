@@ -248,7 +248,7 @@ def read_json(path: Path) -> dict:
 
 def write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(".partial")
+    partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
     partial.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
     partial.replace(path)
 
@@ -1634,9 +1634,9 @@ def unlisted(
         waiting = seen.get("waitingFor")
         folder = seen.get("cwd", "")
         project = project_of(folder, projects)
-        # Skip ephemeral scratchpad/test/worktree sessions under /tmp/<subdir> that belong to no
-        # registered project, unless DESK_TABS_UNDER explicitly targets them.
-        if not under and project == "other" and folder.startswith("/tmp/"):
+        # Skip ephemeral scratchpad/test/probe/worktree sessions under /tmp (including bare /tmp)
+        # that belong to no registered project, unless DESK_TABS_UNDER explicitly targets them.
+        if not under and project == "other" and (folder == "/tmp" or folder.startswith("/tmp/")):
             continue
         rows.append(
             {
@@ -3303,13 +3303,15 @@ def _probe_live_gemini(now: datetime.datetime) -> list[dict]:
     agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
     if not Path(agy_bin).is_file():
         return []
+    probe_dir = Path("/tmp/desk-usage-probe")
+    probe_dir.mkdir(parents=True, exist_ok=True)
     try:
         done = subprocess.run(
             [agy_bin, "-p", "/usage", "--output-format", "text"],
             capture_output=True,
             text=True,
             timeout=12,
-            cwd="/tmp",
+            cwd=str(probe_dir),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -3340,6 +3342,8 @@ def _probe_live_claude(now: datetime.datetime) -> dict[str, tuple[datetime.datet
         "project",
         "--strict-mcp-config",
     ]
+    probe_dir = Path("/tmp/desk-usage-probe")
+    probe_dir.mkdir(parents=True, exist_ok=True)
     try:
         done = subprocess.run(
             args,
@@ -3347,7 +3351,7 @@ def _probe_live_claude(now: datetime.datetime) -> dict[str, tuple[datetime.datet
             capture_output=True,
             text=True,
             timeout=20,
-            cwd="/tmp",
+            cwd=str(probe_dir),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):

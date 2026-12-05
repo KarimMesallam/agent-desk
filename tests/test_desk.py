@@ -399,9 +399,16 @@ class Unlisted(unittest.TestCase):
             "asking": {
                 "kind": "interactive",
                 "pid": alive,
-                "cwd": "/tmp",
+                "cwd": "/opt/scratch",
                 "status": "idle",
                 "waitingFor": "permission",
+            },
+            "ephemeral-bare-tmp": {
+                "kind": "interactive",
+                "pid": alive,
+                "cwd": "/tmp",
+                "name": "tmp-0b",
+                "status": "idle",
             },
             "ephemeral-scratch": {
                 "kind": "interactive",
@@ -2703,3 +2710,18 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertIn("p/cl now runs in codex", out_back.getvalue())
                 self.assertIn("switched directly, no handoff needed", out_back.getvalue())
                 self.assertEqual(started, [("p/cl", None)])
+
+    def test_unlisted_skips_bare_tmp_and_tmp_subdirs(self):
+        agents = {
+            "aaa11111": {"kind": "interactive", "pid": os.getpid(), "cwd": "/tmp", "name": "tmp-aa", "status": "idle"},
+            "bbb22222": {"kind": "interactive", "pid": os.getpid(), "cwd": "/tmp/desk-usage-probe", "name": "probe", "status": "idle"},
+            "ccc33333": {"kind": "interactive", "pid": os.getpid(), "cwd": "/work/app", "name": "real-tab", "status": "idle"},
+        }
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(desk, "panes_by_tty", return_value={}),
+            mock.patch.object(desk, "transcript_of", return_value=None),
+        ):
+            os.environ.pop("DESK_TABS_UNDER", None)
+            rows = desk.unlisted({}, agents, {"app": "/work/app"})
+        self.assertEqual([r["id"] for r in rows], ["ccc33333"])

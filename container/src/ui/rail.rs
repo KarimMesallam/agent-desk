@@ -1,58 +1,119 @@
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 
-use crate::model::{AppState, ClickTarget, FocusTarget, HitRegion, RailRow};
+use crate::model::{
+    AppState, ClickTarget, FocusTarget, HitRegion, RailRow, is_selectable_rail_row,
+};
 use crate::theme;
+
+const HEADER_LABEL: Color = Color::Rgb(0x98, 0xA2, 0xB0);
+const HEADER_COUNT: Color = Color::Rgb(0x54, 0x5D, 0x6B);
+const ADD_PROJ_FG: Color = Color::Rgb(0x7D, 0x87, 0x96);
+const NEEDS_HDR_FG: Color = Color::Rgb(0xE8, 0xAE, 0x42);
+const NEEDS_COUNT_FG: Color = Color::Rgb(0x78, 0x60, 0x2C);
+const ATT_NUM_FG: Color = Color::Rgb(0x82, 0x6C, 0x3D);
+const PROJ_NAME_FG: Color = Color::Rgb(0xB4, 0xBD, 0xCB);
+const PROJ_PLUS_FG: Color = Color::Rgb(0x48, 0x50, 0x5E);
+const STREAM_ACTIVE_FG: Color = Color::Rgb(0xF2, 0xF4, 0xF8);
+const STREAM_LIVE_FG: Color = Color::Rgb(0xE8, 0xED, 0xF4);
+const STREAM_IDLE_FG: Color = Color::Rgb(0xB2, 0xBA, 0xC7);
+const STREAM_PARKED_FG: Color = Color::Rgb(0x56, 0x5F, 0x6B);
+const NUM_ACTIVE_FG: Color = Color::Rgb(0x6D, 0x79, 0x8C);
+const TAG_ACTIVE_FG: Color = Color::Rgb(0x84, 0x8F, 0x9F);
+const DOT_IDLE_FG: Color = Color::Rgb(0x4E, 0x56, 0x64);
+const DOT_PARKED_FG: Color = Color::Rgb(0x3F, 0x47, 0x53);
+const MOUNTED_PIP_FG: Color = Color::Rgb(0x4E, 0x6A, 0x99);
+const WORKTREE_FG: Color = Color::Rgb(0x5E, 0xA8, 0x98);
+const DRAFT_FG: Color = Color::Rgb(0xE5, 0xAA, 0x3E);
 
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let focused = state.focus == FocusTarget::Rail;
-    let border_color = if focused { theme::AMBER } else { theme::LINE };
+    let divider_color = if focused { theme::AMBER } else { theme::RAIL_RULE };
 
-    let title = if state.filtering_rail || !state.rail_filter.is_empty() {
-        format!(" /{} ", state.rail_filter)
+    // Frameless dark sidebar separated from Stage by a single right hairline divider.
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(divider_color))
+        .style(Style::default().bg(theme::RAIL_BG));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 10 || inner.height < 3 {
+        return;
+    }
+
+    let w = inner.width as usize;
+
+    // Row 0: Quiet Linear header strip (`  FLEET · 18                  + proj `)
+    let header_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+    let add_proj_label = "+ proj ";
+    let add_proj_w = add_proj_label.chars().count();
+    let show_add = w >= add_proj_w + 14;
+
+    let (left_spans, left_len) = if state.filtering_rail || !state.rail_filter.is_empty() {
+        let label = format!("  /{}", state.rail_filter);
+        let len = label.chars().count();
+        (
+            vec![Span::styled(
+                label,
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            len,
+        )
     } else {
-        format!(" Fleet ({}) ", state.fleet.streams.len())
+        let count_s = format!(" · {}", state.fleet.streams.len());
+        let len = 7 + count_s.chars().count();
+        let fleet_color = if focused { theme::AMBER } else { HEADER_LABEL };
+        (
+            vec![
+                Span::styled(
+                    "  FLEET",
+                    Style::default().fg(fleet_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(count_s, Style::default().fg(HEADER_COUNT)),
+            ],
+            len,
+        )
     };
 
-    let add_proj_label = " [+proj] ";
-    let add_proj_w = add_proj_label.chars().count() as u16;
-    let mut block = Block::default()
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(if focused || state.filtering_rail {
-                    theme::AMBER
-                } else {
-                    theme::QUIET
-                })
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(theme::CARD));
-    if area.width >= add_proj_w + 14 {
-        block = block.title_top(
-            Line::from(Span::styled(add_proj_label, Style::default().fg(theme::MINT)))
-                .alignment(Alignment::Right),
-        );
+    let mut hdr_spans = left_spans;
+    if show_add {
+        let pad = w.saturating_sub(left_len + add_proj_w);
+        hdr_spans.push(Span::raw(" ".repeat(pad)));
+        hdr_spans.push(Span::styled(
+            add_proj_label,
+            Style::default().fg(if focused { theme::MINT } else { ADD_PROJ_FG }),
+        ));
         state.hit_regions.push(HitRegion {
             rect: Rect::new(
-                area.x + area.width.saturating_sub(add_proj_w + 1),
-                area.y,
-                add_proj_w,
+                inner.x + inner.width.saturating_sub(add_proj_w as u16),
+                inner.y,
+                add_proj_w as u16,
                 1,
             ),
             target: ClickTarget::RailNewProject,
         });
     }
+    frame.render_widget(
+        Paragraph::new(Line::from(hdr_spans)).style(Style::default().bg(theme::RAIL_BG)),
+        header_rect,
+    );
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width < 6 || inner.height == 0 {
+    // Row 1: Recessed horizontal hairline below header.
+    let rule_rect = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+    render_hairline(frame, rule_rect, w);
+
+    let list_area = Rect::new(
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+    if list_area.height == 0 {
         return;
     }
 
@@ -61,13 +122,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         .rail_rows(&state.rail_filter, &state.collapsed_projects);
     if rows.is_empty() {
         let msg = if state.rail_filter.is_empty() {
-            "No streams yet. Press Alt+n."
+            "  No streams yet. Press Alt+n."
         } else {
-            "No matches. Press Esc."
+            "  No matches. Press Esc."
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(msg, Style::default().fg(theme::MUTED))),
-            inner,
+            Paragraph::new(Span::styled(msg, Style::default().fg(theme::MUTED)))
+                .style(Style::default().bg(theme::RAIL_BG)),
+            list_area,
         );
         return;
     }
@@ -76,19 +138,22 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         state.rail_cursor = rows.len() - 1;
     }
 
-    let visible_h = inner.height as usize;
+    let visible_h = list_area.height as usize;
     if state.rail_cursor <= 1 {
         state.rail_scroll = 0;
     } else if state.rail_cursor < state.rail_scroll {
-        state.rail_scroll = state.rail_cursor;
+        // Keep the section header directly above the cursor visible when scrolling up.
+        state.rail_scroll = if !is_selectable_rail_row(&rows[state.rail_cursor - 1]) {
+            state.rail_cursor - 1
+        } else {
+            state.rail_cursor
+        };
     } else if state.rail_cursor >= state.rail_scroll + visible_h {
         state.rail_scroll = state.rail_cursor + 1 - visible_h;
     }
 
-    let collisions = state.fleet.checkout_collisions();
     let active_id = state.active_stream_id().map(str::to_string);
     let mounted_ids = state.slots.clone();
-    let w = inner.width as usize;
 
     for (vis_idx, row) in rows
         .iter()
@@ -96,22 +161,23 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         .skip(state.rail_scroll)
         .take(visible_h)
     {
-        let y = inner.y + (vis_idx - state.rail_scroll) as u16;
-        let row_rect = Rect::new(inner.x, y, inner.width, 1);
+        let y = list_area.y + (vis_idx - state.rail_scroll) as u16;
+        let row_rect = Rect::new(list_area.x, y, list_area.width, 1);
         let is_cursor = focused && vis_idx == state.rail_cursor;
 
         match row {
             RailRow::AttentionHeader(n) => {
                 let line = Line::from(vec![
                     Span::styled(
-                        format!(" ⚡ ATTENTION ({n})"),
+                        "  NEEDS YOU",
                         Style::default()
-                            .fg(theme::AMBER)
+                            .fg(NEEDS_HDR_FG)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled(format!(" · {n}"), Style::default().fg(NEEDS_COUNT_FG)),
                 ]);
                 frame.render_widget(
-                    Paragraph::new(line).style(Style::default().bg(theme::WARM_BG)),
+                    Paragraph::new(line).style(Style::default().bg(theme::RAIL_BG)),
                     row_rect,
                 );
             }
@@ -121,88 +187,147 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     target: ClickTarget::RailStream(id.clone()),
                 });
                 if let Some(s) = state.fleet.streams.get(id) {
-                    let is_active = active_id.as_deref() == Some(id.as_str());
                     let bg = if is_cursor {
-                        ratatui::style::Color::Rgb(0x2B, 0x32, 0x3D)
+                        theme::RAIL_CURSOR_BG
                     } else {
-                        theme::WARM_BG
+                        theme::RAIL_ATT_BG
                     };
-                    let (badge, badge_style) =
-                        theme::state_badge(s.normalized_label(), s.finished_mins_ago(), state.spinner_frame);
                     let has_shell_req = state.fleet.pending_shell_requests.contains_key(id);
-                    let has_draft = s.is_open_live() && state.draft_streams.contains(id);
-                    let extra_w = (if has_shell_req { 2 } else { 0 }) + (if has_draft { 2 } else { 0 });
-                    let num = s.number.map(|n| format!("{n:>2} ")).unwrap_or_else(|| " · ".into());
-                    let label = format!("{}/{}", s.project, s.heading());
-                    let max_name = w.saturating_sub(badge.chars().count() + num.len() + extra_w + 3);
-                    let truncated = truncate(&label, max_name);
-                    let pad = w.saturating_sub(
-                        2 + num.len() + truncated.chars().count() + extra_w + badge.chars().count() + 1,
-                    );
-                    let marker = if is_cursor {
-                        "▶"
-                    } else if is_active {
-                        "▸"
+                    let lbl = s.normalized_label();
+                    let fin_mins = s.finished_mins_ago();
+
+                    let (dot, dot_style, pill_text, pill_style) = if lbl == "Needs you" {
+                        (
+                            "● ",
+                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            " ask ".to_string(),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .bg(theme::RAIL_ATT_PILL_BG)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else if has_shell_req {
+                        (
+                            "⌘ ",
+                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            " cmd ".to_string(),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .bg(theme::RAIL_ATT_PILL_BG)
+                                .add_modifier(Modifier::BOLD),
+                        )
                     } else {
-                        " "
+                        let age = fin_mins.map(short_duration).unwrap_or_else(|| "done".into());
+                        (
+                            "✓ ",
+                            Style::default().fg(theme::MINT).add_modifier(Modifier::BOLD),
+                            format!(" {age} "),
+                            Style::default()
+                                .fg(theme::MINT)
+                                .bg(theme::RAIL_DONE_PILL_BG)
+                                .add_modifier(Modifier::BOLD),
+                        )
                     };
+
+                    let bar_color = if lbl == "Needs you" || has_shell_req {
+                        theme::AMBER
+                    } else {
+                        theme::MINT
+                    };
+                    let num = s
+                        .number
+                        .map(|n| format!("{n:>2} "))
+                        .unwrap_or_else(|| " · ".into());
+                    let pill_w = pill_text.chars().count();
+                    let has_draft = s.is_open_live() && state.draft_streams.contains(id);
+                    let draft_w = if has_draft { 2 } else { 0 };
+                    // Guaranteed 1-space gap between truncated name and right pill.
+                    let prefix_w = 1 + num.chars().count() + 2;
+                    let right_w = draft_w + pill_w + 1;
+                    let name_budget = w.saturating_sub(prefix_w + right_w + 1);
+                    let full_label = format!("{}/{}", s.project, s.heading());
+                    let truncated = truncate(&full_label, name_budget);
+                    let pad = w.saturating_sub(prefix_w + truncated.chars().count() + right_w);
+
                     let mut spans = vec![
                         Span::styled(
-                            marker,
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            "▎",
+                            Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(num, Style::default().fg(theme::QUIET)),
+                        Span::styled(num, Style::default().fg(ATT_NUM_FG)),
+                        Span::styled(dot, dot_style),
                         Span::styled(
                             truncated,
-                            Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(STREAM_ACTIVE_FG)
+                                .add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(" ".repeat(pad)),
                     ];
-                    if has_shell_req {
-                        spans.push(Span::styled(
-                            "⌘ ",
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
-                        ));
-                    }
                     if has_draft {
-                        spans.push(Span::styled(
-                            "✎ ",
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
-                        ));
+                        spans.push(Span::styled("✎ ", Style::default().fg(DRAFT_FG)));
                     }
-                    spans.push(Span::styled(badge, badge_style));
+                    spans.push(Span::styled(pill_text, pill_style));
                     spans.push(Span::raw(" "));
-                    let line = Line::from(spans);
-                    frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), row_rect);
+                    frame.render_widget(
+                        Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
+                        row_rect,
+                    );
                 }
             }
-            RailRow::ProjectHeader { name, count, collapsed } => {
-                let add_w = 3u16;
-                let toggle_w = inner.width.saturating_sub(add_w);
+            RailRow::Divider => {
+                render_hairline(frame, row_rect, w);
+            }
+            RailRow::Spacer => {
+                frame.render_widget(
+                    Paragraph::new("").style(Style::default().bg(theme::RAIL_BG)),
+                    row_rect,
+                );
+            }
+            RailRow::ProjectHeader {
+                name,
+                count,
+                collapsed,
+            } => {
+                let add_w = 2u16;
+                let toggle_w = list_area.width.saturating_sub(add_w);
                 state.hit_regions.push(HitRegion {
-                    rect: Rect::new(inner.x, y, toggle_w, 1),
+                    rect: Rect::new(list_area.x, y, toggle_w, 1),
                     target: ClickTarget::RailProjectToggle(name.clone()),
                 });
                 state.hit_regions.push(HitRegion {
-                    rect: Rect::new(inner.x + toggle_w, y, add_w, 1),
+                    rect: Rect::new(list_area.x + toggle_w, y, add_w, 1),
                     target: ClickTarget::RailProjectAdd(name.clone()),
                 });
 
-                let arrow = if *collapsed { "▸" } else { "▾" };
-                let left = format!(" {arrow} {name} ({count})");
-                let pad = w.saturating_sub(left.chars().count() + 3);
-                let bg = if is_cursor { theme::RAISED } else { theme::CARD };
+                let arrow = if *collapsed { "  ▸ " } else { "  ▾ " };
+                let count_s = format!("  {count}");
+                let left_w = 4 + name.chars().count() + count_s.chars().count();
+                let pad = w.saturating_sub(left_w + 2);
+                let bg = if is_cursor {
+                    theme::RAIL_CURSOR_BG
+                } else {
+                    theme::RAIL_BG
+                };
                 let line = Line::from(vec![
+                    Span::styled(arrow, Style::default().fg(theme::project_tint(name))),
                     Span::styled(
-                        left,
+                        name.clone(),
                         Style::default()
-                            .fg(theme::project_color(name))
+                            .fg(PROJ_NAME_FG)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled(count_s, Style::default().fg(theme::RAIL_DIM)),
                     Span::raw(" ".repeat(pad)),
-                    Span::styled("[+]", Style::default().fg(theme::QUIET)),
+                    Span::styled(
+                        "+ ",
+                        Style::default().fg(if is_cursor { HEADER_LABEL } else { PROJ_PLUS_FG }),
+                    ),
                 ]);
-                frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), row_rect);
+                frame.render_widget(
+                    Paragraph::new(line).style(Style::default().bg(bg)),
+                    row_rect,
+                );
             }
             RailRow::Stream(id) | RailRow::OutsideTab(id) => {
                 state.hit_regions.push(HitRegion {
@@ -212,20 +337,30 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 if let Some(s) = state.fleet.streams.get(id) {
                     let is_active = active_id.as_deref() == Some(id.as_str());
                     let is_mounted = mounted_ids.iter().any(|m| m == id);
+                    let lbl = s.normalized_label();
+                    let fin_mins = s.finished_mins_ago();
+
                     let bg = if is_cursor {
-                        ratatui::style::Color::Rgb(0x2B, 0x32, 0x3D)
+                        theme::RAIL_CURSOR_BG
                     } else if is_active {
-                        theme::WARM_BG
+                        theme::RAIL_ACTIVE_BG
                     } else {
-                        theme::CARD
+                        theme::RAIL_BG
                     };
 
-                    let marker = if is_cursor {
-                        Span::styled("▶", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD))
+                    // Left active/cursor/split indicator bar (1 col).
+                    let bar = if is_cursor {
+                        Span::styled(
+                            "▎",
+                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                        )
                     } else if is_active {
-                        Span::styled("▸", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD))
+                        Span::styled(
+                            "▎",
+                            Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+                        )
                     } else if is_mounted {
-                        Span::styled("▪", Style::default().fg(theme::BLUE))
+                        Span::styled("▪", Style::default().fg(MOUNTED_PIP_FG))
                     } else {
                         Span::raw(" ")
                     };
@@ -234,79 +369,173 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         .number
                         .map(|n| format!("{n:>2} "))
                         .unwrap_or_else(|| " · ".into());
-                    let tag = theme::harness_tag(&s.agent);
-                    let (badge, badge_style) =
-                        theme::state_badge(s.normalized_label(), s.finished_mins_ago(), state.spinner_frame);
+                    let num_style = Style::default().fg(if is_active || is_cursor {
+                        NUM_ACTIVE_FG
+                    } else {
+                        theme::RAIL_FAINT
+                    });
 
-                    let mut flags = String::new();
+                    // Left semantic status dot (2 cols: glyph + space).
+                    let (dot_text, dot_style) =
+                        left_status_dot(lbl, fin_mins, state.spinner_frame);
+
+                    // Quiet right metadata: high-signal cues + optional concise state word + aligned harness tag.
+                    let mut right_spans: Vec<Span<'static>> = Vec::new();
+                    let mut right_w = 0usize;
+
                     if state.fleet.pending_shell_requests.contains_key(id) {
-                        flags.push('⌘');
+                        right_spans.push(Span::styled(
+                            "⌘ ",
+                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                        ));
+                        right_w += 2;
                     }
                     if s.is_open_live() && state.draft_streams.contains(id) {
-                        flags.push('✎');
-                    }
-                    if s.worktree.is_some() {
-                        flags.push('⎇');
-                    } else if s.is_open_live()
-                        && s.dir
-                            .as_deref()
-                            .is_some_and(|d| collisions.get(d).copied().unwrap_or(0) > 1)
-                    {
-                        flags.push('⚠');
-                    }
-                    if s.attached {
-                        flags.push('◉');
+                        right_spans.push(Span::styled("✎ ", Style::default().fg(DRAFT_FG)));
+                        right_w += 2;
+                    } else if s.worktree.is_some() {
+                        right_spans.push(Span::styled("⎇ ", Style::default().fg(WORKTREE_FG)));
+                        right_w += 2;
                     }
 
-                    let suffix_len =
-                        1 + tag.len() + 1 + badge.chars().count() + if flags.is_empty() { 0 } else { 1 + flags.chars().count() };
-                    let name_budget = w.saturating_sub(1 + num.len() + suffix_len + 1);
+                    if lbl == "Needs you" {
+                        right_spans.push(Span::styled(
+                            "ask ",
+                            Style::default().fg(DRAFT_FG).add_modifier(Modifier::BOLD),
+                        ));
+                        right_w += 4;
+                    } else if let Some(mins) = fin_mins {
+                        let age = format!("{} ", short_duration(mins));
+                        right_w += age.chars().count();
+                        right_spans.push(Span::styled(age, Style::default().fg(theme::MINT)));
+                    } else if lbl == "Parked" && w >= 26 {
+                        right_spans.push(Span::styled("park ", Style::default().fg(PROJ_PLUS_FG)));
+                        right_w += 5;
+                    } else if lbl == "Stopped" && w >= 26 {
+                        right_spans.push(Span::styled("stop ", Style::default().fg(theme::CORAL)));
+                        right_w += 5;
+                    }
+
+                    let tag = theme::harness_tag(&s.agent);
+                    right_w += tag.chars().count() + 1;
+                    right_spans.push(Span::styled(
+                        tag,
+                        Style::default().fg(if is_active || is_cursor {
+                            TAG_ACTIVE_FG
+                        } else {
+                            theme::RAIL_DIM
+                        }),
+                    ));
+                    right_spans.push(Span::raw(" "));
+
+                    let prefix_w = 1 + num.chars().count() + 2;
+                    let name_budget = w.saturating_sub(prefix_w + right_w + 1);
                     let title = truncate(s.heading(), name_budget);
-                    let used = 1 + num.len() + title.chars().count() + suffix_len;
-                    let pad = w.saturating_sub(used);
+                    let pad = w.saturating_sub(prefix_w + title.chars().count() + right_w);
 
                     let name_style = if !s.is_open_live() {
-                        Style::default().fg(theme::MUTED)
-                    } else if is_active {
-                        Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)
+                        Style::default().fg(STREAM_PARKED_FG)
+                    } else if is_active || is_cursor {
+                        Style::default()
+                            .fg(STREAM_ACTIVE_FG)
+                            .add_modifier(Modifier::BOLD)
+                    } else if matches!(lbl, "Needs you" | "Working") {
+                        Style::default()
+                            .fg(STREAM_LIVE_FG)
+                            .add_modifier(Modifier::BOLD)
+                    } else if fin_mins.is_some() {
+                        Style::default().fg(STREAM_LIVE_FG)
                     } else {
-                        Style::default().fg(theme::TEXT)
+                        Style::default().fg(STREAM_IDLE_FG)
                     };
 
                     let mut spans = vec![
-                        marker,
-                        Span::styled(num, Style::default().fg(theme::MUTED)),
+                        bar,
+                        Span::styled(num, num_style),
+                        Span::styled(dot_text, dot_style),
                         Span::styled(title, name_style),
                         Span::raw(" ".repeat(pad)),
                     ];
-                    if !flags.is_empty() {
-                        let flag_style = if flags.contains('⌘') || flags.contains('✎') {
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)
-                        } else if flags.contains('⚠') {
-                            Style::default().fg(theme::AMBER)
-                        } else if flags.contains('⎇') {
-                            Style::default().fg(theme::MINT)
-                        } else {
-                            Style::default().fg(theme::BLUE)
-                        };
-                        spans.push(Span::styled(flags, flag_style));
-                        spans.push(Span::raw(" "));
-                    }
-                    spans.push(Span::styled(tag, Style::default().fg(theme::MUTED)));
-                    spans.push(Span::raw(" "));
-                    spans.push(Span::styled(badge, badge_style));
+                    spans.extend(right_spans);
 
-                    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)), row_rect);
+                    frame.render_widget(
+                        Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
+                        row_rect,
+                    );
                 }
             }
             RailRow::OutsideHeader(n) => {
-                let line = Line::from(Span::styled(
-                    format!(" ▾ outside desk ({n})"),
-                    Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
-                ));
-                frame.render_widget(Paragraph::new(line).style(Style::default().bg(theme::CARD)), row_rect);
+                let line = Line::from(vec![
+                    Span::styled(
+                        "  OUTSIDE DESK",
+                        Style::default()
+                            .fg(Color::Rgb(0x75, 0x7F, 0x8E))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" · {n}"), Style::default().fg(PROJ_PLUS_FG)),
+                ]);
+                frame.render_widget(
+                    Paragraph::new(line).style(Style::default().bg(theme::RAIL_BG)),
+                    row_rect,
+                );
             }
         }
+    }
+}
+
+fn render_hairline(frame: &mut Frame, rect: Rect, width: usize) {
+    let line = if width > 4 {
+        format!("  {}  ", "─".repeat(width - 4))
+    } else {
+        "─".repeat(width)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(line, Style::default().fg(theme::RAIL_RULE)))
+            .style(Style::default().bg(theme::RAIL_BG)),
+        rect,
+    );
+}
+
+fn left_status_dot(
+    state_label: &str,
+    finished_mins: Option<i64>,
+    spin: usize,
+) -> (String, Style) {
+    if state_label == "Needs you" {
+        return (
+            "● ".to_string(),
+            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+        );
+    }
+    if state_label == "Working" {
+        return (
+            format!("{} ", theme::spinner(spin)),
+            Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+        );
+    }
+    if finished_mins.is_some() {
+        return (
+            "✓ ".to_string(),
+            Style::default().fg(theme::MINT).add_modifier(Modifier::BOLD),
+        );
+    }
+    match state_label {
+        "Parked" => ("◌ ".to_string(), Style::default().fg(DOT_PARKED_FG)),
+        "Stopped" => (
+            "✕ ".to_string(),
+            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+        ),
+        _ => ("· ".to_string(), Style::default().fg(DOT_IDLE_FG)),
+    }
+}
+
+fn short_duration(mins: i64) -> String {
+    if mins < 60 {
+        format!("{mins}m")
+    } else if mins < 1440 {
+        format!("{}h", mins / 60)
+    } else {
+        format!("{}d", mins / 1440)
     }
 }
 

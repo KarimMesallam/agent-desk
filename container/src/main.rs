@@ -3952,8 +3952,8 @@ mod tests {
             }
             screen.push('\n');
         }
-        assert!(screen.contains("[+proj]"), "Rail missing [+proj] button!");
-        assert!(screen.contains("gamma (0)"), "New empty project missing from Rail!");
+        assert!(screen.contains("+ proj"), "Rail missing + proj button!");
+        assert!(screen.contains("gamma  0"), "New empty project missing from Rail!");
     }
 
     #[test]
@@ -4983,5 +4983,63 @@ mod tests {
             }
             other => panic!("expected ActionCmd::DismissRequest, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn quiet_linear_rail_renders_clean_left_status_gutter_without_emojis_or_collision_spam() {
+        let mut st = sample_state();
+        // Add a parked stream + duplicate-dir live stream to verify zero `⏸`/`⚡`/`⚠` noise.
+        let mut parked = st.fleet.streams["desk/improve"].clone();
+        parked.id = "acme/parked-one".into();
+        parked.project = "acme".into();
+        parked.name = "parked-one".into();
+        parked.state = "parked".into();
+        parked.state_label = "Parked".into();
+        st.fleet.streams.insert(parked.id.clone(), parked);
+
+        let mut twin = st.fleet.streams["acme/watch"].clone();
+        twin.id = "acme/twin".into();
+        twin.name = "twin".into();
+        twin.state = "idle".into();
+        twin.state_label = "Idle".into();
+        st.fleet.streams.insert(twin.id.clone(), twin);
+
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        let mut term = Terminal::new(TestBackend::new(200, 45)).unwrap();
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+
+        let buf = term.backend().buffer();
+        // Extract just the left 38-col rail below top bar.
+        let mut rail_text = String::new();
+        for y in 1..44 {
+            for x in 0..38 {
+                rail_text.push_str(buf[(x, y)].symbol());
+            }
+            rail_text.push('\n');
+        }
+        assert!(rail_text.contains("FLEET ·"), "missing FLEET header:\n{rail_text}");
+        assert!(rail_text.contains("NEEDS YOU · 1"), "missing NEEDS YOU section:\n{rail_text}");
+        assert!(rail_text.contains("+ proj"), "missing + proj control:\n{rail_text}");
+        assert!(rail_text.contains("◌ parked-one"), "missing quiet parked glyph:\n{rail_text}");
+        assert!(rail_text.contains("park"), "missing park label:\n{rail_text}");
+        assert!(!rail_text.contains('⏸'), "color emoji ⏸ leaked into rail:\n{rail_text}");
+        assert!(!rail_text.contains('⚡'), "color emoji ⚡ leaked into rail:\n{rail_text}");
+        assert!(!rail_text.contains('⚠'), "shared-checkout ⚠ spam leaked into rail:\n{rail_text}");
+        assert!(
+            st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::RailNewProject)),
+            "RailNewProject hit region missing"
+        );
+        assert!(
+            st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::RailProjectToggle(_))),
+            "RailProjectToggle hit region missing"
+        );
+        assert!(
+            st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::RailProjectAdd(_))),
+            "RailProjectAdd hit region missing"
+        );
     }
 }

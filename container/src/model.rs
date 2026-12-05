@@ -359,6 +359,8 @@ pub struct FleetCounts {
 pub enum RailRow {
     AttentionHeader(usize),
     AttentionStream(String),
+    Divider,
+    Spacer,
     ProjectHeader { name: String, count: usize, collapsed: bool },
     Stream(String),
     OutsideHeader(usize),
@@ -645,6 +647,7 @@ impl Fleet {
             for s in urgent {
                 rows.push(RailRow::AttentionStream(s.id.clone()));
             }
+            rows.push(RailRow::Divider);
         }
 
         // Group desk streams by project (including registered projects with 0 streams when unfiltered).
@@ -666,7 +669,10 @@ impl Fleet {
             }
         }
 
-        for (project, mut list) in by_project {
+        for (proj_idx, (project, mut list)) in by_project.into_iter().enumerate() {
+            if proj_idx > 0 {
+                rows.push(RailRow::Spacer);
+            }
             list.sort_by(|a, b| a.urgency_rank().cmp(&b.urgency_rank()).then(a.name.cmp(&b.name)));
             let is_collapsed = collapsed.contains(&project) && q.is_empty();
             rows.push(RailRow::ProjectHeader {
@@ -682,6 +688,9 @@ impl Fleet {
         }
 
         if !outside.is_empty() {
+            if !rows.is_empty() {
+                rows.push(RailRow::Spacer);
+            }
             outside.sort_by(|a, b| a.project.cmp(&b.project).then(a.heading().cmp(b.heading())));
             rows.push(RailRow::OutsideHeader(outside.len()));
             for s in outside {
