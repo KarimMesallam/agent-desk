@@ -10,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -484,7 +485,7 @@ class TmuxConfig(unittest.TestCase):
         self.assertIn("desk rm --park", run("list-keys", "-T", "prefix", "X").stdout)
         notes = run("list-keys", "-N", "-T", "prefix").stdout
         for key in "swnShat$X":
-            self.assertRegex(notes, rf"(?m)^{re.escape(key)}\s+\S")
+            self.assertRegex(notes, rf"(?m)^(?:\S+\s+)?{re.escape(key)}\s+\S")
         desk_bin = (
             run("show-environment", "-g", "DESK_BIN").stdout.strip().split("=", 1)[1]
         )
@@ -557,7 +558,8 @@ class LocalSlot(unittest.TestCase):
             self.assertIsNone(
                 desk.local_slot_holder(registry, {"a/two": running["a/two"]})
             )
-            exited = {"a/one": {"attached": False, "command": "zsh"}}
+            shell_name = Path(os.environ.get("SHELL") or "/bin/sh").name
+            exited = {"a/one": {"attached": False, "command": shell_name}}
             self.assertIsNone(desk.local_slot_holder(registry, exited))
 
 
@@ -670,9 +672,7 @@ class Rename(unittest.TestCase):
                     "SHELL": "/bin/bash",
                 },
             ),
-            mock.patch.object(
-                desk, "agent_command", return_value=["sh", "-c", FAKE_AGENT]
-            ),
+            mock.patch.object(desk, "agent_command", return_value=FAKE_AGENT_CMD),
             mock.patch.object(
                 desk,
                 "tell_desk",
@@ -772,11 +772,18 @@ if __name__ == "__main__":
 
 
 # An agent stand-in: shows a question dialog, takes one key, then echoes whatever it is sent.
-FAKE_AGENT = (
-    "printf 'Which size?\\n1. Small\\n2. Large\\nEnter to select\\n'; stty -icanon -echo; "
-    "c=$(dd bs=1 count=1 2>/dev/null); printf '\\033[2J\\033[H'; echo \"picked $c\"; "
-    "stty icanon echo; exec cat"
+# Uses Python rather than `sh -c` because macOS `/bin/sh` reports process name `bash`, matching `$SHELL`.
+FAKE_AGENT_PY = (
+    "import os, sys, termios, tty; "
+    "sys.stdout.write('Which size?\\n1. Small\\n2. Large\\nEnter to select\\n'); "
+    "sys.stdout.flush(); "
+    "fd = sys.stdin.fileno(); old = termios.tcgetattr(fd); "
+    "tty.setcbreak(fd); c = sys.stdin.read(1); "
+    "termios.tcsetattr(fd, termios.TCSADRAIN, old); "
+    "sys.stdout.write('\\033[2J\\033[Hpicked ' + c + '\\n'); sys.stdout.flush(); "
+    "os.execvp('cat', ['cat'])"
 )
+FAKE_AGENT_CMD = [sys.executable, "-c", FAKE_AGENT_PY]
 
 
 class History(unittest.TestCase):
@@ -1531,9 +1538,7 @@ class AnyPane(unittest.TestCase):
             "120",
             "-y",
             "30",
-            "sh",
-            "-c",
-            FAKE_AGENT,
+            *FAKE_AGENT_CMD,
         )
         self.pane = desk.tmux(
             "display-message", "-p", "-t", "=squad_work:", "#{pane_id}"
@@ -1686,9 +1691,7 @@ class Cleared(unittest.TestCase):
                     "SHELL": "/bin/bash",
                 },
             ),
-            mock.patch.object(
-                desk, "agent_command", return_value=["sh", "-c", FAKE_AGENT]
-            ),
+            mock.patch.object(desk, "agent_command", return_value=FAKE_AGENT_CMD),
         ]
         for patch in patches:
             patch.start()
@@ -1912,9 +1915,7 @@ class SplitWindow(unittest.TestCase):
                     "SHELL": "/bin/bash",
                 },
             ),
-            mock.patch.object(
-                desk, "agent_command", return_value=["sh", "-c", FAKE_AGENT]
-            ),
+            mock.patch.object(desk, "agent_command", return_value=FAKE_AGENT_CMD),
         ]
         for patch in patches:
             patch.start()
