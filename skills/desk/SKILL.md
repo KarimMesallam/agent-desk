@@ -1,11 +1,12 @@
 ---
 name: desk
 description: >-
-  Operate the Desk CLI & TUI harness (tmux coding-agent streams): hand work off or start streams/projects,
-  open a companion terminal for the user to run local sudo/interactive commands, check per-harness quota
-  consumption and switch harnesses, or supervise/autopilot multiple streams at once. Use when handing work
-  to another session, asking what streams are doing, needing the user to run a sudo/interactive command in a
-  terminal, checking harness limits, or managing multiple Desk conversations via the harness.
+  Operate the Desk CLI & TUI harness (tmux coding-agent streams): stage a command in the per-stream
+  companion shell (`desk shell`) whenever a task needs `sudo`, interactive auth/login/2FA, an irreversible
+  push/deploy/migration for user confirmation, or an interactive TUI/REPL; hand work off or start
+  streams/projects; check per-harness quota consumption and switch harnesses; or supervise multiple streams
+  at once. Use whenever `$DESK_STREAM` is set and a step needs human confirmation or an interactive shell,
+  or when managing Desk streams, handoffs, or harness limits.
 ---
 
 # desk
@@ -22,21 +23,26 @@ Pick the branch that fits the task:
 
 ## Companion terminal (`desk shell`)
 
-When a task requires `sudo`, an interactive login, a hardware/password prompt, or human eyes in a shell for
-this stream, open the stream's `Alt+t` Companion Shell directly inside the Desk TUI instead of asking the
-user to open a separate terminal:
+Works identically across **every harness** (`claude`, `agy`, `codex`, `opencode`, and custom harnesses).
+Whenever a step needs human authority or an interactive TTY — instead of asking the user to open a separate
+terminal — open this stream's `Alt+t` Companion Shell directly inside the Desk TUI:
+
+- **Privileged / `sudo` commands** (`sudo systemctl ...`, `apt`/`brew` installs, `/etc/*` edits)
+- **Interactive auth, 2FA & secrets** (`gh auth login`, `aws sso login`, `docker login`, `npm login`, DB passphrases — keeps credentials out of model context)
+- **Irreversible / high-blast-radius actions** (`git push`, `gh repo create --public`, production deploys, `terraform apply`, live DB migrations, release tags)
+- **Interactive TUIs / REPLs** (`git rebase -i`, `git add -p`, `psql`/`mysql`)
 
 ```sh
 desk shell --note "<short reason>" --cmd "<single runnable command>"
 ```
 
-- **Auto-detection:** omit the stream argument when running inside a Desk stream (resolved from `$TMUX_PANE`
-  or folder); pass `desk shell <project/stream> ...` when targeting another stream. Add `--cwd <dir>` to open
-  in a different folder.
-- **Claude Code sessions** with the `desk` MCP server may call `open_terminal(note, cmd)` equivalently.
+- **Auto-detection:** omit the stream argument when running inside a Desk stream (resolved automatically from
+  `$DESK_STREAM`, `$TMUX_PANE` / `#{session_group}`, or folder); pass `desk shell <project/stream> ...` to
+  target another stream. Add `--cwd <dir>` to open in a different folder.
+- **MCP alternative:** harnesses connected to `bin/desk-mcp` may call `open_terminal(note, cmd)` equivalently.
 - **Safety invariant:** pass one single-line command (join steps with `&&`). `desk shell` stages the command
   in the TUI banner and prompt **without executing it** — the user reviews it, presses Enter (or `Alt+y` /
-  `[Paste]`), and enters their password.
+  `[Paste]`), and enters any password/confirmation directly.
 - **Background behavior:** if the user is focused on another stream, Desk leaves their focus untouched, marks
   this stream with `⌘` in Attention (`Alt+a`), and pops the shell open the moment they switch here.
 - **Done when:** `desk shell` prints `opened companion shell` or `queued companion shell`, and you tell the

@@ -968,6 +968,8 @@ def start(
         # the shell's own update question would otherwise sit in front of the agent
         "-e",
         "DISABLE_AUTO_UPDATE=true",
+        "-e",
+        f"DESK_STREAM={entry['id']}",
         "-s",
         name,
         "-c",
@@ -2359,6 +2361,7 @@ def cmd_rename(args: argparse.Namespace) -> None:
     # An Agent of Empires session keeps the name AoE gave it; only the stream's entry moves.
     if running and runner_of(entry) == "tmux":
         tmux("rename-session", "-t", "=" + tmux_name(old), tmux_name(new))
+        tmux("set-environment", "-t", "=" + tmux_name(new), "DESK_STREAM", new, check=False)
     del registry[old]
     entry.update(id=new, stream=args.name)
     registry[new] = entry
@@ -3754,6 +3757,27 @@ def remove_agy_hooks(
     return f"{prefix}remove '{hook_name}' from {hooks_path} (kept {len(remaining)} existing hook(s))"
 
 
+def harness_skill_links() -> list[tuple[str, Path]]:
+    """Standard per-harness skill discovery paths for `claude`, `agy`, `codex`, and `opencode`."""
+    home_dir = Path.home()
+    return [
+        ("claude", home_dir / ".claude" / "skills" / "desk"),
+        ("agy", home_dir / ".gemini" / "config" / "skills" / "desk"),
+        ("codex", home_dir / ".codex" / "skills" / "desk"),
+        ("opencode", home_dir / ".config" / "opencode" / "skills" / "desk"),
+    ]
+
+
+def _harness_config_root(harness: str) -> Path:
+    home_dir = Path.home()
+    return {
+        "claude": home_dir / ".claude",
+        "agy": home_dir / ".gemini" / "config",
+        "codex": home_dir / ".codex",
+        "opencode": home_dir / ".config" / "opencode",
+    }[harness]
+
+
 def cmd_init(args: argparse.Namespace) -> None:
     """First-time setup: check dependencies, create config, wire agy hooks, and install the bundled agent skill."""
     tmux_v = subprocess.run(
@@ -3858,15 +3882,41 @@ def cmd_init(args: argparse.Namespace) -> None:
             "installed_by_desk": installed_by_desk,
         }
         if not os.environ.get("DESK_SKILL_DIR"):
-            claude_link = Path.home() / ".claude" / "skills" / "desk"
-            created_link = bool(prev_skill.get("created_claude_symlink"))
-            if not claude_link.exists() and not claude_link.is_symlink():
-                claude_link.parent.mkdir(parents=True, exist_ok=True)
-                claude_link.symlink_to(dest_root)
-                created_link = True
-                print(f"  symlink:  linked {claude_link} -> {dest_root}")
-            skill_meta["claude_symlink"] = str(claude_link)
-            skill_meta["created_claude_symlink"] = created_link
+            prev_links_by_path: dict[str, bool] = {}
+            if isinstance(prev_skill.get("symlinks"), list):
+                for item in prev_skill["symlinks"]:
+                    if isinstance(item, dict) and item.get("path"):
+                        prev_links_by_path[str(item["path"])] = bool(
+                            item.get("created_by_desk")
+                        )
+            elif prev_skill.get("claude_symlink"):
+                prev_links_by_path[str(prev_skill["claude_symlink"])] = bool(
+                    prev_skill.get("created_claude_symlink")
+                )
+
+            symlinks_meta: list[dict] = []
+            for harness, link_path in harness_skill_links():
+                should_link = (
+                    harness == "claude"
+                    or harness in detected_names
+                    or _harness_config_root(harness).is_dir()
+                )
+                if not should_link and str(link_path) not in prev_links_by_path:
+                    continue
+                created_by_desk = prev_links_by_path.get(str(link_path), False)
+                if not link_path.exists() and not link_path.is_symlink():
+                    link_path.parent.mkdir(parents=True, exist_ok=True)
+                    link_path.symlink_to(dest_root)
+                    created_by_desk = True
+                    print(f"  symlink:  linked {link_path} -> {dest_root} ({harness})")
+                symlinks_meta.append(
+                    {
+                        "harness": harness,
+                        "path": str(link_path),
+                        "created_by_desk": created_by_desk,
+                    }
+                )
+            skill_meta["symlinks"] = symlinks_meta
         manifest["skill"] = skill_meta
 
     write_json(manifest_path, manifest)
@@ -3920,25 +3970,39 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
             else Path.home() / ".agents" / "skills" / "desk"
         )
     )
-    claude_link = (
-        Path(skill_meta["claude_symlink"])
-        if skill_meta.get("claude_symlink")
-        else (None if os.environ.get("DESK_SKILL_DIR") else Path.home() / ".claude" / "skills" / "desk")
-    )
-    if claude_link is not None and claude_link.is_symlink():
+    link_entries: list[tuple[Path, bool]] = []
+    seen_link_paths: set[str] = set()
+    if isinstance(skill_meta.get("symlinks"), list):
+        for item in skill_meta["symlinks"]:
+            if isinstance(item, dict) and item.get("path"):
+                p = Path(str(item["path"]))
+                link_entries.append((p, bool(item.get("created_by_desk"))))
+                seen_link_paths.add(str(p))
+    elif skill_meta.get("claude_symlink"):
+        p = Path(str(skill_meta["claude_symlink"]))
+        link_entries.append((p, bool(skill_meta.get("created_claude_symlink"))))
+        seen_link_paths.add(str(p))
+    if not os.environ.get("DESK_SKILL_DIR"):
+        for _, default_link in harness_skill_links():
+            if str(default_link) not in seen_link_paths:
+                link_entries.append((default_link, False))
+
+    for link_path, created_by_desk in link_entries:
+        if not link_path.is_symlink():
+            continue
         try:
-            points_to_desk_skill = claude_link.resolve() == skill_dir.resolve()
+            points_to_desk_skill = link_path.resolve() == skill_dir.resolve()
         except OSError:
             points_to_desk_skill = False
-        if skill_meta.get("created_claude_symlink") or (
+        if created_by_desk or (
             points_to_desk_skill and (skill_dir / SKILL_MANAGED_MARKER).is_file()
         ):
             if not dry_run:
-                claude_link.unlink(missing_ok=True)
-            print(f"  symlink:  {prefix}remove {claude_link}")
+                link_path.unlink(missing_ok=True)
+            print(f"  symlink:  {prefix}remove {link_path}")
             actions += 1
         else:
-            print(f"  symlink:  kept {claude_link} (not created by desk)")
+            print(f"  symlink:  kept {link_path} (not created by desk)")
 
     if skill_dir.exists():
         managed_skill = bool(skill_meta.get("installed_by_desk")) or (

@@ -80,7 +80,7 @@ cd agent-desk
 desk init --project myapp ~/code/myapp
 ```
 
-This creates `~/.config/desk/projects.json` and `~/.config/desk/config.json` (preserving any existing files), merges an `"agent-desk"` lifecycle hook entry into `~/.gemini/config/hooks.json` when Antigravity (`agy`) is present so `ask_question` dialogs immediately surface in `ATTENTION`, and installs the bundled `desk` skill into `~/.agents/skills/desk` and `~/.claude/skills/desk` (use `--no-agy-hooks` or `--no-skill` to skip either).
+This creates `~/.config/desk/projects.json` and `~/.config/desk/config.json` (preserving any existing files), merges an `"agent-desk"` lifecycle hook entry into `~/.gemini/config/hooks.json` when Antigravity (`agy`) is present so `ask_question` dialogs immediately surface in `ATTENTION`, and installs the bundled `desk` skill into `~/.agents/skills/desk` — symlinking it automatically for Claude (`~/.claude/skills/desk`), Antigravity (`~/.gemini/config/skills/desk`), Codex (`~/.codex/skills/desk`), and OpenCode (`~/.config/opencode/skills/desk`) when present (use `--no-agy-hooks` or `--no-skill` to skip either).
 
 ### Clean uninstall
 

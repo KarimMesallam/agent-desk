@@ -255,18 +255,55 @@ class InitAndUninstallSafety(unittest.TestCase):
     def test_fresh_init_and_purge_uninstall_leaves_zero_desk_files_behind(self):
         proj = self.root / "myapp"
         proj.mkdir()
+        # Simulate all 4 harnesses installed on this machine.
+        (self.home / ".gemini" / "config").mkdir(parents=True)
+        (self.home / ".codex").mkdir(parents=True)
+        (self.home / ".config" / "opencode").mkdir(parents=True)
+
         rc, _ = self._run_desk(["init", "--agy-hooks", "--project", "myapp", str(proj)])
         self.assertEqual(rc, 0)
         self.assertTrue(self.hooks_file.is_file())
         self.assertTrue((self.home / ".agents" / "skills" / "desk" / "SKILL.md").is_file())
-        self.assertTrue((self.home / ".claude" / "skills" / "desk").is_symlink())
+        all_links = [
+            self.home / ".claude" / "skills" / "desk",
+            self.home / ".gemini" / "config" / "skills" / "desk",
+            self.home / ".codex" / "skills" / "desk",
+            self.home / ".config" / "opencode" / "skills" / "desk",
+        ]
+        for link in all_links:
+            self.assertTrue(link.is_symlink(), f"missing skill symlink: {link}")
 
         rc, _ = self._run_desk(["uninstall", "--purge"])
         self.assertEqual(rc, 0)
         self.assertFalse(self.hooks_file.exists())
         self.assertFalse((self.home / ".agents" / "skills" / "desk").exists())
-        self.assertFalse((self.home / ".claude" / "skills" / "desk").exists())
+        for link in all_links:
+            self.assertFalse(link.exists() or link.is_symlink(), f"leftover symlink: {link}")
         self.assertFalse(self.state.exists())
+
+    def test_start_exports_desk_stream_env_to_tmux_session(self):
+        tmux_calls: list[tuple[str, ...]] = []
+
+        def fake_tmux(*args: str, check: bool = True):
+            tmux_calls.append(args)
+            return subprocess.CompletedProcess(list(args), 0, stdout="%99\n", stderr="")
+
+        entry = {
+            "id": "acme/auth",
+            "project": "acme",
+            "stream": "auth",
+            "dir": str(self.root),
+            "history": [{"agent": "codex"}],
+        }
+        with (
+            mock.patch.dict(os.environ, {"DESK_HOME": str(self.state)}),
+            mock.patch.object(desk, "open_sessions", return_value={}),
+            mock.patch.object(desk, "tmux", side_effect=fake_tmux),
+        ):
+            desk.start(entry, resume=False)
+
+        new_sess = next(c for c in tmux_calls if c and c[0] == "new-session")
+        self.assertIn("DESK_STREAM=acme/auth", new_sess)
 
     def test_malformed_existing_hooks_json_is_never_corrupted(self):
         self.hooks_file.parent.mkdir(parents=True, exist_ok=True)
