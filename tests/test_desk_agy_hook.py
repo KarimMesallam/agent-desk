@@ -318,6 +318,123 @@ class InitAndUninstallSafety(unittest.TestCase):
         self.assertIn("skipped", out2)
         self.assertEqual(self.hooks_file.read_text(), "{broken json")
 
+    def test_session_start_pins_agy_conversation_id_and_ignores_subagents(self):
+        # Fresh agy stream starts with conversation=None (just like `desk new ... --agent agy`).
+        desk.write_json(
+            self.state / "streams.json",
+            {
+                "desk/help": {
+                    "id": "desk/help",
+                    "project": "desk",
+                    "stream": "help",
+                    "dir": str(self.root),
+                    "history": [
+                        {
+                            "agent": "agy",
+                            "conversation": None,
+                            "started": 1000,
+                            "ended": None,
+                            "handoff": None,
+                        }
+                    ],
+                },
+                "billing/other": {
+                    "id": "billing/other",
+                    "project": "billing",
+                    "stream": "other",
+                    "dir": str(self.root / "other"),
+                    "history": [
+                        {
+                            "agent": "agy",
+                            "conversation": "claimed-by-other",
+                            "started": 900,
+                            "ended": None,
+                            "handoff": None,
+                        }
+                    ],
+                },
+            },
+        )
+        agy_dir = self.root / "agy"
+        agy_dir.mkdir()
+        import sqlite3
+
+        conn = sqlite3.connect(str(agy_dir / "conversation_summaries.db"))
+        conn.execute(
+            """CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('root-conv-1', ?, '', 0)",
+            (json.dumps([f"file://{self.root}"]),),
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('sub-conv-1', ?, 'root-conv-1', 1)",
+            (json.dumps([f"file://{self.root}"]),),
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('resumed-conv-2', ?, '', 0)",
+            (json.dumps([f"file://{self.root}"]),),
+        )
+        conn.commit()
+        conn.close()
+
+        env = {
+            "DESK_HOME": str(self.state),
+            "DESK_AGY_HOME": str(agy_dir),
+            "DESK_STREAM": "desk/help",
+            "TMUX_PANE": "%77",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(hook, "tmux_run", return_value=subprocess.CompletedProcess([], 0, "", "")),
+        ):
+            # 1) SessionStart pins root conversation deterministically.
+            res = hook.handle_event(
+                {"hookEventName": "SessionStart", "conversationId": "root-conv-1"}
+            )
+            self.assertEqual(res, {})
+            saved = desk.read_json(self.state / "streams.json")
+            self.assertEqual(saved["desk/help"]["history"][-1]["conversation"], "root-conv-1")
+
+            # 2) A subagent Stop event must NOT replace root-conv-1 with sub-conv-1.
+            hook.handle_event(
+                {"hookEventName": "Stop", "conversationId": "sub-conv-1", "fullyIdle": True}
+            )
+            saved = desk.read_json(self.state / "streams.json")
+            self.assertEqual(saved["desk/help"]["history"][-1]["conversation"], "root-conv-1")
+
+            # 3) /resume or /clear to a new unclaimed top-level convo updates history cleanly.
+            hook.handle_event(
+                {"hookEventName": "SessionStart", "conversationId": "resumed-conv-2"}
+            )
+            saved = desk.read_json(self.state / "streams.json")
+            self.assertEqual(saved["desk/help"]["history"][-1]["conversation"], "resumed-conv-2")
+
+            # 4) Must never steal a conversation already active on another stream.
+            hook.handle_event(
+                {"hookEventName": "SessionStart", "conversationId": "claimed-by-other"}
+            )
+            saved = desk.read_json(self.state / "streams.json")
+            self.assertEqual(saved["desk/help"]["history"][-1]["conversation"], "resumed-conv-2")
+
+            # 5) Ephemeral `/btw` side-question cascades (not in DB or brain/) must NEVER overwrite streams.json!
+            hook.handle_event(
+                {"hookEventName": "Stop", "conversationId": "ephemeral-btw-id", "fullyIdle": True}
+            )
+            saved = desk.read_json(self.state / "streams.json")
+            self.assertEqual(saved["desk/help"]["history"][-1]["conversation"], "resumed-conv-2")
+
+        # 5) desk init --agy-hooks registers SessionStart alongside PreToolUse/PostToolUse/Stop.
+        rc, _ = self._run_desk(["init", "--agy-hooks", "--no-skill"])
+        self.assertEqual(rc, 0)
+        installed = json.loads(self.hooks_file.read_text())
+        self.assertIn("SessionStart", installed["agent-desk"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
 import datetime
 import difflib
+import fcntl
 import glob
 import json
 import os
@@ -263,6 +265,29 @@ def write_json(path: Path, value: dict) -> None:
     partial.replace(path)
 
 
+@contextlib.contextmanager
+def registry_lock():
+    """Serialize read-modify-write updates to `streams.json` across `desk` and hooks."""
+    lock_path = home() / ".streams.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def update_registry(mutator) -> dict:
+    """Re-read `streams.json` under `.streams.lock`, apply `mutator(registry)`, and write atomically."""
+    with registry_lock():
+        registry = read_json(registry_file())
+        changed = mutator(registry)
+        if changed is not False:
+            write_json(registry_file(), registry)
+        return registry
+
+
 def worktrees_of(root: Path) -> list[str]:
     return sorted(found.name for found in (root / ".claude" / "worktrees").glob("*/"))
 
@@ -467,9 +492,86 @@ def epoch(stamp: str) -> int:
     return calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))
 
 
+def _agy_summary_index() -> dict[str, dict] | None:
+    """Read `conversation_summaries.db` once, returning None when the DB file does not exist."""
+    db_path = agy_home() / "conversation_summaries.db"
+    if not db_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute(
+                "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth "
+                "FROM conversation_summaries"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    index: dict[str, dict] = {}
+    for cid, raw_uris, parent, depth in rows:
+        workspaces: list[str] = []
+        if raw_uris:
+            try:
+                parsed = json.loads(raw_uris)
+            except ValueError:
+                parsed = []
+            if isinstance(parsed, list):
+                for uri in parsed:
+                    p = _parse_uri_path(uri)
+                    if p:
+                        workspaces.append(os.path.realpath(p))
+        index[str(cid)] = {
+            "workspaces": workspaces,
+            "parent": str(parent or ""),
+            "depth": int(depth or 0),
+        }
+    return index
+
+
+def agy_root_conversation(
+    conversation_id: str, index: dict[str, dict] | None = None
+) -> str:
+    """Resolve an `agy` subagent conversation ID up to its top-level root conversation ID."""
+    if index is None:
+        index = _agy_summary_index()
+    if not index:
+        return conversation_id
+    cur = conversation_id
+    seen: set[str] = set()
+    for _ in range(8):
+        if cur in seen:
+            break
+        seen.add(cur)
+        meta = index.get(cur)
+        if not meta or not meta.get("parent"):
+            break
+        cur = meta["parent"]
+    return cur
+
+
+def _agy_transcript_started(conversation_dir: Path) -> float:
+    """Best creation timestamp for an `agy` brain dir: first transcript `created_at`, else birth/mtime."""
+    transcript = conversation_dir / ".system_generated" / "logs" / "transcript.jsonl"
+    if transcript.is_file():
+        try:
+            with open(transcript, "rb") as fh:
+                head = fh.read(32 * 1024).decode(errors="replace")
+            found = re.search(r'"created_at"\s*:\s*"([^"]+)"', head)
+            if found:
+                return float(epoch(found.group(1)))
+        except (OSError, ValueError):
+            pass
+    st = conversation_dir.stat()
+    birth = getattr(st, "st_birthtime", None)
+    if isinstance(birth, (int, float)) and birth > 0:
+        return float(birth)
+    return float(min(st.st_mtime, st.st_ctime))
+
+
 def find_conversation(entry: dict, registry: dict) -> str | None:
-    """The conversation a Codex or agy segment began: the first one started in the stream's folder since the
-    segment started that no stream has claimed. Sub-agent threads are not conversations of their own."""
+    """The conversation a Codex or agy segment began: the first top-level one started in the stream's folder
+    since the segment started that no stream has claimed. Sub-agent threads are never claimed."""
     seg = current(entry)
     since = seg["started"] - 5
     claimed = {
@@ -491,26 +593,78 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
             ):
                 found.append((epoch(meta["timestamp"]), meta["id"]))
     elif seg["agent"] == "agy":
+        folder = os.path.realpath(entry["dir"])
         brain = agy_home() / "brain"
+        index = _agy_summary_index()
         for conversation in brain.iterdir() if brain.is_dir() else []:
-            made = conversation.stat().st_ctime
-            if (
-                conversation.is_dir()
-                and made >= since
-                and conversation.name not in claimed
-            ):
+            if not conversation.is_dir() or conversation.name.startswith("."):
+                continue
+            if conversation.name in claimed:
+                continue
+            if index is not None:
+                meta = index.get(conversation.name)
+                if not meta:
+                    continue
+                if meta["parent"] or meta["depth"] > 0:
+                    continue
+                if folder not in meta["workspaces"]:
+                    continue
+            made = _agy_transcript_started(conversation)
+            if made >= since:
                 found.append((made, conversation.name))
     return min(found)[1] if found else None
 
 
 def remember_conversation(registry: dict, entry: dict, wait: float = 0) -> str | None:
-    """Fill in the current segment's conversation id when the harness picked it, waiting up to `wait` seconds."""
+    """Fill in the current segment's conversation id when the harness picked it, waiting up to `wait` seconds.
+    For `agy`, also self-heals a mistakenly saved subagent ID back to its top-level root conversation."""
+    if harness_of(entry) == "agy" and conversation_of(entry):
+        cid = conversation_of(entry)
+        index = _agy_summary_index()
+        if index and cid in index:
+            meta = index[cid]
+            if meta.get("parent") or meta.get("depth", 0) > 0:
+                root_cid = agy_root_conversation(cid, index)
+                other_active = {
+                    conversation_of(e)
+                    for k, e in registry.items()
+                    if k != entry.get("id")
+                }
+                if root_cid != cid and root_cid not in other_active:
+                    current(entry)["conversation"] = root_cid
+                    sid = entry.get("id")
+                    if sid:
+                        def _heal(disk: dict) -> bool:
+                            disk_entry = disk.get(sid)
+                            if not disk_entry:
+                                return False
+                            if conversation_of(disk_entry) == cid:
+                                current(disk_entry)["conversation"] = root_cid
+                                return True
+                            return False
+                        update_registry(_heal)
+                    return root_cid
+
     deadline = time.monotonic() + wait
     while conversation_of(entry) is None and harness_of(entry) in ("codex", "agy"):
         found = find_conversation(entry, registry)
         if found:
             current(entry)["conversation"] = found
-            write_json(registry_file(), registry)
+            sid = entry.get("id")
+            if sid:
+                def _pin(disk: dict, _sid: str = sid, _found: str = found) -> bool:
+                    disk_entry = disk.get(_sid)
+                    if not disk_entry:
+                        disk[_sid] = entry
+                        return True
+                    if conversation_of(disk_entry) is None:
+                        current(disk_entry)["conversation"] = _found
+                        return True
+                    return False
+                update_registry(_pin)
+            else:
+                with registry_lock():
+                    write_json(registry_file(), registry)
             break
         if time.monotonic() >= deadline:
             break
@@ -666,6 +820,9 @@ def state_of(
         )
     seen = agents.get(conversation_of(entry) or "")
     if not seen:
+        screen = open_sessions[name].get("screen") or ""
+        if screen and any(q in screen for q in TRUST_QUESTIONS):
+            return ("needs you: trust", attached)
         return ("open", attached)
     waiting = seen.get("waitingFor")
     if waiting:
@@ -718,7 +875,14 @@ def follow_clears(
         entry["history"].append(seg)
         moved.append(entry["id"])
     if moved:
-        write_json(registry_file(), registry)
+        def _apply_moves(disk: dict) -> bool:
+            changed = False
+            for sid in moved:
+                if sid in disk and sid in registry:
+                    disk[sid]["history"] = registry[sid]["history"]
+                    changed = True
+            return changed
+        update_registry(_apply_moves)
     return moved
 
 
@@ -767,7 +931,19 @@ def park_when_read(
         parked.append(entry["id"])
         changed = True
     if changed:
-        write_json(registry_file(), registry)
+        def _apply_parked(disk: dict) -> bool:
+            did = False
+            for sid, entry in registry.items():
+                if sid in disk:
+                    if sid in parked:
+                        disk[sid]["parked"] = True
+                        current(disk[sid]).pop("reading", None)
+                        did = True
+                    elif not current(entry).get("reading") and current(disk[sid]).get("reading"):
+                        current(disk[sid]).pop("reading", None)
+                        did = True
+            return did
+        update_registry(_apply_parked)
     return parked
 
 
@@ -868,7 +1044,8 @@ def capture_screens(panes: list[str]) -> dict[str, str]:
         args += [
             "display-message",
             "-p",
-            f"{sentinel}{pane}",
+            # Escape `%` so tmux's strftime expansion never mangles pane ids like `%13`.
+            f"{sentinel}{pane.replace('%', '%%')}",
             ";",
             "capture-pane",
             "-p",
@@ -1527,8 +1704,7 @@ def cmd_new(args: argparse.Namespace) -> None:
             f"note: {len(sharing)} session(s) already work in this folder: {', '.join(sharing)}"
         )
     start(entry, resume=False, extra=args.extra, yolo=getattr(args, "yolo", False))
-    registry[key] = entry
-    write_json(registry_file(), registry)
+    update_registry(lambda disk: disk.__setitem__(key, entry) or True)
     print(f"{key} is running ({args.agent}). Open it with: desk attach {key}")
 
 
@@ -1593,8 +1769,7 @@ def adopt(
         "worktree": None,
     }
     start(entry, resume=True)
-    registry[key] = entry
-    write_json(registry_file(), registry)
+    update_registry(lambda disk: disk.__setitem__(key, entry) or True)
 
 
 def cmd_adopt(args: argparse.Namespace) -> None:
@@ -2256,9 +2431,17 @@ def cmd_ls(args: argparse.Namespace) -> None:
     if park_when_read(registry, sessions, agents):
         sessions = open_sessions()
     screen_panes = []
+    claude_like = claude_like_harnesses()
     for entry in registry.values():
         name = session_name(entry, sessions)
-        if name in sessions and harness_of(entry) in BUSY_ON_SCREEN:
+        if name not in sessions:
+            continue
+        harness = harness_of(entry)
+        if harness in BUSY_ON_SCREEN or (
+            harness in claude_like
+            and not agent_exited(sessions[name])
+            and (conversation_of(entry) or "") not in agents
+        ):
             screen_panes.append((name, sessions[name]["pane"]))
     if screen_panes:
         captured = capture_screens([pane for _name, pane in screen_panes])
@@ -2965,7 +3148,12 @@ def cmd_switch(args: argparse.Namespace) -> None:
         seg["reading"] = True
     entry["history"].append(seg)
     entry["parked"] = False
-    write_json(registry_file(), registry)
+
+    def _apply_switch(disk: dict) -> bool:
+        disk[entry["id"]] = entry
+        return True
+
+    update_registry(_apply_switch)
     resume = bool(before and conversation) and (
         to not in claude_like_harnesses() or has_conversation(conversation)
     )
@@ -3073,7 +3261,14 @@ def cmd_rename(args: argparse.Namespace) -> None:
     del registry[old]
     entry.update(id=new, stream=args.name)
     registry[new] = entry
-    write_json(registry_file(), registry)
+
+    def _apply_rename(disk: dict) -> bool:
+        d_entry = disk.pop(old, entry)
+        d_entry.update(id=new, stream=args.name)
+        disk[new] = d_entry
+        return True
+
+    update_registry(_apply_rename)
     said = [
         f"{old} is now {new}"
         + (", with the same agent still running." if running else ".")
@@ -3224,7 +3419,18 @@ def cmd_park(args: argparse.Namespace) -> None:
     stop_agent(entry)
     entry["parked"] = True
     current(entry).pop("reading", None)
-    write_json(registry_file(), registry)
+
+    def _park(disk: dict) -> bool:
+        d_entry = disk.get(entry["id"])
+        if not d_entry:
+            return False
+        d_entry["parked"] = True
+        current(d_entry).pop("reading", None)
+        if conversation_of(entry) and conversation_of(d_entry) is None:
+            current(d_entry)["conversation"] = conversation_of(entry)
+        return True
+
+    update_registry(_park)
     print(
         f"{entry['id']} is parked; its conversation is kept. Reopen with: desk restore {entry['id']}"
     )
@@ -3233,16 +3439,36 @@ def cmd_park(args: argparse.Namespace) -> None:
 def cmd_restore(args: argparse.Namespace) -> None:
     registry = read_json(registry_file())
     sessions = open_sessions()
+    harnesses = configured_harnesses()
     gpu_agents = gpu_slot_harnesses()
     chosen = [lookup(registry, wanted) for wanted in args.streams] or [
         e for e in registry.values() if not e.get("parked")
     ]
     single_explicit = len(args.streams) == 1
+    health_cache: dict[str, bool] = {}
     for entry in chosen:
-        if session_name(entry, sessions) in sessions:
-            print(f"{entry['id']} is already open")
-            continue
-        if harness_of(entry) in gpu_agents:
+        name = session_name(entry, sessions)
+        if name in sessions:
+            if runner_of(entry) == "tmux" and agent_exited(sessions[name]):
+                kill_session_tree(name)
+                sessions.pop(name, None)
+            else:
+                print(f"{entry['id']} is already open")
+                continue
+        harness = harness_of(entry)
+        if not single_explicit:
+            health_url = str((harnesses.get(harness) or {}).get("health_url") or "").strip()
+            if health_url:
+                online = health_cache.get(health_url)
+                if online is None:
+                    online = bool(probe_harness_health(health_url).get("online"))
+                    health_cache[health_url] = online
+                if not online:
+                    print(
+                        f"{entry['id']} not restored: local server offline ({health_url})"
+                    )
+                    continue
+        if harness in gpu_agents:
             holder = local_slot_holder(registry, sessions)
             if holder and holder != entry["id"]:
                 msg = (
@@ -3258,7 +3484,7 @@ def cmd_restore(args: argparse.Namespace) -> None:
             bool(entry.get("aoe"))
             if runner_of(entry) == "aoe"
             else bool(conversation)
-            and (harness_of(entry) not in claude_like_harnesses() or has_conversation(conversation))
+            and (harness not in claude_like_harnesses() or has_conversation(conversation))
         )
         try:
             start(entry, resume=resume)
@@ -3266,14 +3492,27 @@ def cmd_restore(args: argparse.Namespace) -> None:
             print(f"{entry['id']} not restored: {why}")
             continue
         entry["parked"] = False
-        sessions[tmux_name(entry["id"])] = {"command": harness_of(entry)}
+        sessions[tmux_name(entry["id"])] = {"command": harness}
         # Restored, it is his again: a switch's wait to park it after reading is over.
         current(entry).pop("reading", None)
+        sid = entry["id"]
+        saved_conv = conversation_of(entry)
+
+        def _mark_restored(disk: dict, _sid: str = sid, _conv: str | None = saved_conv) -> bool:
+            d_entry = disk.get(_sid)
+            if not d_entry:
+                return False
+            d_entry["parked"] = False
+            current(d_entry).pop("reading", None)
+            if _conv and conversation_of(d_entry) != _conv:
+                current(d_entry)["conversation"] = _conv
+            return True
+
+        update_registry(_mark_restored)
         print(
             f"{entry['id']} restored"
             + ("" if resume else " (it had no conversation yet, so it starts fresh)")
         )
-    write_json(registry_file(), registry)
 
 
 def clear_agy_status(entry: dict) -> None:
@@ -3323,8 +3562,7 @@ def cmd_rm(args: argparse.Namespace) -> None:
                 f"{entry['id']} is open: desk park {entry['id']} first, or desk rm {entry['id']} --park"
             )
         stop_agent(entry)
-    del registry[entry["id"]]
-    write_json(registry_file(), registry)
+    update_registry(lambda disk: disk.pop(entry["id"], None) is not None)
     print(f"{entry['id']} removed from desk; its conversation and files are untouched")
 
 
@@ -4449,6 +4687,9 @@ def agy_hook_command_path() -> str:
 
 def agy_hook_spec(command_path: str) -> dict:
     return {
+        "SessionStart": [
+            {"type": "command", "command": command_path, "timeout": 5},
+        ],
         "PreToolUse": [
             {
                 "matcher": "ask_question",

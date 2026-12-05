@@ -284,6 +284,14 @@ pub fn render(
                     "Press Alt+x → M (Move into Desk).",
                 );
             }
+        } else if state.restoring_streams.contains(&stream.id) {
+            render_status_card(
+                frame,
+                inner,
+                &format!("Restoring {}…", stream.id),
+                "Reopening tmux session on its saved conversation.",
+                "You can keep browsing other streams while this finishes.",
+            );
         } else if label == "Parked" {
             render_status_card(
                 frame,
@@ -301,12 +309,20 @@ pub fn render(
                 "Press Alt+x → M to move into Desk, or e to end the tab.",
             );
         } else {
+            let stopped_n = state.fleet.stopped_unparked_ids().len();
+            let hint = if stopped_n > 1 {
+                format!(
+                    "Press r to restore, a to restore all {stopped_n} stopped streams, or Alt+x to remove."
+                )
+            } else {
+                "Press r to restore on its saved conversation, or Alt+x to remove.".into()
+            };
             render_status_card(
                 frame,
                 inner,
                 &format!("{} is stopped ({})", stream.id, stream.state),
                 stream.dir.as_deref().unwrap_or(""),
-                "Press r to restore on its saved conversation, or Alt+x to remove.",
+                &hint,
             );
         }
     }

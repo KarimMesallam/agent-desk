@@ -87,6 +87,9 @@ fn default_true() -> bool {
 
 impl StreamInfo {
     pub fn normalized_label(&self) -> &str {
+        if self.state == "open" {
+            return "Idle";
+        }
         if !self.state_label.is_empty() {
             return &self.state_label;
         }
@@ -159,7 +162,7 @@ pub fn derive_state_label(state: &str) -> &'static str {
         "Needs you"
     } else if state == "busy" || state == "working" {
         "Working"
-    } else if state == "idle" {
+    } else if state == "idle" || state == "open" {
         "Idle"
     } else if state == "parked" {
         "Parked"
@@ -655,6 +658,17 @@ impl Fleet {
         list
     }
 
+    pub fn stopped_unparked_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .streams
+            .values()
+            .filter(|s| s.in_desk && s.normalized_label() == "Stopped")
+            .map(|s| s.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn rail_rows(&self, filter: &str, collapsed: &HashSet<String>) -> Vec<RailRow> {
         let q = filter.trim().to_lowercase();
         let mut rows = Vec::new();
@@ -1041,6 +1055,10 @@ pub struct AppState {
     pub wall_tiles: HashMap<String, Text<'static>>,
     pub modal: Option<ModalState>,
     pub leader_since: Option<Instant>,
+    /// Pending first digit in a two-digit `Ctrl+Space <d1><d2>` stream number jump.
+    pub leader_num_prefix: Option<(usize, Instant)>,
+    /// Recent `Alt+<1..9>` jump so a rapid second `Alt+<0..9>` composes two-digit `#10`–`#99`.
+    pub alt_num_prefix: Option<(usize, Instant)>,
     pub spinner_frame: usize,
     pub toast: Option<Toast>,
     pub hit_regions: Vec<HitRegion>,
@@ -1048,6 +1066,8 @@ pub struct AppState {
     pub selection: Option<TextSelection>,
     pub last_click: Option<(Instant, u16, u16, u8)>,
     pub last_logical_buf: Option<Buffer>,
+    /// Streams currently queued or executing `desk restore` in the background action worker.
+    pub restoring_streams: HashSet<String>,
     /// Live streams left with unsent prompt text (displayed with `✎` in Rail & Wall).
     pub draft_streams: HashSet<String>,
     /// Keystroke/paste draft fallback for panes without a standard boxed prompt.
@@ -1122,6 +1142,8 @@ impl AppState {
             wall_tiles: HashMap::new(),
             modal: None,
             leader_since: None,
+            leader_num_prefix: None,
+            alt_num_prefix: None,
             spinner_frame: 0,
             toast: None,
             hit_regions: Vec::new(),
@@ -1129,6 +1151,7 @@ impl AppState {
             selection: None,
             last_click: None,
             last_logical_buf: None,
+            restoring_streams: HashSet::new(),
             draft_streams: HashSet::new(),
             typed_draft_streams: HashSet::new(),
             active_shell_banners: HashMap::new(),
@@ -1484,10 +1507,11 @@ impl AppState {
     }
 
     pub fn has_active_animation(&self) -> bool {
-        self.fleet
-            .streams
-            .values()
-            .any(|s| s.normalized_label() == "Working")
+        !self.restoring_streams.is_empty()
+            || self.fleet
+                .streams
+                .values()
+                .any(|s| s.normalized_label() == "Working")
             || self
                 .toast
                 .as_ref()

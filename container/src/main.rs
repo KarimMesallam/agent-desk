@@ -318,6 +318,13 @@ fn main() -> io::Result<()> {
                 if flush_pending_shell_stage(&mut state, &pty_pool) {
                     dirty = true;
                 }
+                if let Some((prefix, since)) = state.leader_num_prefix
+                    && since.elapsed() >= Duration::from_millis(700)
+                {
+                    state.leader_num_prefix = None;
+                    jump_by_number(&mut state, prefix);
+                    dirty = true;
+                }
                 if let Some(since) = state.leader_since
                     && since.elapsed() > Duration::from_secs(3)
                 {
@@ -425,6 +432,17 @@ fn apply_action_outcome(
             state.shell_cwd_overrides.insert(new_id.clone(), cwd);
         }
     }
+    if outcome.finished_restore_all {
+        state.restoring_streams.clear();
+    } else {
+        for id in &outcome.finished_restores {
+            state.restoring_streams.remove(id);
+        }
+    }
+    if let Some(removed_id) = &outcome.removed_stream {
+        state.fleet.remove_stream(removed_id);
+        state.restoring_streams.remove(removed_id);
+    }
     if let Some(usage) = outcome.usage {
         state.fleet.usage = usage;
     }
@@ -435,24 +453,57 @@ fn apply_action_outcome(
         if !snap.projects.is_empty() {
             state.fleet.projects = snap.projects;
         }
-        for s in snap.streams {
-            state.fleet.streams.entry(s.id.clone()).or_insert(s);
+        for local in snap.streams {
+            if let Some(existing) = state.fleet.streams.get_mut(&local.id) {
+                let was_live = existing.is_open_live();
+                let now_live = local.is_open_live();
+                existing.agent = local.agent;
+                existing.dir = local.dir;
+                existing.worktree = local.worktree;
+                existing.tmux_session = local.tmux_session;
+                existing.pane = local.pane;
+                existing.attached = local.attached;
+                existing.touched_at = local.touched_at;
+                // Immediately reflect live <-> stopped/parked transitions (e.g. restore/park)
+                // without waiting for Phoenix's next `desk ls` poll.
+                if was_live != now_live || !now_live {
+                    existing.state = local.state;
+                    existing.state_label = local.state_label;
+                    existing.finished_at = None;
+                    existing.finished_epoch = None;
+                    if !now_live {
+                        existing.busy_since = None;
+                    }
+                }
+            } else {
+                state.fleet.streams.insert(local.id.clone(), local);
+            }
         }
     }
     if let Some((id, target)) = outcome.open_stream {
-        if state.popup_mode
-            && let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target())
-        {
-            state.raw_attach_target = Some(sess);
-            state.should_quit = true;
+        let should_focus = if outcome.only_focus_if_still_active {
+            state.modal.is_none()
+                && state.mode != WorkspaceMode::Wall
+                && matches!(state.focus, FocusTarget::Stage(_))
+                && state.active_stream_id() == Some(id.as_str())
         } else {
-            match target {
-                OpenTarget::Focus => state.open_stream(&id),
-                OpenTarget::Split => {
-                    state.add_split(WorkspaceMode::SplitVertical);
-                    state.open_stream(&id);
+            true
+        };
+        if should_focus {
+            if state.popup_mode
+                && let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target())
+            {
+                state.raw_attach_target = Some(sess);
+                state.should_quit = true;
+            } else {
+                match target {
+                    OpenTarget::Focus => state.open_stream(&id),
+                    OpenTarget::Split => {
+                        state.add_split(WorkspaceMode::SplitVertical);
+                        state.open_stream(&id);
+                    }
+                    OpenTarget::Background => {}
                 }
-                OpenTarget::Background => {}
             }
         }
     }
@@ -1049,6 +1100,10 @@ fn open_close_modal(state: &mut AppState) {
 }
 
 fn request_restore_stream(id: String, state: &mut AppState, workers: &Workers) {
+    if state.restoring_streams.contains(&id) {
+        state.toast = Some(Toast::info(format!("Already restoring {id}…")));
+        return;
+    }
     if let Some(s) = state.fleet.streams.get(&id).cloned()
         && !s.is_open_live()
         && s.in_desk
@@ -1058,12 +1113,48 @@ fn request_restore_stream(id: String, state: &mut AppState, workers: &Workers) {
             state.modal = Some(ModalState::Close(prompt));
             return;
         }
-        state.toast = Some(Toast::working(format!("Restoring {id}…")));
+        // Restoring from Rail or Wall runs in the background so rapid restores never yank
+        // focus out of the list or send navigation keys into a newly restored terminal.
+        let open_target =
+            if state.focus == FocusTarget::Rail || state.mode == WorkspaceMode::Wall {
+                OpenTarget::Background
+            } else {
+                OpenTarget::Focus
+            };
+        state.restoring_streams.insert(id.clone());
+        let queued = state.restoring_streams.len();
+        state.toast = Some(Toast::working(if queued > 1 {
+            format!("Restoring {id} ({queued} queued)…")
+        } else {
+            format!("Restoring {id}…")
+        }));
         let _ = workers.action_tx.try_send(ActionCmd::RestoreStream {
             id,
             park_first: None,
+            open_target,
         });
     }
+}
+
+fn request_restore_all_stopped(state: &mut AppState, workers: &Workers) {
+    let to_restore: Vec<String> = state
+        .fleet
+        .stopped_unparked_ids()
+        .into_iter()
+        .filter(|id| !state.restoring_streams.contains(id))
+        .collect();
+    if to_restore.is_empty() {
+        state.toast = Some(Toast::info("No stopped streams to restore"));
+        return;
+    }
+    let count = to_restore.len();
+    for id in to_restore {
+        state.restoring_streams.insert(id);
+    }
+    state.toast = Some(Toast::working(format!(
+        "Restoring {count} stopped stream(s) in background…"
+    )));
+    let _ = workers.action_tx.try_send(ActionCmd::RestoreAllStopped);
 }
 
 fn open_switch_modal(state: &mut AppState) {
@@ -1093,6 +1184,29 @@ fn handle_key(
     if state.modal.is_some() {
         handle_modal_key(key, state, workers);
         return;
+    }
+
+    // 0b) Pending second digit of `Ctrl+Space <d1><d2>` two-digit stream number jump
+    if let Some((prefix, _)) = state.leader_num_prefix.take() {
+        match key.code {
+            KeyCode::Char(c @ '0'..='9') => {
+                let target = prefix * 10 + (c as u8 - b'0') as usize;
+                jump_by_number(state, target);
+                return;
+            }
+            KeyCode::Enter => {
+                jump_by_number(state, prefix);
+                return;
+            }
+            KeyCode::Esc => {
+                state.toast = None;
+                return;
+            }
+            _ => {
+                // Any other key commits the single-digit jump first and then processes the key normally.
+                jump_by_number(state, prefix);
+            }
+        }
     }
 
     // 1) Active Ctrl+Space leader chord
@@ -1136,7 +1250,17 @@ fn handle_key(
             KeyCode::Char('d') => state.should_quit = true,
             KeyCode::Char(')') => state.cycle_stream(1),
             KeyCode::Char('(') => state.cycle_stream(-1),
-            KeyCode::Char(c @ '1'..='9') => jump_by_number(state, (c as u8 - b'0') as usize),
+            KeyCode::Char(c @ '1'..='9') => {
+                let d = (c as u8 - b'0') as usize;
+                if has_two_digit_stream_with_prefix(&state.fleet, d) {
+                    state.leader_num_prefix = Some((d, Instant::now()));
+                    state.toast = Some(Toast::info(format!(
+                        "Jump #{d}_ — press 2nd digit (or Enter for #{d})"
+                    )));
+                } else {
+                    jump_by_number(state, d);
+                }
+            }
             KeyCode::Left => move_focus_split(state, -1),
             KeyCode::Right => move_focus_split(state, 1),
             KeyCode::Esc => {}
@@ -1318,6 +1442,13 @@ fn handle_key(
                 return;
             }
             KeyCode::Char('0') => {
+                if let Some((prefix, since)) = state.alt_num_prefix.take()
+                    && since.elapsed() <= Duration::from_millis(600)
+                    && state.fleet.by_number(prefix * 10).is_some()
+                {
+                    jump_by_number(state, prefix * 10);
+                    return;
+                }
                 state.rail_width = None;
                 state.inspector_width = None;
                 state.shell_height = None;
@@ -1325,7 +1456,22 @@ fn handle_key(
                 return;
             }
             KeyCode::Char(c @ '1'..='9') => {
-                jump_by_number(state, (c as u8 - b'0') as usize);
+                let d = (c as u8 - b'0') as usize;
+                if let Some((prefix, since)) = state.alt_num_prefix.take()
+                    && since.elapsed() <= Duration::from_millis(600)
+                {
+                    let combined = prefix * 10 + d;
+                    if state.fleet.by_number(combined).is_some() {
+                        jump_by_number(state, combined);
+                        return;
+                    }
+                }
+                jump_by_number(state, d);
+                if has_two_digit_stream_with_prefix(&state.fleet, d) {
+                    state.alt_num_prefix = Some((d, Instant::now()));
+                } else {
+                    state.alt_num_prefix = None;
+                }
                 return;
             }
             KeyCode::Enter => {
@@ -1395,6 +1541,13 @@ fn handle_key(
         && s.in_desk
     {
         request_restore_stream(s.id, state, workers);
+    } else if key.code == KeyCode::Char('a')
+        && let Some(s) = state.active_stream().cloned()
+        && !s.is_open_live()
+        && s.in_desk
+        && state.fleet.stopped_unparked_ids().len() > 1
+    {
+        request_restore_all_stopped(state, workers);
     }
 }
 
@@ -1784,6 +1937,17 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 return;
             }
             KeyCode::Char('r') if c.in_desk && !c.is_live => {
+                if state.restoring_streams.contains(&c.stream_id) {
+                    state.toast = Some(Toast::info(format!("Already restoring {}…", c.stream_id)));
+                    return;
+                }
+                let open_target =
+                    if state.focus == FocusTarget::Rail || state.mode == WorkspaceMode::Wall {
+                        OpenTarget::Background
+                    } else {
+                        OpenTarget::Focus
+                    };
+                state.restoring_streams.insert(c.stream_id.clone());
                 state.toast = Some(Toast::working(match &c.gpu_conflict {
                     Some(h) => format!("Parking {h} & restoring {}…", c.stream_id),
                     None => format!("Restoring {}…", c.stream_id),
@@ -1791,6 +1955,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 let _ = workers.action_tx.try_send(ActionCmd::RestoreStream {
                     id: c.stream_id.clone(),
                     park_first: c.gpu_conflict.clone(),
+                    open_target,
                 });
                 return;
             }
@@ -1987,6 +2152,7 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
                 request_restore_stream(s.id, state, workers);
             }
         }
+        PaletteAction::RestoreAllStopped => request_restore_all_stopped(state, workers),
         PaletteAction::SwitchHarness => open_switch_modal(state),
         PaletteAction::BroadcastDirective => {
             state.modal = Some(ModalState::Directive(DirectiveForm::for_state(state)));
@@ -2192,6 +2358,9 @@ fn handle_wall_key(
             if let Some(id) = matching.get(state.wall_cursor).cloned() {
                 request_restore_stream(id, state, workers);
             }
+        }
+        KeyCode::Char('A') => {
+            request_restore_all_stopped(state, workers);
         }
         _ => {}
     }
@@ -2409,6 +2578,9 @@ fn handle_rail_key(
             if let Some(RailRow::Stream(id) | RailRow::AttentionStream(id)) = rows.get(state.rail_cursor) {
                 request_restore_stream(id.clone(), state, workers);
             }
+        }
+        KeyCode::Char('A') => {
+            request_restore_all_stopped(state, workers);
         }
         KeyCode::Enter => {
             if let Some(id) = state.rail_stream_id_at(state.rail_cursor) {
@@ -3561,6 +3733,15 @@ fn jump_next_urgent(state: &mut AppState) {
     } else {
         state.toast = Some(Toast::info("Nothing needs you right now."));
     }
+}
+
+fn has_two_digit_stream_with_prefix(fleet: &crate::model::Fleet, prefix: usize) -> bool {
+    let lo = prefix * 10;
+    let hi = lo + 9;
+    fleet
+        .streams
+        .values()
+        .any(|s| s.number.is_some_and(|n| (lo..=hi).contains(&n)))
 }
 
 fn jump_by_number(state: &mut AppState, num: usize) {
@@ -5659,7 +5840,7 @@ mod tests {
         }
         handle_modal_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &workers);
         match a_rx.try_recv().expect("[r] should dispatch RestoreStream with park_first") {
-            ActionCmd::RestoreStream { id, park_first } => {
+            ActionCmd::RestoreStream { id, park_first, .. } => {
                 assert_eq!(id, "acme/parked-gpu");
                 assert_eq!(park_first.as_deref(), Some("desk/improve"));
             }
@@ -6428,5 +6609,241 @@ mod tests {
         config::set_test_projects_path(None);
         config::apply_in_memory(config::UserConfig::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_stream(
+        id: &str,
+        proj: &str,
+        name: &str,
+        agent: &str,
+        state: &str,
+        attached: bool,
+    ) -> StreamInfo {
+        StreamInfo {
+            id: id.into(),
+            project: proj.into(),
+            name: name.into(),
+            number: None,
+            agent: agent.into(),
+            state: state.into(),
+            state_label: derive_state_label(state).into(),
+            in_desk: true,
+            attached,
+            touched_at: None,
+            finished_at: None,
+            dir: Some(format!("/work/{proj}")),
+            title: None,
+            doing: None,
+            limit: None,
+            runner: Some("tmux".into()),
+            pane: None,
+            steerable: true,
+            recent: vec![],
+            tmux_session: None,
+            worktree: None,
+            busy_since: None,
+            finished_epoch: None,
+        }
+    }
+
+    #[test]
+    fn open_state_is_live_even_when_phoenix_sent_stopped_label() {
+        let mut s = make_stream("tests/local-test", "tests", "local-test", "local-gpu", "open", false);
+        // Simulate older Phoenix release sending `state_label: "Stopped"` for `"open"`.
+        s.state_label = "Stopped".into();
+        assert_eq!(s.normalized_label(), "Idle");
+        assert!(s.is_open_live(), "open stream (e.g. Claude trust prompt) must be live");
+        assert_eq!(derive_state_label("open"), "Idle");
+    }
+
+    #[test]
+    fn rapid_rail_restore_runs_in_background_dedupes_and_never_steals_focus() {
+        let mut st = sample_state();
+        st.fleet.streams.insert(
+            "billing/a".into(),
+            make_stream("billing/a", "billing", "a", "agy", "down", false),
+        );
+        st.fleet.streams.insert(
+            "billing/b".into(),
+            make_stream("billing/b", "billing", "b", "agy", "down", false),
+        );
+        st.slots = vec!["acme/watch".into()];
+        st.active_slot = 0;
+        st.focus = FocusTarget::Rail;
+        st.sync_rail_cursor_to(Some("billing/a"));
+
+        let (a_tx, a_rx) = bounded(16);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        let tmux = TmuxClient {
+            socket: Some(format!("desk-nonexistent-test-{}", std::process::id())),
+        };
+
+        // Press 'r' on billing/a, press 'r' again (deduped!), move down to billing/b, press 'r'.
+        handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(st.rail_stream_id_at(st.rail_cursor).as_deref(), Some("billing/b"));
+        handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+
+        let cmd1 = a_rx.try_recv().expect("first restore queued");
+        let cmd2 = a_rx.try_recv().expect("second restore queued");
+        assert!(a_rx.try_recv().is_err(), "duplicate 'r' on billing/a must be ignored");
+        match cmd1 {
+            ActionCmd::RestoreStream { id, open_target, .. } => {
+                assert_eq!(id, "billing/a");
+                assert_eq!(open_target, OpenTarget::Background);
+            }
+            other => panic!("expected RestoreStream for billing/a, got {other:?}"),
+        }
+        match cmd2 {
+            ActionCmd::RestoreStream { id, open_target, .. } => {
+                assert_eq!(id, "billing/b");
+                assert_eq!(open_target, OpenTarget::Background);
+            }
+            other => panic!("expected RestoreStream for billing/b, got {other:?}"),
+        }
+
+        // When billing/a finishes restoring, focus MUST stay in Rail on billing/b and Stage MUST NOT jump!
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                message: "Restored billing/a".into(),
+                open_stream: None,
+                only_focus_if_still_active: true,
+                finished_restores: vec!["billing/a".into()],
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux,
+        );
+        assert_eq!(st.focus, FocusTarget::Rail);
+        assert_eq!(st.rail_stream_id_at(st.rail_cursor).as_deref(), Some("billing/b"));
+        assert_eq!(st.active_stream_id(), Some("acme/watch"));
+        assert!(!st.restoring_streams.contains("billing/a"));
+        assert!(st.restoring_streams.contains("billing/b"));
+
+        // Even a Stage-originated restore (with open_stream = Some) MUST NOT yank focus if user moved away!
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                message: "Restored billing/b".into(),
+                open_stream: Some(("billing/b".into(), OpenTarget::Focus)),
+                only_focus_if_still_active: true,
+                finished_restores: vec!["billing/b".into()],
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux,
+        );
+        assert_eq!(st.focus, FocusTarget::Rail);
+        assert_eq!(st.active_stream_id(), Some("acme/watch"));
+        assert!(st.restoring_streams.is_empty());
+    }
+
+    #[test]
+    fn restore_all_stopped_dispatches_single_batch_and_clears_markers() {
+        let mut st = sample_state();
+        st.fleet.streams.insert(
+            "billing/s1".into(),
+            make_stream("billing/s1", "billing", "s1", "agy", "down", false),
+        );
+        st.fleet.streams.insert(
+            "billing/s2".into(),
+            make_stream("billing/s2", "billing", "s2", "claude", "agent exited", false),
+        );
+        st.fleet.streams.insert(
+            "billing/p1".into(),
+            make_stream("billing/p1", "billing", "p1", "claude", "parked", false),
+        );
+        st.focus = FocusTarget::Rail;
+
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        let tmux = TmuxClient {
+            socket: Some(format!("desk-nonexistent-test2-{}", std::process::id())),
+        };
+
+        handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(matches!(a_rx.try_recv(), Ok(ActionCmd::RestoreAllStopped)));
+        assert!(st.restoring_streams.contains("billing/s1"));
+        assert!(st.restoring_streams.contains("billing/s2"));
+        assert!(!st.restoring_streams.contains("billing/p1"), "parked stream must not be bulk-restored");
+
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                message: "Restored 2 stopped stream(s)".into(),
+                finished_restore_all: true,
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux,
+        );
+        assert!(st.restoring_streams.is_empty());
+        assert_eq!(st.focus, FocusTarget::Rail);
+    }
+
+    #[test]
+    fn jumps_to_two_digit_stream_numbers_via_alt_chord_and_leader() {
+        let mut st = sample_state();
+        for n in 4..=19 {
+            let mut s = make_stream(
+                &format!("billing/s{n}"),
+                "billing",
+                &format!("s{n}"),
+                "agy",
+                "idle",
+                false,
+            );
+            s.number = Some(n);
+            st.fleet.streams.insert(s.id.clone(), s);
+        }
+
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        // 1) Rapid Alt+1 then Alt+9 jumps to #19; Alt+1 then Alt+0 jumps to #10 (without resetting sizes).
+        st.rail_width = Some(40);
+        handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert_eq!(st.active_stream_id(), Some("billing/s19"));
+
+        handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert_eq!(st.active_stream_id(), Some("billing/s10"));
+        assert_eq!(st.rail_width, Some(40), "Alt+1 Alt+0 must jump to #10, not reset pane sizes");
+
+        // 2) Ctrl+Space then 1 then 4 jumps directly to #14 without transiently opening #1.
+        handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(st.active_stream_id(), Some("billing/s10"), "still on #10 while awaiting 2nd digit");
+        handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(st.active_stream_id(), Some("billing/s14"));
+
+        // 3) Ctrl+Space then 5 jumps immediately to #5 since no #5x stream exists.
+        handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(st.active_stream_id(), Some("billing/s5"));
     }
 }

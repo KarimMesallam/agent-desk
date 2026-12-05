@@ -256,7 +256,9 @@ pub fn render(
                 );
             }
         } else {
-            let msg = if label == "Parked" {
+            let msg = if state.restoring_streams.contains(&stream.id) {
+                "⟳ Restoring on saved conversation…"
+            } else if label == "Parked" {
                 "⏸ Parked — press r to restore"
             } else if !stream.in_desk {
                 stream
@@ -264,7 +266,7 @@ pub fn render(
                     .as_deref()
                     .unwrap_or("Bare terminal tab — press Alt+x → M to move into Desk")
             } else {
-                "✕ Stopped — press r to restore or Alt+x to remove"
+                "✕ Stopped — press r to restore, A to restore all, or Alt+x to remove"
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(msg, Style::default().fg(theme::MUTED)))

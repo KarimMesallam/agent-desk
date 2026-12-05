@@ -87,7 +87,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, skimming: bool) {
             " 👁 Skimming preview · ↑↓/jk:skim · Enter:open stream · Esc:back to active · /:filter · n:new · P:new project "
         }
         (_, FocusTarget::Rail) => {
-            " ↑↓/jk:move · Enter:open · /:filter · n:new stream · P:new project · R:rename · x:close · r:restore · Space:collapse · ?:help "
+            " ↑↓/jk:move · Enter:open · /:filter · n:new · P:proj · R:rename · x:close · r:restore · A:restore all · Space:collapse · ?:help "
         }
         (_, FocusTarget::Inspector) => {
             " Inspector: j/k:scroll · Tab:Overview/Diff · 1-9:answer question · g:refresh git · Esc:back to terminal "

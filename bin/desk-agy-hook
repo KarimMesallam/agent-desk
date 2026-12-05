@@ -13,14 +13,17 @@ Never fails or blocks a session: any error falls back to fail-open output.
 
 from __future__ import annotations
 
+import fcntl
 import glob
 import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -66,14 +69,86 @@ def tmux_name(stream_id: str) -> str:
     return stream_id.replace(".", "_").replace(":", "_")
 
 
-def resolve_context(conversation_id: str) -> tuple[str | None, str | None, str | None]:
-    """Return `(stream_id, tmux_session, pane_id)` when running inside a Desk stream, else `(None, None, None)`."""
+def agy_home() -> Path:
+    return Path(
+        os.environ.get("DESK_AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli"
+    )
+
+
+def _parse_uri_path(uri: str) -> str | None:
+    if not isinstance(uri, str) or not uri:
+        return None
+    if uri.startswith("file://"):
+        parsed = urllib.parse.urlparse(uri)
+        return urllib.parse.unquote(parsed.path) or None
+    return uri if uri.startswith("/") else None
+
+
+def agy_conversation_info(conv_id: str) -> tuple[str, bool, list[str], bool]:
+    """Return `(root_conversation_id, is_subagent, root_workspaces, persisted)` from `conversation_summaries.db`.
+    `persisted` is False for ephemeral `/btw` side-question cascades that never appear in the DB or brain dir."""
+    if not conv_id:
+        return "", False, [], False
+    db_path = agy_home() / "conversation_summaries.db"
+    brain_exists = (agy_home() / "brain" / conv_id).is_dir()
+    if not db_path.is_file():
+        return conv_id, False, [], True
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT workspace_uris, parent_conversation_id, nesting_depth "
+                "FROM conversation_summaries WHERE conversation_id = ?",
+                (conv_id,),
+            ).fetchone()
+            if not row:
+                return conv_id, False, [], brain_exists
+            raw_uris, parent, depth = row
+            is_sub = bool(parent) or int(depth or 0) > 0
+            cur = conv_id
+            seen = {cur}
+            cur_uris = raw_uris
+            while parent and parent not in seen and len(seen) < 8:
+                cur = str(parent)
+                seen.add(cur)
+                prow = conn.execute(
+                    "SELECT workspace_uris, parent_conversation_id "
+                    "FROM conversation_summaries WHERE conversation_id = ?",
+                    (cur,),
+                ).fetchone()
+                if not prow:
+                    break
+                cur_uris, parent = prow
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return conv_id, False, [], brain_exists
+
+    workspaces: list[str] = []
+    if cur_uris:
+        try:
+            parsed = json.loads(cur_uris)
+        except ValueError:
+            parsed = []
+        if isinstance(parsed, list):
+            for uri in parsed:
+                p = _parse_uri_path(uri)
+                if p:
+                    workspaces.append(os.path.realpath(p))
+    return cur, is_sub, workspaces, True
+
+
+def resolve_context(
+    conversation_id: str,
+) -> tuple[str | None, str | None, str | None, bool]:
+    """Return `(stream_id, tmux_session, pane_id, authoritative)` when running inside a Desk stream.
+    `authoritative` is True only when identified from `DESK_STREAM` or `TMUX_PANE` (not fallback lookup)."""
     registry = read_registry()
     pane = os.environ.get("TMUX_PANE", "").strip() or None
     env_stream = os.environ.get("DESK_STREAM", "").strip() or None
 
     if env_stream and env_stream in registry:
-        return env_stream, tmux_name(env_stream), pane
+        return env_stream, tmux_name(env_stream), pane, True
 
     if pane:
         out = tmux_run(
@@ -90,9 +165,9 @@ def resolve_context(conversation_id: str) -> tuple[str | None, str | None, str |
                 sess = group
             for sid in registry:
                 if tmux_name(sid) == sess:
-                    return sid, sess, pane
+                    return sid, sess, pane, True
             if marked == "1" and sess:
-                return sess, sess, pane
+                return sess, sess, pane, False
 
     if conversation_id:
         for sid, entry in registry.items():
@@ -101,9 +176,116 @@ def resolve_context(conversation_id: str) -> tuple[str | None, str | None, str |
                 continue
             last = history[-1]
             if isinstance(last, dict) and last.get("conversation") == conversation_id:
-                return sid, tmux_name(sid), pane
+                return sid, tmux_name(sid), pane, False
 
-    return None, None, pane
+    return None, None, pane, False
+
+
+def pin_conversation(stream_id: str | None, conv_id: str, authoritative: bool) -> bool:
+    """Deterministically bind an `agy` stream's root conversation ID into `streams.json` under lock.
+    Returns True if `conv_id` refers to a real persisted conversation (False for ephemeral `/btw` cascades)."""
+    if not conv_id:
+        return False
+    root_cid, is_subagent, workspaces, persisted = agy_conversation_info(conv_id)
+    if not persisted or not root_cid:
+        # Still treat as valid if this stream already recorded this exact conversation ID.
+        if stream_id:
+            entry = read_registry().get(stream_id)
+            hist = entry.get("history") if isinstance(entry, dict) else None
+            if (
+                isinstance(hist, list)
+                and hist
+                and isinstance(hist[-1], dict)
+                and hist[-1].get("conversation") == conv_id
+            ):
+                return True
+        return False
+    if not authoritative or not stream_id:
+        return True
+    lock_path = desk_home() / ".streams.lock"
+    reg_path = desk_home() / "streams.json"
+    if not reg_path.is_file():
+        return True
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                registry = read_registry()
+                entry = registry.get(stream_id)
+                if not isinstance(entry, dict):
+                    return True
+                history = entry.get("history")
+                if not isinstance(history, list) or not history:
+                    return True
+                seg = history[-1]
+                if not isinstance(seg, dict) or seg.get("agent") != "agy":
+                    return True
+                entry_dir = entry.get("dir")
+                if (
+                    workspaces
+                    and isinstance(entry_dir, str)
+                    and entry_dir
+                    and os.path.realpath(entry_dir) not in workspaces
+                ):
+                    return True
+
+                # Never steal a conversation currently active on another stream.
+                for other_id, other_entry in registry.items():
+                    if other_id == stream_id or not isinstance(other_entry, dict):
+                        continue
+                    oh = other_entry.get("history")
+                    if (
+                        isinstance(oh, list)
+                        and oh
+                        and isinstance(oh[-1], dict)
+                        and oh[-1].get("conversation") == root_cid
+                    ):
+                        return True
+
+                cur_cid = seg.get("conversation")
+                if cur_cid == root_cid:
+                    return True
+
+                changed = False
+                if cur_cid is None:
+                    seg["conversation"] = root_cid
+                    changed = True
+                elif is_subagent:
+                    # Only heal if the currently saved ID is itself a subagent of root_cid.
+                    cur_root, cur_is_sub, _, _ = agy_conversation_info(str(cur_cid))
+                    if cur_is_sub and cur_root == root_cid:
+                        seg["conversation"] = root_cid
+                        changed = True
+                else:
+                    # Top-level conversation changed (e.g. /clear or /resume inside agy).
+                    cur_root, cur_is_sub, _, _ = agy_conversation_info(str(cur_cid))
+                    if cur_is_sub and cur_root == root_cid:
+                        seg["conversation"] = root_cid
+                        changed = True
+                    else:
+                        now = int(time.time())
+                        seg["ended"] = now
+                        history.append(
+                            {
+                                "agent": "agy",
+                                "conversation": root_cid,
+                                "started": now,
+                                "ended": None,
+                                "handoff": None,
+                            }
+                        )
+                        changed = True
+
+                if changed:
+                    tmp = reg_path.with_name(f"{reg_path.name}.{os.getpid()}.partial")
+                    tmp.write_text(json.dumps(registry, indent=2, sort_keys=True) + "\n")
+                    os.replace(tmp, reg_path)
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return True
+    return True
 
 
 def write_status(key: str, payload: dict) -> None:
@@ -197,8 +379,15 @@ def handle_event(event: dict) -> dict:
     tool_name = str(tool_call.get("name") or "")
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
 
-    stream_id, session, pane = resolve_context(conv_id)
+    stream_id, session, pane, authoritative = resolve_context(conv_id)
     key = conv_id or stream_id or session or ""
+
+    persisted = True
+    if hook_event in ("SessionStart", "PreToolUse", "PostToolUse", "Stop"):
+        persisted = pin_conversation(stream_id, conv_id, authoritative)
+
+    if hook_event == "SessionStart":
+        return {}
 
     if hook_event == "PreToolUse":
         if tool_name == "ask_question" and (stream_id or session):
@@ -226,6 +415,10 @@ def handle_event(event: dict) -> dict:
         return {}
 
     if hook_event == "Stop":
+        # Ephemeral `/btw` side questions are not persisted; ignore their Stop so they never
+        # overwrite the main agent's `@desk` mark or steal queued directives.
+        if conv_id and not persisted:
+            return {"decision": "stop"}
         clear_status([conv_id, stream_id or "", session or ""])
         if session:
             fully_idle = event.get("fullyIdle", True)

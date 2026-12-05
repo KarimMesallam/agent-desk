@@ -111,10 +111,15 @@ impl LivePty {
             cmd.arg("-L");
             cmd.arg(sock);
         }
+        let target = format!("={target_session}");
         cmd.args([
+            "has-session",
+            "-t",
+            &target,
+            ";",
             "new-session",
             "-t",
-            &format!("={target_session}"),
+            &target,
             "-s",
             &view_name,
             ";",
@@ -727,5 +732,32 @@ mod tests {
         pool.clear_all();
         let _ = tmux(&sock, &["kill-server"]);
         assert!(resized, "subsequent PTY resize did not propagate after attach");
+    }
+
+    #[test]
+    fn attach_tmux_view_refuses_missing_session_without_creating_phantom_view() {
+        let sock = format!("desk-pty-missing-{}", std::process::id());
+        let _ = tmux(&sock, &["kill-server"]);
+        let _ = tmux(&sock, &["new-session", "-d", "-s", "t/real", "sleep 30"]);
+
+        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let mut pool = PtyPool::new(4, Some(sock.clone()), tx);
+        let res = pool.get_or_attach("t/does-not-exist", 80, 24, &[]);
+        // Give any spawned tmux client a brief moment to fail and exit cleanly.
+        thread::sleep(Duration::from_millis(250));
+
+        let listed = String::from_utf8_lossy(
+            &tmux(&sock, &["list-sessions", "-F", "#{session_name}"])
+                .stdout,
+        )
+        .to_string();
+        pool.clear_all();
+        let _ = tmux(&sock, &["kill-server"]);
+
+        assert!(
+            !listed.contains("_desk_v_"),
+            "attaching to missing session created a phantom view: {listed:?} (res ok={})",
+            res.is_ok()
+        );
     }
 }

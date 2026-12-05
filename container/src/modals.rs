@@ -1123,6 +1123,7 @@ pub enum PaletteAction {
     RenameStream,
     CloseStream,
     RestoreStream,
+    RestoreAllStopped,
     SwitchHarness,
     BroadcastDirective,
     ShowUsage,
@@ -1172,40 +1173,47 @@ impl PaletteState {
             });
         }
 
-        let cmds = [
-            ("New stream", "Alt+n · add stream to a project", PaletteAction::NewStream),
-            ("Resume past chat", "Alt+o / Ctrl+Space o · adopt saved Claude/agy/Codex chat", PaletteAction::ResumeChat),
-            ("New project", "Alt+N / Ctrl+Space P · register a project folder", PaletteAction::NewProject),
-            ("Harness consumption & limits", "Alt+u / Ctrl+Space u · Claude, Gemini, Codex, local harnesses", PaletteAction::ShowUsage),
-            ("Settings", "Alt+, / Ctrl+Space , · default harness, sound, BiDi, files, colors", PaletteAction::ShowSettings),
-            ("Rename stream", "Alt+r · live rename current stream", PaletteAction::RenameStream),
-            ("Close / Park / Remove stream", "Alt+x · stop or remove stream", PaletteAction::CloseStream),
-            ("Restore parked stream", "r · resume saved conversation", PaletteAction::RestoreStream),
-            ("Switch harness", "Alt+s · hand off claude ↔ codex ↔ agy", PaletteAction::SwitchHarness),
-            ("Broadcast directive", "Alt+g / Ctrl+Space b · send to stream, project, or all", PaletteAction::BroadcastDirective),
-            ("Toggle Mission Control Wall", "Alt+w · live multi-terminal grid", PaletteAction::ToggleWall),
-            ("Split side-by-side", "Alt+\\ · 2–3 live harnesses", PaletteAction::SplitVertical),
-            ("Split top / bottom", "Alt+- · 2 stacked live harnesses", PaletteAction::SplitHorizontal),
-            ("Toggle Live Git Diff", "Alt+d · status, diff, commits", PaletteAction::ToggleGitDiff),
-            ("Toggle Companion Shell", "Alt+t · shell in stream folder", PaletteAction::ToggleShell),
+        let stopped_n = state.fleet.stopped_unparked_ids().len();
+        let restore_all_label = if stopped_n > 0 {
+            format!("Restore all stopped streams ({stopped_n})")
+        } else {
+            "Restore all stopped streams".to_string()
+        };
+        let cmds: Vec<(String, &'static str, PaletteAction)> = vec![
+            ("New stream".into(), "Alt+n · add stream to a project", PaletteAction::NewStream),
+            ("Resume past chat".into(), "Alt+o / Ctrl+Space o · adopt saved Claude/agy/Codex chat", PaletteAction::ResumeChat),
+            ("New project".into(), "Alt+N / Ctrl+Space P · register a project folder", PaletteAction::NewProject),
+            ("Harness consumption & limits".into(), "Alt+u / Ctrl+Space u · Claude, Gemini, Codex, local harnesses", PaletteAction::ShowUsage),
+            ("Settings".into(), "Alt+, / Ctrl+Space , · default harness, sound, BiDi, files, colors", PaletteAction::ShowSettings),
+            ("Rename stream".into(), "Alt+r · live rename current stream", PaletteAction::RenameStream),
+            ("Close / Park / Remove stream".into(), "Alt+x · stop or remove stream", PaletteAction::CloseStream),
+            ("Restore parked/stopped stream".into(), "r · resume saved conversation in background", PaletteAction::RestoreStream),
+            (restore_all_label, "A (in Rail/Wall) · reopen all unparked stopped streams after reboot", PaletteAction::RestoreAllStopped),
+            ("Switch harness".into(), "Alt+s · hand off claude ↔ codex ↔ agy", PaletteAction::SwitchHarness),
+            ("Broadcast directive".into(), "Alt+g / Ctrl+Space b · send to stream, project, or all", PaletteAction::BroadcastDirective),
+            ("Toggle Mission Control Wall".into(), "Alt+w · live multi-terminal grid", PaletteAction::ToggleWall),
+            ("Split side-by-side".into(), "Alt+\\ · 2–3 live harnesses", PaletteAction::SplitVertical),
+            ("Split top / bottom".into(), "Alt+- · 2 stacked live harnesses", PaletteAction::SplitHorizontal),
+            ("Toggle Live Git Diff".into(), "Alt+d · status, diff, commits", PaletteAction::ToggleGitDiff),
+            ("Toggle Companion Shell".into(), "Alt+t · shell in stream folder", PaletteAction::ToggleShell),
             (
                 if state.sound_muted {
-                    "Unmute notification bell"
+                    "Unmute notification bell".into()
                 } else {
-                    "Mute notification bell"
+                    "Mute notification bell".into()
                 },
                 "sonar chime on agent done / waiting",
                 PaletteAction::ToggleSound,
             ),
-            ("Toggle Zen Zoom", "Alt+z · full-screen active harness", PaletteAction::ToggleZen),
-            ("Next stream needing you", "Alt+a · jump to urgent stream", PaletteAction::NextUrgent),
-            ("Open in raw tmux", "Alt+Enter · native tmux attach", PaletteAction::RawTmux),
-            ("Help & Keybindings", "Alt+? · full shortcut reference", PaletteAction::ShowHelp),
-            ("Quit container", "Alt+Q · streams keep running", PaletteAction::Quit),
+            ("Toggle Zen Zoom".into(), "Alt+z · full-screen active harness", PaletteAction::ToggleZen),
+            ("Next stream needing you".into(), "Alt+a · jump to urgent stream", PaletteAction::NextUrgent),
+            ("Open in raw tmux".into(), "Alt+Enter · native tmux attach", PaletteAction::RawTmux),
+            ("Help & Keybindings".into(), "Alt+? · full shortcut reference", PaletteAction::ShowHelp),
+            ("Quit container".into(), "Alt+Q · streams keep running", PaletteAction::Quit),
         ];
         for (label, detail, action) in cmds {
             items.push(PaletteItem {
-                label: label.into(),
+                label,
                 detail: detail.into(),
                 action,
             });

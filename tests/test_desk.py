@@ -2149,7 +2149,7 @@ class ContainerIntegration(unittest.TestCase):
 
     def test_capture_screens_parses_batched_panes(self):
         def fake_tmux(*args, check=True):
-            sentinel = args[2][: -len("%1")]
+            sentinel = args[2].replace("%%", "%")[: -len("%1")]
             out = f"{sentinel}%1\nline a\nesc to cancel\n{sentinel}%2\nidle prompt\n"
             return subprocess.CompletedProcess([], 0, stdout=out, stderr="")
 
@@ -2884,3 +2884,185 @@ class ContainerIntegration(unittest.TestCase):
                 started,
                 [("webapp/feat-one", "agy"), ("webapp/feat-two", "claude")],
             )
+
+    def test_agy_find_conversation_filters_by_workspace_ignores_subagents_and_uses_transcript_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_desk = root / "desk"
+            proj_other = root / "billing"
+            proj_desk.mkdir()
+            proj_other.mkdir()
+            agy_dir = root / "agy"
+            brain = agy_dir / "brain"
+            brain.mkdir(parents=True)
+
+            # Create SQLite conversation_summaries.db mirroring real agy schema.
+            db = agy_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute(
+                """CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    last_modified_time TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER
+                )"""
+            )
+            seg_started = desk.epoch("2026-12-05T09:56:00Z")
+
+            def make_conv(cid, ws_dir, created_iso, parent="", depth=0):
+                cdir = brain / cid
+                log = cdir / ".system_generated" / "logs"
+                log.mkdir(parents=True)
+                (log / "transcript.jsonl").write_text(
+                    json.dumps({"step_index": 0, "created_at": created_iso, "type": "USER_INPUT"}) + "\n"
+                )
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, '', ?, ?, '', ?, ?)",
+                    (cid, cid, created_iso, json.dumps([f"file://{ws_dir}"]), parent, depth),
+                )
+
+            # 1) Earlier conversation from a DIFFERENT project (billing).
+            make_conv("other-proj-conv", proj_other, "2026-12-05T09:56:10Z")
+            # 2) Subagent conversation in the SAME project (desk), started before the later ctime.
+            make_conv("subagent-conv", proj_desk, "2026-12-05T09:56:30Z", parent="real-desk-conv", depth=1)
+            # 3) Later top-level conversation in the SAME project.
+            make_conv("later-desk-conv", proj_desk, "2026-12-05T10:05:00Z")
+            # 4) The REAL desk conversation started first, but whose brain dir gets touched later (higher ctime).
+            make_conv("real-desk-conv", proj_desk, "2026-12-05T09:56:50Z")
+            # Bump ctime/mtime on real-desk-conv by writing a later artifact file, like real agy does!
+            time.sleep(0.02)
+            (brain / "real-desk-conv" / "later-artifact.md").write_text("updated hours later\n")
+            conn.commit()
+            conn.close()
+
+            entry = {
+                "id": "desk/help",
+                "project": "desk",
+                "stream": "help",
+                "dir": str(proj_desk),
+                "history": [{"agent": "agy", "conversation": None, "started": seg_started, "ended": None, "handoff": None}],
+            }
+            registry = {"desk/help": entry}
+            with mock.patch.dict(os.environ, {"DESK_AGY_HOME": str(agy_dir)}):
+                self.assertEqual(desk.find_conversation(entry, registry), "real-desk-conv")
+
+    def test_restore_self_heals_agy_subagent_id_and_restarts_exited_agent_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "billing"
+            proj.mkdir()
+            state = root / "state"
+            state.mkdir()
+            agy_dir = root / "agy"
+            (agy_dir / "brain" / "parent-conv").mkdir(parents=True)
+            (agy_dir / "brain" / "sub-conv").mkdir(parents=True)
+            db = agy_dir / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute(
+                """CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    last_modified_time TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER
+                )"""
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('parent-conv', 'Audit', '', '2026-12-05T19:00:00Z', ?, '', '', 0)",
+                (json.dumps([f"file://{proj}"]),),
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('sub-conv', '', '', '2026-12-04T20:00:00Z', ?, '', 'parent-conv', 1)",
+                (json.dumps([f"file://{proj}"]),),
+            )
+            conn.commit()
+            conn.close()
+
+            desk.write_json(
+                state / "streams.json",
+                {
+                    "billing/readiness": {
+                        "id": "billing/readiness",
+                        "project": "billing",
+                        "stream": "readiness",
+                        "dir": str(proj),
+                        "parked": False,
+                        "history": [desk.segment("agy", "sub-conv")],
+                    },
+                    "billing/crashed": {
+                        "id": "billing/crashed",
+                        "project": "billing",
+                        "stream": "crashed",
+                        "dir": str(proj),
+                        "parked": False,
+                        "history": [desk.segment("claude", "dead-1111")],
+                    },
+                },
+            )
+            started: list[tuple[str, str | None, bool]] = []
+            killed: list[str] = []
+            shell_name = Path(os.environ.get("SHELL") or "/bin/sh").name
+
+            def fake_start(entry, resume, **kw):
+                started.append((entry["id"], desk.conversation_of(entry), resume))
+
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state), "DESK_AGY_HOME": str(agy_dir)}),
+                mock.patch.object(
+                    desk,
+                    "open_sessions",
+                    return_value={"billing/crashed": {"attached": False, "command": shell_name, "pane": "%9"}},
+                ),
+                mock.patch.object(desk, "kill_session_tree", side_effect=killed.append),
+                mock.patch.object(desk, "has_conversation", return_value=True),
+                mock.patch.object(desk, "start", side_effect=fake_start),
+                mock.patch.object(desk, "tmux", return_value=mock.Mock(stdout="", returncode=0)),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(desk.main(["restore"]), 0)
+
+            self.assertEqual(killed, ["billing/crashed"])
+            self.assertIn(("billing/readiness", "parent-conv", True), started)
+            self.assertIn(("billing/crashed", "dead-1111", True), started)
+            saved = desk.read_json(state / "streams.json")
+            self.assertEqual(desk.conversation_of(saved["billing/readiness"]), "parent-conv")
+
+    def test_claude_stream_at_trust_prompt_reports_needs_you_trust_instead_of_stopped(self):
+        entry = {
+            "id": "home/claude-config",
+            "project": "home",
+            "stream": "claude-config",
+            "dir": "/work/home",
+            "history": [desk.segment("claude", "36ce2613-886e-4371-be02-814d25b3959c")],
+        }
+        sessions = {
+            "home/claude-config": {
+                "attached": False,
+                "command": "claude",
+                "pane": "%15",
+                "screen": "Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder\n",
+            }
+        }
+        self.assertEqual(desk.state_of(entry, sessions, {}), ("needs you: trust", ""))
+
+    def test_capture_screens_escapes_percent_in_pane_ids_for_tmux_strftime(self):
+        seen_args: list[tuple[str, ...]] = []
+
+        def fake_tmux(*args, check=True):
+            seen_args.append(args)
+            # Extract the sentinel from the display-message arg and echo it back with `%%` unescaped like tmux does.
+            fmt = args[2]
+            self.assertIn("%%13", fmt)
+            unescaped = fmt.replace("%%", "%")
+            return mock.Mock(returncode=0, stdout=f"{unescaped}\nQuick safety check\n")
+
+        with mock.patch.object(desk, "tmux", side_effect=fake_tmux):
+            screens = desk.capture_screens(["%13"])
+        self.assertEqual(screens, {"%13": "Quick safety check"})

@@ -375,9 +375,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         theme::RAIL_FAINT
                     });
 
+                    let is_restoring = state.restoring_streams.contains(id);
                     // Left semantic status dot (2 cols: glyph + space).
-                    let (dot_text, dot_style) =
-                        left_status_dot(lbl, fin_mins, state.spinner_frame);
+                    let (dot_text, dot_style) = if is_restoring && !s.is_open_live() {
+                        (
+                            format!("{} ", theme::spinner(state.spinner_frame)),
+                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        left_status_dot(lbl, fin_mins, state.spinner_frame)
+                    };
 
                     // Quiet right metadata: high-signal cues + optional concise state word + aligned harness tag.
                     let mut right_spans: Vec<Span<'static>> = Vec::new();
@@ -398,7 +405,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         right_w += 2;
                     }
 
-                    if lbl == "Needs you" {
+                    if is_restoring && !s.is_open_live() && w >= 26 {
+                        right_spans.push(Span::styled(
+                            "rest ",
+                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                        ));
+                        right_w += 5;
+                    } else if lbl == "Needs you" {
                         right_spans.push(Span::styled(
                             "ask ",
                             Style::default().fg(DRAFT_FG).add_modifier(Modifier::BOLD),

@@ -37,7 +37,9 @@ pub enum ActionCmd {
     RestoreStream {
         id: String,
         park_first: Option<String>,
+        open_target: OpenTarget,
     },
+    RestoreAllStopped,
     EndOutsideTab {
         session_id: String,
         now: bool,
@@ -108,8 +110,13 @@ pub struct ActionOutcome {
     pub ok: bool,
     pub message: String,
     pub open_stream: Option<(String, OpenTarget)>,
+    /// Only focus `open_stream` when the user is still viewing that exact stream in Stage.
+    pub only_focus_if_still_active: bool,
     pub renamed: Option<(String, String)>,
     pub detach_session: Option<String>,
+    pub removed_stream: Option<String>,
+    pub finished_restores: Vec<String>,
+    pub finished_restore_all: bool,
     pub usage: Option<UsageState>,
     pub saved_chats: Option<Vec<SavedChat>>,
 }
@@ -227,10 +234,8 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                     } else {
                         Some((full_id, open_target))
                     },
-                    renamed: None,
                     detach_session: park_first,
-                    usage: None,
-                    saved_chats: None,
+                    ..Default::default()
                 },
                 Err(e) => err_outcome(e),
             }
@@ -261,11 +266,8 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 Ok(_) => ActionOutcome {
                     ok: true,
                     message: format!("Renamed {old_id} → {new_id}"),
-                    open_stream: None,
                     renamed: Some((old_id, new_id)),
-                    detach_session: None,
-                    usage: None,
-                    saved_chats: None,
+                    ..Default::default()
                 },
                 Err(e) => err_outcome(e),
             }
@@ -274,11 +276,8 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
             Ok(_) => ActionOutcome {
                 ok: true,
                 message: format!("Parked {id} (conversation kept)"),
-                open_stream: None,
-                renamed: None,
                 detach_session: Some(id),
-                usage: None,
-                saved_chats: None,
+                ..Default::default()
             },
             Err(e) => err_outcome(e),
         },
@@ -291,20 +290,27 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 Ok(_) => ActionOutcome {
                     ok: true,
                     message: format!("Removed {id} from Desk (conversation & files kept)"),
-                    open_stream: None,
-                    renamed: None,
-                    detach_session: Some(id),
-                    usage: None,
-                    saved_chats: None,
+                    detach_session: Some(id.clone()),
+                    removed_stream: Some(id),
+                    ..Default::default()
                 },
                 Err(e) => err_outcome(e),
             }
         }
-        ActionCmd::RestoreStream { id, park_first } => {
+        ActionCmd::RestoreStream {
+            id,
+            park_first,
+            open_target,
+        } => {
             if let Some(holder) = &park_first
                 && let Err(e) = run_desk(bin, &["park".into(), holder.clone()])
             {
-                return err_outcome(format!("could not park {holder}: {e}"));
+                return ActionOutcome {
+                    ok: false,
+                    message: format!("could not park {holder}: {e}"),
+                    finished_restores: vec![id],
+                    ..Default::default()
+                };
             }
             match run_desk(bin, &["restore".into(), id.clone()]) {
                 Ok(_) => ActionOutcome {
@@ -313,15 +319,56 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                         Some(h) => format!("Parked {h} & restored {id}"),
                         None => format!("Restored {id}"),
                     },
-                    open_stream: Some((id, OpenTarget::Focus)),
-                    renamed: None,
+                    open_stream: if open_target == OpenTarget::Background {
+                        None
+                    } else {
+                        Some((id.clone(), open_target))
+                    },
+                    only_focus_if_still_active: true,
                     detach_session: park_first,
-                    usage: None,
-                    saved_chats: None,
+                    finished_restores: vec![id],
+                    ..Default::default()
                 },
-                Err(e) => err_outcome(e),
+                Err(e) => ActionOutcome {
+                    ok: false,
+                    message: e,
+                    finished_restores: vec![id],
+                    ..Default::default()
+                },
             }
         }
+        ActionCmd::RestoreAllStopped => match run_desk(bin, &["restore".into()]) {
+            Ok(out) => {
+                let mut restored = 0usize;
+                let mut skipped = 0usize;
+                for line in out.lines() {
+                    if line.contains(" not restored:") {
+                        skipped += 1;
+                    } else if line.contains(" restored") {
+                        restored += 1;
+                    }
+                }
+                let msg = if restored == 0 && skipped == 0 {
+                    "All unparked streams are already open".into()
+                } else if skipped > 0 {
+                    format!("Restored {restored} stream(s) ({skipped} skipped — see `desk ls`)")
+                } else {
+                    format!("Restored {restored} stopped stream(s)")
+                };
+                ActionOutcome {
+                    ok: true,
+                    message: msg,
+                    finished_restore_all: true,
+                    ..Default::default()
+                }
+            }
+            Err(e) => ActionOutcome {
+                ok: false,
+                message: e,
+                finished_restore_all: true,
+                ..Default::default()
+            },
+        },
         ActionCmd::EndOutsideTab { session_id, now } => {
             let mut args = vec!["end".into(), session_id.clone()];
             if now {
@@ -350,10 +397,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                         ok: true,
                         message: msg,
                         open_stream: new_id.map(|id| (id, OpenTarget::Focus)),
-                        renamed: None,
-                        detach_session: None,
-                        usage: None,
-                        saved_chats: None,
+                        ..Default::default()
                     }
                 }
                 Err(e) => err_outcome(e),
@@ -392,11 +436,8 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                         Some(h) => format!("Parked {h} & switched {id} → {to}"),
                         None => format!("Switched {id} → {to}"),
                     },
-                    open_stream: None,
-                    renamed: None,
                     detach_session: Some(id),
-                    usage: None,
-                    saved_chats: None,
+                    ..Default::default()
                 },
                 Err(e) => err_outcome(e),
             }
@@ -469,11 +510,8 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 } else {
                     String::new()
                 },
-                open_stream: None,
-                renamed: None,
-                detach_session: None,
                 usage: Some(usage),
-                saved_chats: None,
+                ..Default::default()
             },
             Err(e) => err_outcome(format!("Usage refresh failed: {e}")),
         },
