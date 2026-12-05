@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -3115,11 +3116,18 @@ class ContainerIntegration(unittest.TestCase):
                 mock.patch.object(desk, "is_alive", return_value=True),
                 mock.patch.object(desk, "panes_by_tty", return_value={}),
                 mock.patch.object(desk, "transcript_of", return_value=None),
-                mock.patch.object(desk, "process_env", side_effect=fake_env, create=True),
+                mock.patch.object(desk, "process_env", side_effect=fake_env),
             ):
                 rows = desk.unlisted({}, agents, {"webapp": str(proj)})
             by_name = {r["name"]: r["agent"] for r in rows}
             self.assertEqual(by_name, {"gpu-tab": "local-gpu", "cloud-tab": "claude"})
+
+            # Explicit DESK_HARNESS env var also identifies a custom claude_like harness; unknown values fall back.
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False):
+                with mock.patch.object(desk, "process_env", return_value={"DESK_HARNESS": "local-gpu"}):
+                    self.assertEqual(desk.detect_claude_harness(9999), "local-gpu")
+                with mock.patch.object(desk, "process_env", return_value={"DESK_HARNESS": "unknown"}):
+                    self.assertEqual(desk.detect_claude_harness(9999), "claude")
 
             # Moving an outside custom-harness tab into Desk preserves its detected harness!
             desk.write_json(state / "projects.json", {"webapp": str(proj)})
@@ -3128,6 +3136,7 @@ class ContainerIntegration(unittest.TestCase):
                 mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
                 mock.patch.object(desk, "outside_desk", return_value=("11111111-1111-1111-1111-111111111111", agents["11111111-1111-1111-1111-111111111111"])),
                 mock.patch.object(desk, "has_conversation", return_value=True),
+                mock.patch.object(desk, "conversation_folder", return_value=str(proj)),
                 mock.patch.object(desk, "open_sessions", return_value={}),
                 mock.patch.object(desk, "process_env", side_effect=fake_env),
                 mock.patch.object(desk, "still_running", return_value=False),
@@ -3137,6 +3146,81 @@ class ContainerIntegration(unittest.TestCase):
             ):
                 self.assertEqual(desk.main(["move", "gpu-tab", "webapp", "gpu-stream"]), 0)
             self.assertEqual(adopted, [("webapp/gpu-stream", "local-gpu")])
+
+            # Safety gates before SIGTERM: active GPU holder, missing folder, and busy without --now must refuse without killing.
+            desk.write_json(
+                state / "streams.json",
+                {
+                    "webapp/other-gpu": {
+                        "id": "webapp/other-gpu",
+                        "project": "webapp",
+                        "stream": "other-gpu",
+                        "dir": str(proj),
+                        "parked": False,
+                        "history": [desk.segment("local-gpu", "33333333-3333-3333-3333-333333333333")],
+                    }
+                },
+            )
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "outside_desk", return_value=("11111111-1111-1111-1111-111111111111", agents["11111111-1111-1111-1111-111111111111"])),
+                mock.patch.object(desk, "has_conversation", return_value=True),
+                mock.patch.object(desk, "conversation_folder", return_value=str(proj)),
+                mock.patch.object(desk, "open_sessions", return_value={"webapp/other-gpu": {"attached": False, "command": "claude-local", "pane": "%9"}}),
+                mock.patch.object(desk, "process_env", side_effect=fake_env),
+                mock.patch.object(os, "kill") as kill_mock,
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertNotEqual(desk.main(["move", "gpu-tab", "webapp", "gpu-stream"]), 0)
+                self.assertIn("exclusive", err.getvalue())
+                kill_mock.assert_not_called()
+
+            busy_row = dict(agents["22222222-2222-2222-2222-222222222222"], status="busy")
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "outside_desk", return_value=("22222222-2222-2222-2222-222222222222", busy_row)),
+                mock.patch.object(desk, "has_conversation", return_value=True),
+                mock.patch.object(desk, "conversation_folder", return_value=str(proj)),
+                mock.patch.object(desk, "transcript_of", return_value=None),
+                mock.patch.object(desk, "open_sessions", return_value={}),
+                mock.patch.object(desk, "process_env", return_value={}),
+                mock.patch.object(os, "kill") as kill_mock,
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertNotEqual(desk.main(["move", "cloud-tab", "webapp", "busy-stream"]), 0)
+                self.assertIn("--now", err.getvalue())
+                kill_mock.assert_not_called()
+
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "outside_desk", return_value=("22222222-2222-2222-2222-222222222222", busy_row)),
+                mock.patch.object(desk, "has_conversation", return_value=True),
+                mock.patch.object(desk, "conversation_folder", return_value=str(root / "missing-dir")),
+                mock.patch.object(desk, "open_sessions", return_value={}),
+                mock.patch.object(desk, "process_env", return_value={}),
+                mock.patch.object(os, "kill") as kill_mock,
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertNotEqual(desk.main(["move", "cloud-tab", "webapp", "busy-stream", "--now"]), 0)
+                self.assertIn("not a folder", err.getvalue())
+                kill_mock.assert_not_called()
+
+            # Passing --now on a genuinely busy tab proceeds with SIGTERM and adopts it.
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "outside_desk", return_value=("22222222-2222-2222-2222-222222222222", busy_row)),
+                mock.patch.object(desk, "has_conversation", return_value=True),
+                mock.patch.object(desk, "conversation_folder", return_value=str(proj)),
+                mock.patch.object(desk, "transcript_of", return_value=None),
+                mock.patch.object(desk, "open_sessions", return_value={}),
+                mock.patch.object(desk, "process_env", return_value={}),
+                mock.patch.object(desk, "still_running", return_value=False),
+                mock.patch.object(os, "kill") as kill_mock,
+                mock.patch.object(desk, "adopt"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(desk.main(["move", "cloud-tab", "webapp", "busy-stream", "--now"]), 0)
+                kill_mock.assert_called_once_with(4343, signal.SIGTERM)
 
     def test_claude_busy_with_completed_turn_in_transcript_is_idle_and_movable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3149,6 +3233,7 @@ class ContainerIntegration(unittest.TestCase):
                     [
                         json.dumps({"type": "assistant", "timestamp": "2026-12-05T10:00:00Z", "message": {"stop_reason": "end_turn"}}),
                         json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": "2026-12-05T10:00:01Z"}),
+                        json.dumps({"type": "system", "subtype": "away_summary", "timestamp": "2026-12-05T10:05:00Z"}),
                         json.dumps({"type": "bridge-session"}),
                     ]
                 )
@@ -3171,6 +3256,38 @@ class ContainerIntegration(unittest.TestCase):
             ):
                 rows = desk.unlisted({}, agents, {"webapp": str(proj)})
             self.assertEqual(rows[0]["state"], "idle")
+
+            # Negative case 1: a trailing user prompt after turn_duration means a new turn is active -> stays busy.
+            tr_active = root / "active.jsonl"
+            tr_active.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": "2026-12-05T10:00:01Z"}),
+                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:01:00Z"}),
+                    ]
+                )
+                + "\n"
+            )
+            with mock.patch.object(desk, "transcript_of", return_value=str(tr_active)):
+                self.assertEqual(
+                    desk._claude_effective_status("aaaa1111-1111-1111-1111-111111111111", {"status": "busy"}),
+                    "busy",
+                )
+
+            # Negative case 2: a turn_duration less than 2 seconds old stays busy during the grace window.
+            tr_recent = root / "recent.jsonl"
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            tr_recent.write_text(
+                json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": now_iso}) + "\n"
+            )
+            with (
+                mock.patch.object(desk, "transcript_of", return_value=str(tr_recent)),
+                mock.patch.object(desk.time, "time", return_value=desk.epoch(now_iso) + 0.5),
+            ):
+                self.assertEqual(
+                    desk._claude_effective_status("aaaa1111-1111-1111-1111-111111111111", {"status": "busy"}),
+                    "busy",
+                )
 
     def test_restore_does_not_kill_exited_pane_when_local_server_offline_and_persists_aoe_id(self):
         with tempfile.TemporaryDirectory() as tmp:

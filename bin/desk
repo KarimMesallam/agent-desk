@@ -1863,6 +1863,9 @@ def cmd_move(args: argparse.Namespace) -> None:
     key, projects, registry = adoptable(args.project, stream)
     if not has_conversation(session_id):
         raise Refused(f"no saved conversation {session_id}")
+    target_dir = Path(conversation_folder(session_id) or projects[args.project])
+    if not target_dir.is_dir():
+        raise Refused(f"{target_dir} is not a folder")
     detected_agent = detect_claude_harness(row.get("pid"))
     if detected_agent in gpu_slot_harnesses():
         holder = local_slot_holder(registry, open_sessions())

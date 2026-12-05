@@ -2033,23 +2033,31 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                         f.park_holder_confirm = conflict;
                         f.confirm_force = f.is_busy;
                     } else {
-                        let park_first = f.park_holder_confirm.clone();
+                        let park_first = conflict;
                         let now = f.is_busy;
-                        state.toast = Some(Toast::working(match &park_first {
+                        let toast_msg = match &park_first {
                             Some(h) => format!("Parking {h} & moving {} into {proj}…", f.heading),
                             None => format!("Moving {} into {proj}…", f.heading),
-                        }));
-                        let _ = workers.action_tx.try_send(ActionCmd::MoveOutsideTab {
-                            session_id: f.session_id.clone(),
-                            project: proj,
-                            name: if f.name.trim().is_empty() {
-                                None
-                            } else {
-                                Some(f.name.trim().to_string())
-                            },
-                            now,
-                            park_first,
-                        });
+                        };
+                        if workers
+                            .action_tx
+                            .try_send(ActionCmd::MoveOutsideTab {
+                                session_id: f.session_id.clone(),
+                                project: proj,
+                                name: if f.name.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(f.name.trim().to_string())
+                                },
+                                now,
+                                park_first,
+                            })
+                            .is_ok()
+                        {
+                            state.toast = Some(Toast::working(toast_msg));
+                        } else {
+                            state.toast = Some(Toast::error("Action queue busy — try again"));
+                        }
                         return;
                     }
                 }
@@ -6903,6 +6911,20 @@ mod tests {
                 assert_eq!(session_id, "tab-1234");
                 assert!(now);
                 assert_eq!(park_first.as_deref(), Some("acme/gpu-holder"));
+            }
+            other => panic!("expected MoveOutsideTab, got {other:?}"),
+        }
+
+        // If the GPU holder was parked elsewhere between Enter 1 and Enter 2, do NOT send a stale park_first.
+        st.modal = Some(ModalState::MoveTab(MoveTabForm::from_stream(&st, &outside)));
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        st.fleet.streams.get_mut("acme/gpu-holder").unwrap().state = "parked".into();
+        st.fleet.streams.get_mut("acme/gpu-holder").unwrap().state_label = "Parked".into();
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        match a_rx.try_recv().expect("second Enter should dispatch MoveOutsideTab without stale park_first") {
+            ActionCmd::MoveOutsideTab { now, park_first, .. } => {
+                assert!(now);
+                assert_eq!(park_first, None);
             }
             other => panic!("expected MoveOutsideTab, got {other:?}"),
         }
