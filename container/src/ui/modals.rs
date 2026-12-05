@@ -1154,7 +1154,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Alt+h / Alt+l / Alt+q", "Move focus between splits / close active split slot"),
         ("Alt+z / Ctrl+Space z", "Zen Zoom full-screen on active harness"),
         ("Mouse, Links & Layout", ""),
-        ("Click / Ctrl+Click", "Open any URL or .md file across all harnesses in your browser"),
+        ("Click / Ctrl+Click", "Open any URL or file path (relative/abs/.md) in your browser"),
         ("Drag borders / Alt+[ ] { }", "Resize Left/Right sidebars (or < > in sidebar; Alt+0 reset)"),
         ("Drag / 2x / 3x click", "Select & auto-copy text inside any pane (logical UTF-8)"),
         ("Drawers & Fleet Ops", ""),

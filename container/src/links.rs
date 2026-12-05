@@ -51,9 +51,13 @@ pub fn detect_and_style_links(
         if is_safe_http_url(&link.url) {
             style_spans(buf, &link.spans, max_x, max_y);
             hits.push(link);
-        } else if let Some(canon) = resolve_file_url_md(&link.url) {
-            style_md_spans(buf, &link.spans, max_x, max_y);
-            link.url = format!("md://{}", canon.display());
+        } else if let Some((canon, fragment)) = resolve_file_url_path(&link.url) {
+            if is_markdown_path(&canon) {
+                style_md_spans(buf, &link.spans, max_x, max_y);
+            } else {
+                style_code_file_spans(buf, &link.spans, max_x, max_y);
+            }
+            link.url = format_deskfile_url(&canon, fragment.as_deref());
             hits.push(link);
         }
     }
@@ -250,24 +254,196 @@ fn style_md_spans(buf: &mut Buffer, spans: &[(u16, u16, u16)], max_x: u16, max_y
     }
 }
 
-fn resolve_file_url_md(url: &str) -> Option<PathBuf> {
+fn style_code_file_spans(buf: &mut Buffer, spans: &[(u16, u16, u16)], max_x: u16, max_y: u16) {
+    const FILE_ACCENT: ratatui::style::Color = ratatui::style::Color::Rgb(0x88, 0xC0, 0xD0);
+    for &(y, x0, x1) in spans {
+        if y >= max_y {
+            continue;
+        }
+        for x in x0..x1.min(max_x) {
+            let cell = &mut buf[(x, y)];
+            cell.modifier |= Modifier::UNDERLINED;
+            if matches!(
+                cell.fg,
+                ratatui::style::Color::Reset | theme::TEXT | theme::QUIET
+            ) {
+                cell.set_fg(FILE_ACCENT);
+            }
+        }
+    }
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
+}
+
+fn is_binary_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "ico"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tar"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "wasm"
+            | "so"
+            | "dylib"
+            | "dll"
+            | "exe"
+            | "bin"
+            | "o"
+            | "a"
+            | "pyc"
+            | "class"
+            | "jar"
+            | "db"
+            | "sqlite"
+            | "sqlite3"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+    )
+}
+
+fn is_known_text_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "md" | "markdown"
+            | "mdx"
+            | "txt"
+            | "json"
+            | "jsonl"
+            | "toml"
+            | "yml"
+            | "yaml"
+            | "rs"
+            | "py"
+            | "ex"
+            | "exs"
+            | "heex"
+            | "eex"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "css"
+            | "scss"
+            | "sass"
+            | "html"
+            | "htm"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "php"
+            | "go"
+            | "rb"
+            | "java"
+            | "kt"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cc"
+            | "xml"
+            | "csv"
+            | "tsv"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "log"
+            | "diff"
+            | "patch"
+            | "tf"
+            | "nix"
+            | "lua"
+            | "svelte"
+            | "vue"
+            | "astro"
+            | "prisma"
+            | "graphql"
+            | "proto"
+            | "env"
+    )
+}
+
+fn is_known_extensionless_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "Makefile" | "Dockerfile" | "Procfile" | "Justfile" | "Gemfile" | "Rakefile" | "LICENSE"
+    )
+}
+
+fn is_likely_text_file(path: &Path) -> bool {
+    if let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+    {
+        if is_binary_extension(&ext) {
+            return false;
+        }
+        if is_known_text_extension(&ext) {
+            return true;
+        }
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read;
+    let mut buf = [0u8; 512];
+    match f.read(&mut buf) {
+        Ok(n) => !buf[..n].contains(&0),
+        Err(_) => false,
+    }
+}
+
+fn format_deskfile_url(canon: &Path, fragment: Option<&str>) -> String {
+    match fragment {
+        Some(frag) if !frag.is_empty() => format!("deskfile://{}#{frag}", canon.display()),
+        _ => format!("deskfile://{}", canon.display()),
+    }
+}
+
+fn resolve_file_url_path(url: &str) -> Option<(PathBuf, Option<String>)> {
     let raw = url
         .strip_prefix("file://localhost/")
         .map(|rest| format!("/{rest}"))
         .or_else(|| url.strip_prefix("file://").map(str::to_string))?;
-    let clean_len = extract_md_path_len(&raw)?;
+    let (clean_len, fragment) = extract_file_path_and_line(&raw)?;
     let path = Path::new(&raw[..clean_len]);
-    if !path.is_file() {
+    if !path.is_file() || !is_likely_text_file(path) {
         return None;
     }
-    Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some((canon, fragment))
 }
 
-/// Scan every visible pane for existing `.md` / `.markdown` file paths (absolute, `~/...`,
-/// `file:///...`, relative to that pane's stream directory or its immediate subdirectories, or
-/// uniquely matching another registered Desk project), underline them in mint, and return
-/// clickable `md://` `LinkHit` regions. Skips spans already covered by HTTP URLs.
-pub fn detect_and_style_md_links(
+/// Scan every visible pane for existing local text/Markdown file paths (relative to that pane's
+/// stream directory or its 1-level subdirectories, absolute, `~/...`, `file:///...`, or uniquely
+/// matching another registered Desk project), including optional `:line[:col]` or `#L<n>[-L<m>]`
+/// anchors. Styles Markdown files in mint + underline and other files underlined, returning
+/// clickable `deskfile://` `LinkHit` regions. Skips spans already covered by HTTP URLs.
+pub fn detect_and_style_file_links(
     buf: &mut Buffer,
     pane_dirs: &[(Rect, Option<String>)],
     project_dirs: &[String],
@@ -284,7 +460,7 @@ pub fn detect_and_style_md_links(
         let px1 = pane.x.saturating_add(pane.width).min(max_x);
         let py0 = pane.y.max(area.y);
         let py1 = pane.y.saturating_add(pane.height).min(max_y);
-        if px1 <= px0 + 3 || py1 <= py0 {
+        if px1 <= px0 + 2 || py1 <= py0 {
             continue;
         }
 
@@ -294,7 +470,7 @@ pub fn detect_and_style_md_links(
             while x < px1 {
                 let sym = buf[(x, y)].symbol();
                 let ch = sym.chars().next().unwrap_or(' ');
-                if sym.chars().count() != 1 || !is_md_path_char(ch) {
+                if sym.chars().count() != 1 || !is_file_path_char(ch) {
                     x += 1;
                     continue;
                 }
@@ -309,7 +485,7 @@ pub fn detect_and_style_md_links(
                     while cur_x < px1 {
                         let s = buf[(cur_x, cur_y)].symbol();
                         let c = s.chars().next().unwrap_or(' ');
-                        if s.chars().count() != 1 || !is_md_path_char(c) {
+                        if s.chars().count() != 1 || !is_file_path_char(c) {
                             break;
                         }
                         raw.push(c);
@@ -325,7 +501,7 @@ pub fn detect_and_style_md_links(
                             .symbol()
                             .chars()
                             .next()
-                            .is_some_and(is_md_path_char)
+                            .is_some_and(is_file_path_char)
                     {
                         cur_y += 1;
                         cur_x = px0;
@@ -336,10 +512,13 @@ pub fn detect_and_style_md_links(
 
                 let next_x = if cur_y > y { px1 } else { cur_x.max(start_x + 1) };
 
-                if let Some(clean_len) = extract_md_path_len(&raw) {
+                if let Some((clean_len, fragment)) = extract_file_path_and_line(&raw) {
                     let candidate = &raw[..clean_len];
                     if !candidate.contains("://") || candidate.starts_with("file://") {
-                        let spans = positions_to_spans(&positions[..clean_len]);
+                        // Highlight up through any `:line` / `#L42` suffix so clicking the line
+                        // number works too, trimming only trailing prose punctuation.
+                        let span_len = trim_trailing_prose_len(&raw).max(clean_len);
+                        let spans = positions_to_spans(&positions[..span_len]);
                         let overlaps_existing = spans.iter().any(|&(sy, sx0, sx1)| {
                             (sx0..sx1).any(|cx| existing_hits.iter().any(|h| h.contains(cx, sy)))
                         });
@@ -348,7 +527,7 @@ pub fn detect_and_style_md_links(
                             let resolved = frame_cache
                                 .entry(cache_key)
                                 .or_insert_with(|| {
-                                    resolve_existing_md_path_cached(
+                                    resolve_existing_file_path_cached(
                                         candidate,
                                         base_dir.as_deref(),
                                         project_dirs,
@@ -356,9 +535,13 @@ pub fn detect_and_style_md_links(
                                 })
                                 .clone();
                             if let Some(canon) = resolved {
-                                style_md_spans(buf, &spans, max_x, max_y);
+                                if is_markdown_path(&canon) {
+                                    style_md_spans(buf, &spans, max_x, max_y);
+                                } else {
+                                    style_code_file_spans(buf, &spans, max_x, max_y);
+                                }
                                 hits.push(LinkHit {
-                                    url: format!("md://{}", canon.display()),
+                                    url: format_deskfile_url(&canon, fragment.as_deref()),
                                     spans,
                                 });
                             }
@@ -375,7 +558,7 @@ pub fn detect_and_style_md_links(
 }
 
 #[inline]
-fn is_md_path_char(c: char) -> bool {
+fn is_file_path_char(c: char) -> bool {
     c.is_ascii_graphic()
         && !matches!(
             c,
@@ -397,12 +580,8 @@ fn is_md_path_char(c: char) -> bool {
         )
 }
 
-/// Returns the byte length of the clean `.md` / `.markdown` path prefix inside `raw`
-/// (stripping trailing punctuation, optional `#fragment`, and optional `:line[:col]`),
-/// or `None` if `raw` does not refer to a Markdown filename.
-fn extract_md_path_len(raw: &str) -> Option<usize> {
+fn trim_trailing_prose_len(raw: &str) -> usize {
     let mut s = raw;
-    // Strip trailing prose punctuation
     while let Some(last) = s.chars().next_back() {
         if matches!(last, '.' | ':' | '!' | '?') {
             s = &s[..s.len() - last.len_utf8()];
@@ -410,54 +589,126 @@ fn extract_md_path_len(raw: &str) -> Option<usize> {
             break;
         }
     }
-    // Strip optional `#anchor`
+    s.len()
+}
+
+fn parse_line_fragment(frag: &str) -> Option<String> {
+    let f = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'))?;
+    if let Some((a, b)) = f.split_once('-') {
+        let b_num = b.strip_prefix('L').or_else(|| b.strip_prefix('l')).unwrap_or(b);
+        if !a.is_empty()
+            && !b_num.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b_num.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Some(format!("L{a}-L{b_num}"));
+        }
+        return None;
+    }
+    if !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()) {
+        return Some(format!("L{f}"));
+    }
+    None
+}
+
+/// Returns `(path_byte_len, optional_L_anchor)` if `raw` looks like a plausible text/code/Markdown
+/// file path (before touching disk), or `None` for non-path tokens and obvious binaries.
+fn extract_file_path_and_line(raw: &str) -> Option<(usize, Option<String>)> {
+    let mut s = &raw[..trim_trailing_prose_len(raw)];
+    let mut fragment: Option<String> = None;
+
+    // Extract optional `#L42` / `#L42-L55` or strip other `#anchor`
     if let Some(idx) = s.find('#') {
+        let frag = &s[idx + 1..];
+        fragment = parse_line_fragment(frag);
         s = &s[..idx];
     }
-    // Strip optional `:line` or `:line:col` suffix
+
+    // Extract optional `:line` or `:line:col` suffix
     if let Some((prefix, tail)) = s.rsplit_once(':')
         && !tail.is_empty()
         && tail.bytes().all(|b| b.is_ascii_digit())
     {
+        let mut line_str = tail;
         s = prefix;
         if let Some((prefix2, tail2)) = s.rsplit_once(':')
             && !tail2.is_empty()
             && tail2.bytes().all(|b| b.is_ascii_digit())
         {
+            line_str = tail2;
             s = prefix2;
+        }
+        if fragment.is_none() {
+            fragment = Some(format!("L{line_str}"));
         }
     }
 
-    let lower = s.to_ascii_lowercase();
-    let stem = lower
-        .strip_suffix(".markdown")
-        .or_else(|| lower.strip_suffix(".md"))?;
-    // Require a real filename before `.md` (reject bare `.md` or `/.md`).
-    let last_seg = stem.rsplit('/').next().unwrap_or("");
-    if last_seg.is_empty() || last_seg == "." {
+    let check_part = s
+        .strip_prefix("file://localhost")
+        .or_else(|| s.strip_prefix("file://"))
+        .unwrap_or(s);
+
+    if check_part.len() < 3
+        || check_part.starts_with('-')
+        || check_part.ends_with('/')
+        || check_part.ends_with('.')
+        || check_part.contains("://")
+    {
         return None;
     }
-    Some(s.len())
+
+    let last_seg = check_part.rsplit('/').next().unwrap_or("");
+    if last_seg.is_empty() || last_seg == "." || last_seg == ".." {
+        return None;
+    }
+    if !last_seg.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+
+    let ext = last_seg
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, e)| e.to_ascii_lowercase());
+
+    if let Some(ref e) = ext
+        && is_binary_extension(e)
+    {
+        return None;
+    }
+
+    let plausible = if check_part.contains('/') {
+        true
+    } else if let Some(ref e) = ext {
+        is_known_text_extension(e)
+    } else {
+        is_known_extensionless_filename(last_seg)
+    };
+
+    if !plausible {
+        return None;
+    }
+
+    Some((s.len(), fragment))
 }
 
-fn resolve_existing_md_path_cached(
+fn resolve_existing_file_path_cached(
     candidate: &str,
     base_dir: Option<&str>,
     project_dirs: &[String],
 ) -> Option<PathBuf> {
     #[cfg(test)]
     {
-        return resolve_existing_md_path(candidate, base_dir, project_dirs);
+        return resolve_existing_file_path(candidate, base_dir, project_dirs);
     }
 
     #[cfg(not(test))]
     {
-        struct MdCache {
+        struct FileCache {
             entries: HashMap<(String, String), (Instant, Option<PathBuf>)>,
         }
-        static CACHE: OnceLock<Mutex<MdCache>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<FileCache>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| {
-            Mutex::new(MdCache {
+            Mutex::new(FileCache {
                 entries: HashMap::new(),
             })
         });
@@ -469,9 +720,9 @@ fn resolve_existing_md_path_cached(
         {
             return val.clone();
         }
-        let resolved = resolve_existing_md_path(candidate, base_dir, project_dirs);
+        let resolved = resolve_existing_file_path(candidate, base_dir, project_dirs);
         if let Ok(mut guard) = cache.lock() {
-            if guard.entries.len() > 512 {
+            if guard.entries.len() > 1024 {
                 guard
                     .entries
                     .retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(2));
@@ -482,14 +733,44 @@ fn resolve_existing_md_path_cached(
     }
 }
 
-fn is_generic_md_basename(candidate: &str) -> bool {
+fn is_generic_basename(candidate: &str) -> bool {
+    if candidate.contains('/') {
+        return false;
+    }
     matches!(
         candidate.to_ascii_lowercase().as_str(),
-        "readme.md" | "changelog.md" | "license.md" | "contributing.md" | "todo.md" | "notes.md"
+        "readme.md"
+            | "changelog.md"
+            | "license.md"
+            | "license"
+            | "contributing.md"
+            | "todo.md"
+            | "notes.md"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "main.rs"
+            | "lib.rs"
+            | "mod.rs"
+            | "main.py"
+            | "__init__.py"
+            | "package.json"
+            | "tsconfig.json"
+            | "cargo.toml"
+            | "mix.exs"
+            | "makefile"
+            | "dockerfile"
     )
 }
 
-fn resolve_existing_md_path(
+fn verify_text_file(path: PathBuf) -> Option<PathBuf> {
+    if !path.is_file() || !is_likely_text_file(&path) {
+        return None;
+    }
+    Some(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+fn resolve_existing_file_path(
     candidate: &str,
     base_dir: Option<&str>,
     project_dirs: &[String],
@@ -500,28 +781,21 @@ fn resolve_existing_md_path(
         .unwrap_or(candidate);
 
     if trimmed.starts_with('/') {
-        let path = PathBuf::from(trimmed);
-        return path
-            .is_file()
-            .then(|| std::fs::canonicalize(&path).unwrap_or(path));
+        return verify_text_file(PathBuf::from(trimmed));
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
         let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
-        let path = PathBuf::from(home).join(rest);
-        return path
-            .is_file()
-            .then(|| std::fs::canonicalize(&path).unwrap_or(path));
+        return verify_text_file(PathBuf::from(home).join(rest));
     }
 
     // Tier 1: direct relative path under the active stream's directory.
     if let Some(base) = base_dir.filter(|d| !d.is_empty()) {
-        let direct = Path::new(base).join(trimmed);
-        if direct.is_file() {
-            return Some(std::fs::canonicalize(&direct).unwrap_or(direct));
+        if let Some(found) = verify_text_file(Path::new(base).join(trimmed)) {
+            return Some(found);
         }
 
         // Tier 2: 1-level subdirectory under the active stream's directory
-        // (e.g. agent cd'd into `bookstack-export/` and printed `runbook.md`).
+        // (e.g. agent cd'd into `bookstack-export/` or `container/` and printed a relative path).
         if let Ok(rd) = std::fs::read_dir(base) {
             for ent in rd.flatten() {
                 let name = ent.file_name();
@@ -535,11 +809,10 @@ fn resolve_existing_md_path(
                     continue;
                 }
                 let sub = ent.path();
-                if sub.is_dir() {
-                    let cand = sub.join(trimmed);
-                    if cand.is_file() {
-                        return Some(std::fs::canonicalize(&cand).unwrap_or(cand));
-                    }
+                if sub.is_dir()
+                    && let Some(found) = verify_text_file(sub.join(trimmed))
+                {
+                    return Some(found);
                 }
             }
         }
@@ -547,15 +820,14 @@ fn resolve_existing_md_path(
 
     // Tier 3: distinctive path (contains `/` or non-generic filename) inside another registered
     // Desk project — e.g. cross-project references like `drafts/2026-12-05-ask.md`.
-    if !is_generic_md_basename(trimmed) {
+    if !is_generic_basename(trimmed) {
         let mut matches: Vec<PathBuf> = Vec::new();
         for pdir in project_dirs {
             if Some(pdir.as_str()) == base_dir || pdir.is_empty() {
                 continue;
             }
-            let cand = Path::new(pdir).join(trimmed);
-            if cand.is_file() {
-                matches.push(std::fs::canonicalize(&cand).unwrap_or(cand));
+            if let Some(found) = verify_text_file(Path::new(pdir).join(trimmed)) {
+                matches.push(found);
                 if matches.len() > 1 {
                     break;
                 }
@@ -581,31 +853,32 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
-/// Open a local Markdown file in the browser:
-/// - When Desk's Phoenix server is connected, opens `/files?path=...` (full MDEx GFM viewer).
+/// Open a local Markdown or text/code file in the browser (with optional `#L42` / `#L42-L55` anchor):
+/// - When Desk's Phoenix server is connected, opens `/files?path=...[#L...]` (full MDEx viewer or
+///   line-numbered code viewer with automatic hash-line highlighting).
 /// - In standalone mode, renders a clean self-contained dark HTML preview in `/tmp/desk-md-preview/`
 ///   and opens it directly in the host browser (handling WSL `wslpath -w` UNC URLs automatically).
-pub fn open_md_file(
-    abs_path: &str,
+pub fn open_file_link(
+    spec: &str,
     desk_connected: bool,
     desk_url: &str,
 ) -> Result<&'static str, String> {
+    let (abs_path, fragment) = match spec.split_once('#') {
+        Some((p, f)) if !f.is_empty() => (p, Some(f)),
+        _ => (spec, None),
+    };
     let path = Path::new(abs_path);
     if !path.is_file() {
-        return Err(format!("Markdown file not found: {abs_path}"));
+        return Err(format!("File not found: {abs_path}"));
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), "md" | "markdown" | "mdx") {
-        return Err("Only Markdown (.md / .markdown) files can be opened here.".into());
+    if !is_likely_text_file(path) {
+        return Err("Binary files cannot be opened in the text viewer.".into());
     }
 
     if desk_connected {
         let base = desk_url.trim_end_matches('/');
-        let url = format!("{base}/files?path={}", percent_encode_query(abs_path));
+        let hash = fragment.map(|f| format!("#{f}")).unwrap_or_default();
+        let url = format!("{base}/files?path={}{hash}", percent_encode_query(abs_path));
         return open_url(&url);
     }
 
@@ -615,14 +888,15 @@ pub fn open_md_file(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("Document");
-    let preview_path = write_standalone_md_preview(abs_path, title, &content)?;
-    open_local_preview_file(&preview_path)
+    let preview_path = write_standalone_file_preview(abs_path, title, &content, is_markdown_path(path))?;
+    open_local_preview_file(&preview_path, fragment)
 }
 
-fn write_standalone_md_preview(
+fn write_standalone_file_preview(
     abs_path: &str,
     title: &str,
-    markdown: &str,
+    content: &str,
+    is_md: bool,
 ) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join("desk-md-preview");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create preview dir: {e}"))?;
@@ -632,32 +906,96 @@ fn write_standalone_md_preview(
         hash = hash.wrapping_mul(0x100000001b3);
     }
     let out_path = dir.join(format!("{hash:016x}.html"));
-    let html = render_standalone_markdown_html(title, abs_path, markdown);
+    let html = if is_md {
+        render_standalone_markdown_html(title, abs_path, content)
+    } else {
+        render_standalone_code_html(title, abs_path, content)
+    };
     std::fs::write(&out_path, html).map_err(|e| format!("Could not write preview HTML: {e}"))?;
     Ok(out_path)
 }
 
-fn open_local_preview_file(preview_path: &Path) -> Result<&'static str, String> {
+fn render_standalone_code_html(title: &str, abs_path: &str, content: &str) -> String {
+    let mut rows = String::with_capacity(content.len() * 2 + 256);
+    for (idx, line) in content.lines().enumerate() {
+        let n = idx + 1;
+        let safe = if line.is_empty() {
+            " ".to_string()
+        } else {
+            html_escape(line)
+        };
+        rows.push_str(&format!(
+            "<tr id=\"L{n}\"><td class=\"ln\"><a href=\"#L{n}\">{n}</a></td><td class=\"lc\">{safe}</td></tr>\n"
+        ));
+    }
+    let raw_esc = html_escape(content);
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>{title_esc} · Desk Preview</title>
+<style>
+:root{{--bg:#0F1113;--card:#15181C;--raised:#1C2026;--line:#262B33;--text:#E6E9EF;--quiet:#9DA5B4;--muted:#6C7484;--amber:#E5A93B}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif}}
+.bar{{position:sticky;top:0;background:rgba(15,17,19,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 18px;display:flex;justify-content:space-between;align-items:center;gap:12px}}
+.path{{font-size:13px;color:var(--quiet);font-family:ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.btn{{border:1px solid var(--line);background:var(--raised);color:var(--text);font-size:12px;padding:5px 10px;border-radius:6px;cursor:pointer}}
+.shell{{max-width:1040px;margin:18px auto 56px;padding:0 16px}}
+.wrap{{overflow-x:auto;background:#0D0F12;border:1px solid var(--line);border-radius:10px}}
+table{{width:100%;border-collapse:collapse;font-family:ui-monospace,monospace;font-size:13px;line-height:1.55}}
+tr.hit{{background:rgba(229,169,59,.16)}}
+td.ln{{width:1%;min-width:44px;padding:0 12px 0 10px;text-align:right;color:var(--muted);user-select:none;border-right:1px solid rgba(38,43,51,.7)}}
+td.ln a{{color:inherit;text-decoration:none}} td.ln a:hover{{color:var(--amber)}}
+td.lc{{padding:0 16px 0 14px;white-space:pre}}
+</style>
+</head>
+<body>
+<header class="bar"><span class="path">{path_esc}</span><button class="btn" id="cp">Copy File</button></header>
+<main class="shell"><div class="wrap"><table><tbody>{rows}</tbody></table></div></main>
+<textarea id="src" style="position:absolute;left:-9999px">{raw_esc}</textarea>
+<script>
+document.getElementById('cp').onclick=e=>navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('src').value).then(()=>{{e.target.textContent='Copied ✓';setTimeout(()=>e.target.textContent='Copy File',1300)}});
+const hi=()=>{{document.querySelectorAll('tr.hit').forEach(r=>r.classList.remove('hit'));const m=/^#L(\d+)(?:-L?(\d+))?$/.exec(location.hash||'');if(!m)return;let a=+m[1],b=m[2]?+m[2]:a,f=null;if(b<a)[a,b]=[b,a];for(let n=a;n<=b;n++){{const r=document.getElementById('L'+n);if(r){{r.classList.add('hit');if(!f)f=r}}}}if(f)f.scrollIntoView({{block:'center'}})}};
+hi();window.addEventListener('hashchange',hi);
+</script>
+</body>
+</html>"#,
+        title_esc = html_escape(title),
+        path_esc = html_escape(abs_path),
+    )
+}
+
+fn open_local_preview_file(
+    preview_path: &Path,
+    fragment: Option<&str>,
+) -> Result<&'static str, String> {
     let Some((exe, label)) = resolve_browser_launcher() else {
         return Err("No browser launcher found (set DESK_BROWSER to override).".to_string());
     };
 
     #[cfg(test)]
     {
-        let _ = (exe, preview_path);
+        let _ = (exe, preview_path, fragment);
         return Ok(label);
     }
 
     #[cfg(not(test))]
     {
-        let target_arg = if exe.starts_with("/mnt/c/") {
+        let base_url = if exe.starts_with("/mnt/c/") {
             wsl_path_to_file_url(preview_path)
                 .unwrap_or_else(|| format!("file://{}", preview_path.display()))
         } else {
             format!("file://{}", preview_path.display())
         };
+        let target_arg = match fragment {
+            Some(f) if !f.is_empty() => format!("{base_url}#{f}"),
+            _ => base_url,
+        };
         let _ = std::thread::Builder::new()
-            .name("open-md-preview".into())
+            .name("open-file-preview".into())
             .spawn(move || {
                 let _ = Command::new(&exe)
                     .arg(&target_arg)
@@ -1137,22 +1475,32 @@ mod tests {
     }
 
     #[test]
-    fn detects_existing_md_files_inside_tables_and_backticks_without_false_positives() {
+    fn detects_existing_md_and_relative_code_files_with_line_numbers_and_skips_binaries() {
         let tmp = std::env::temp_dir().join(format!(
-            "desk-md-links-test-{}",
+            "desk-file-links-test-{}",
             std::process::id()
         ));
         let proj_a = tmp.join("proj-a");
         let proj_b = tmp.join("proj-b");
         let sub_a = proj_a.join("export");
+        let src_a = proj_a.join("src");
+        let bin_a = proj_a.join("bin");
         let drafts_b = proj_b.join("drafts");
         let _ = std::fs::create_dir_all(&sub_a);
+        let _ = std::fs::create_dir_all(&src_a);
+        let _ = std::fs::create_dir_all(&bin_a);
         let _ = std::fs::create_dir_all(&drafts_b);
         let readme = proj_a.join("README.md");
         let runbook = sub_a.join("runbook.md");
+        let links_rs = src_a.join("links.rs");
+        let script = bin_a.join("tool");
+        let binary = bin_a.join("compiled");
         let draft_b = drafts_b.join("2026-12-05-ask.md");
         std::fs::write(&readme, "# Readme\n").unwrap();
         std::fs::write(&runbook, "# Runbook\n").unwrap();
+        std::fs::write(&links_rs, "fn main() {}\n").unwrap();
+        std::fs::write(&script, "#!/usr/bin/env bash\necho hi\n").unwrap();
+        std::fs::write(&binary, b"\x7fELF\x00\x00\x01binary").unwrap();
         std::fs::write(&draft_b, "# Draft Ask\n").unwrap();
 
         let query_line = format!("  Query link: /files?path={} and runbook.md", readme.display());
@@ -1161,15 +1509,16 @@ mod tests {
             "│ drafts/2026-12-05-ask.md     │ Review `README.md:12` & missing.md      │",
             "  Web link: https://example.com/README.md (keep as HTTP URL)",
             query_line.as_str(),
+            "  Code: src/links.rs:42 and ./bin/tool and bin/compiled and src/missing.rs",
         ];
         let mut buf = make_buf(lines, 140);
-        let pane = Rect::new(0, 0, 140, 4);
+        let pane = Rect::new(0, 0, 140, 5);
         let http_hits = detect_and_style_links(&mut buf, &[pane], vec![]);
         let proj_dirs = vec![
             proj_a.to_string_lossy().into_owned(),
             proj_b.to_string_lossy().into_owned(),
         ];
-        let md_hits = detect_and_style_md_links(
+        let file_hits = detect_and_style_file_links(
             &mut buf,
             &[(pane, Some(proj_a.to_string_lossy().into_owned()))],
             &proj_dirs,
@@ -1179,23 +1528,30 @@ mod tests {
         assert_eq!(http_hits.len(), 1);
         assert_eq!(http_hits[0].url, "https://example.com/README.md");
 
-        // Expect:
-        // 0: README.md (row 0, Tier 1 in proj-a)
-        // 1: drafts/2026-12-05-ask.md (row 1, Tier 3 cross-project match in proj-b!)
-        // 2: README.md:12 (row 1, Tier 1 in proj-a)
-        // 3: /files?path=<readme> (row 3, delimiter `=` extracts abs path!)
-        // 4: runbook.md (row 3, Tier 2 1-level subdir `export/runbook.md`!)
-        assert_eq!(md_hits.len(), 5, "got {md_hits:?}");
+        // Expect 7 hits:
+        // 0: README.md (row 0)
+        // 1: drafts/2026-12-05-ask.md (row 1, cross-project)
+        // 2: README.md:12 -> #L12 (row 1)
+        // 3: /files?path=<readme> (row 3)
+        // 4: runbook.md (row 3, 1-level subdir)
+        // 5: src/links.rs:42 -> #L42 (row 4)
+        // 6: ./bin/tool (row 4, extensionless text script; bin/compiled ELF skipped!)
+        assert_eq!(file_hits.len(), 7, "got {file_hits:?}");
         let canon_readme = std::fs::canonicalize(&readme).unwrap();
         let canon_runbook = std::fs::canonicalize(&runbook).unwrap();
         let canon_draft = std::fs::canonicalize(&draft_b).unwrap();
-        assert_eq!(md_hits[0].url, format!("md://{}", canon_readme.display()));
-        assert_eq!(md_hits[1].url, format!("md://{}", canon_draft.display()));
-        assert_eq!(md_hits[2].url, format!("md://{}", canon_readme.display()));
-        assert_eq!(md_hits[3].url, format!("md://{}", canon_readme.display()));
-        assert_eq!(md_hits[4].url, format!("md://{}", canon_runbook.display()));
+        let canon_links = std::fs::canonicalize(&links_rs).unwrap();
+        let canon_script = std::fs::canonicalize(&script).unwrap();
+        assert_eq!(file_hits[0].url, format!("deskfile://{}", canon_readme.display()));
+        assert_eq!(file_hits[1].url, format!("deskfile://{}", canon_draft.display()));
+        assert_eq!(file_hits[2].url, format!("deskfile://{}#L12", canon_readme.display()));
+        assert_eq!(file_hits[3].url, format!("deskfile://{}", canon_readme.display()));
+        assert_eq!(file_hits[4].url, format!("deskfile://{}", canon_runbook.display()));
+        assert_eq!(file_hits[5].url, format!("deskfile://{}#L42", canon_links.display()));
+        assert_eq!(file_hits[6].url, format!("deskfile://{}", canon_script.display()));
         assert_eq!(buf[(3, 0)].fg, theme::MINT);
         assert!(buf[(3, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert!(buf[(10, 4)].modifier.contains(Modifier::UNDERLINED));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

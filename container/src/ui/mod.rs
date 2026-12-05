@@ -143,8 +143,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
     }
     crate::bidi::reorder_buffer_except(frame.buffer_mut(), &skip_bidi_rects);
 
-    // Auto-detect & underline clickable URLs and existing .md file paths on the final visual
-    // buffer (only when no modal covers panes).
+    // Auto-detect & underline clickable URLs and existing local file paths (relative/absolute/.md)
+    // on the final visual buffer (only when no modal covers panes).
     if state.modal.is_none() {
         let pane_rects: Vec<Rect> = link_panes.iter().map(|(r, _)| *r).collect();
         let project_dirs: Vec<String> = state
@@ -155,13 +155,13 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
             .collect();
         let mut hits =
             links::detect_and_style_links(frame.buffer_mut(), &pane_rects, osc8_links);
-        let md_hits = links::detect_and_style_md_links(
+        let file_hits = links::detect_and_style_file_links(
             frame.buffer_mut(),
             &link_panes,
             &project_dirs,
             &hits,
         );
-        hits.extend(md_hits);
+        hits.extend(file_hits);
         state.link_hits = hits;
     }
     if let Some(drag) = state.resize_drag {

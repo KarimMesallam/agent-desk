@@ -2792,20 +2792,26 @@ fn copy_and_toast(state: &mut AppState, text: &str) {
 }
 
 fn open_link_and_toast(state: &mut AppState, url: &str) {
-    if let Some(abs_path) = url.strip_prefix("md://") {
-        match links::open_md_file(abs_path, state.fleet.desk_connected, &desk_api::desk_url()) {
+    if let Some(spec) = url.strip_prefix("deskfile://") {
+        match links::open_file_link(spec, state.fleet.desk_connected, &desk_api::desk_url()) {
             Ok(browser) => {
+                let (abs_path, frag) = spec.split_once('#').unwrap_or((spec, ""));
                 let name = std::path::Path::new(abs_path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(abs_path);
+                let suffix = if frag.is_empty() {
+                    String::new()
+                } else {
+                    format!("#{frag}")
+                };
                 let mode = if state.fleet.desk_connected {
                     "Desk viewer"
                 } else {
                     "HTML preview"
                 };
                 state.toast = Some(Toast::success(format!(
-                    "Opened {name} in {browser} ({mode})"
+                    "Opened {name}{suffix} in {browser} ({mode})"
                 )));
             }
             Err(err) => {
@@ -5452,13 +5458,13 @@ mod tests {
         .unwrap();
 
         let canon = std::fs::canonicalize(&doc).unwrap();
-        let expected_url = format!("md://{}", canon.display());
+        let expected_url = format!("deskfile://{}", canon.display());
         let hit = st
             .link_hits
             .iter()
             .find(|h| h.url == expected_url)
             .cloned()
-            .expect("expected clickable md:// link in Inspector CHANGED DOCS");
+            .expect("expected clickable deskfile:// link in Inspector CHANGED DOCS");
         let (row, x0, _) = hit.spans[0];
 
         let (a_tx, _a_rx) = bounded(8);
