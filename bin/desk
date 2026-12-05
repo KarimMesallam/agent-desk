@@ -1599,10 +1599,15 @@ def unlisted(
             continue
         waiting = seen.get("waitingFor")
         folder = seen.get("cwd", "")
+        project = project_of(folder, projects)
+        # Skip ephemeral scratchpad/test/worktree sessions under /tmp/<subdir> that belong to no
+        # registered project, unless DESK_TABS_UNDER explicitly targets them.
+        if not under and project == "other" and folder.startswith("/tmp/"):
+            continue
         rows.append(
             {
                 "id": session_id,
-                "project": project_of(folder, projects),
+                "project": project,
                 "name": seen.get("name") or session_id[:8],
                 "agent": "claude",
                 "state": f"needs you: {waiting}"

@@ -997,6 +997,8 @@ pub struct AppState {
     pub sound_background_only: bool,
     /// Suppress chimes during initial startup snapshot hydration.
     pub bell_ready_at: Instant,
+    /// Last keystroke/paste delivered to the active Stage stream (suppresses false chimes while typing/editing).
+    pub last_stage_input: Option<(String, Instant)>,
     /// Optional one-shot bell queued by UI actions (e.g. unmuting in Command Palette).
     pub pending_bell: Option<BellKind>,
     pub popup_mode: bool,
@@ -1066,6 +1068,7 @@ impl AppState {
             } else {
                 Instant::now() + Duration::from_secs(2)
             },
+            last_stage_input: None,
             pending_bell: None,
             popup_mode,
             popup_client,

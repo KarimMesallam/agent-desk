@@ -403,6 +403,12 @@ class Unlisted(unittest.TestCase):
                 "status": "idle",
                 "waitingFor": "permission",
             },
+            "ephemeral-scratch": {
+                "kind": "interactive",
+                "pid": alive,
+                "cwd": "/tmp/claude-1000/scratchpad-subagent",
+                "status": "busy",
+            },
             "background": {"kind": "background", "pid": alive, "cwd": "/tmp"},
             "gone": {"kind": "interactive", "pid": 0, "cwd": "/tmp"},
         }

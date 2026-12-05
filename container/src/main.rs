@@ -512,15 +512,28 @@ fn handle_pty_notice(notice: PtyNotice, state: &mut AppState, areas: Option<&She
     }
 }
 
+/// Suppress chimes on the active focused Stage stream while the user is actively typing/editing
+/// in it (e.g. Esc Esc rewind/edit in Claude Code or cancelling a turn).
+const ACTIVE_INPUT_QUIET: Duration = Duration::from_secs(6);
+
 fn should_chime_for_stream(state: &AppState, stream_id: &str) -> bool {
-    if !state.sound_background_only {
-        return true;
-    }
     let viewing_focused = state.terminal_focused
         && state.mode != WorkspaceMode::Wall
         && !matches!(state.focus, FocusTarget::Rail)
         && state.active_stream_id() == Some(stream_id);
-    !viewing_focused
+    if !viewing_focused {
+        return true;
+    }
+    if state.sound_background_only {
+        return false;
+    }
+    if let Some((last_id, at)) = &state.last_stage_input
+        && last_id == stream_id
+        && at.elapsed() < ACTIVE_INPUT_QUIET
+    {
+        return false;
+    }
+    true
 }
 
 fn stream_transition_bell(prev: &StreamInfo, next: &StreamInfo) -> Option<BellKind> {
@@ -848,6 +861,7 @@ fn handle_input(
                     && let Some(id) = state.active_stream_id().map(str::to_string)
                 {
                     state.typed_draft_streams.insert(id.clone());
+                    state.last_stage_input = Some((id.clone(), Instant::now()));
                     state.fleet.mark_seen(&id);
                 }
             }
@@ -1277,6 +1291,7 @@ fn handle_key(
             if matches!(state.focus, FocusTarget::Stage(_))
                 && let Some(id) = state.active_stream_id().map(str::to_string)
             {
+                state.last_stage_input = Some((id.clone(), Instant::now()));
                 state.fleet.mark_seen(&id);
                 track_stage_keystroke_draft(key, &id, state);
             }
@@ -4632,6 +4647,47 @@ mod tests {
         assert_eq!(
             apply_sync(SyncEvent::RequestChanged(req_startup), &mut st, &workers),
             None
+        );
+
+        // Active typing/editing in the focused Stage stream suppresses chimes on THAT stream
+        // for 6 seconds (e.g. Esc Esc rewind/edit), while background streams still chime!
+        st.bell_ready_at = Instant::now() - Duration::from_secs(1);
+        st.sound_background_only = false;
+        st.terminal_focused = true;
+        st.last_stage_input = Some(("acme/watch".into(), Instant::now()));
+        let mut active_wait = st.fleet.streams["acme/watch"].clone();
+        active_wait.state = "idle".into();
+        active_wait.state_label = "Idle".into();
+        let _ = apply_sync(SyncEvent::StreamChanged(active_wait.clone()), &mut st, &workers);
+        active_wait.state = "needs you: edit".into();
+        active_wait.state_label = "Needs you".into();
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(active_wait), &mut st, &workers),
+            None,
+            "recent keystrokes in active focused pane must suppress edit/rewind false chimes"
+        );
+        // Background stream still chimes immediately while user is typing in acme/watch.
+        let mut bg_work = st.fleet.streams["desk/improve"].clone();
+        bg_work.state = "busy".into();
+        bg_work.state_label = "Working".into();
+        let _ = apply_sync(SyncEvent::StreamChanged(bg_work.clone()), &mut st, &workers);
+        bg_work.state = "idle".into();
+        bg_work.state_label = "Idle".into();
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(bg_work), &mut st, &workers),
+            Some(BellKind::Done)
+        );
+        // Once hands-off (>6 s since last keystroke), active focused stream chimes normally again.
+        st.last_stage_input = Some(("acme/watch".into(), Instant::now() - Duration::from_secs(8)));
+        let mut active_long = st.fleet.streams["acme/watch"].clone();
+        active_long.state = "busy".into();
+        active_long.state_label = "Working".into();
+        let _ = apply_sync(SyncEvent::StreamChanged(active_long.clone()), &mut st, &workers);
+        active_long.state = "idle".into();
+        active_long.state_label = "Idle".into();
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(active_long), &mut st, &workers),
+            Some(BellKind::Done)
         );
     }
 
