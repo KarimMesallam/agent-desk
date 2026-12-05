@@ -1813,10 +1813,14 @@ class Cleared(unittest.TestCase):
         desk.write_json(desk.config_file(), {"shop": self.home.name})
         desk.write_json(desk.registry_file(), {"shop/work": self.entry})
         desk.start(self.entry, resume=False)
-        deadline = time.monotonic() + 5
-        # The agent is in front once the shell that starts it has handed over.
-        while desk.open_sessions()["shop/work"]["command"] == "bash":
-            self.assertLess(time.monotonic(), deadline, "the agent never started")
+        deadline = time.monotonic() + 10
+        # Wait until FAKE_AGENT_CMD actually prints its prompt (not just a transient .bashrc child).
+        while True:
+            sess = desk.open_sessions()["shop/work"]
+            screen = desk.tmux("capture-pane", "-p", "-t", sess["pane"], check=False).stdout
+            if "Which size?" in screen and not desk.agent_exited(sess):
+                break
+            self.assertLess(time.monotonic(), deadline, f"the agent never started: {sess!r}")
             time.sleep(0.05)
         pane = desk.open_sessions()["shop/work"]["pane"]
         pid = int(desk.tmux("display-message", "-p", "-t", pane, "#{pane_pid}").stdout)
