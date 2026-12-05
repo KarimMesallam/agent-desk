@@ -1148,6 +1148,7 @@ class Switch(unittest.TestCase):
             },
             "state_of": lambda entry, sessions, agents: (self.state, ""),
             "claude_agents": dict,
+            "needs_handoff": lambda entry, to, note: True,
             "write_handoff": lambda entry, to, note: self.handoff,
             "start": lambda entry, resume, extra=None, prompt=None: self.calls.append(
                 ("start", desk.harness_of(entry), resume, prompt, extra)
@@ -1299,8 +1300,98 @@ class Switch(unittest.TestCase):
         on_yes = asked + "   No, exit\n \u276f Yes, I trust this folder\n"
         self.assertEqual(self.trust([on_no, on_yes]), (True, ["Down", "Enter"]))
 
+    def test_empty_stream_switches_directly_without_writing_handoff(self):
+        self.registry(("claude", "cl-empty"))
+        handoff_called = []
+        with (
+            mock.patch.object(desk, "needs_handoff", Switch.real_needs_handoff),
+            mock.patch.object(desk, "record_of", lambda _seg: None),
+            mock.patch.object(
+                desk,
+                "write_handoff",
+                lambda *a: handoff_called.append(a) or self.handoff,
+            ),
+        ):
+            code, said = self.switch("--to", "codex")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(handoff_called, [])
+        history = desk.read_json(desk.registry_file())["t_a"]["history"]
+        self.assertEqual([seg["agent"] for seg in history], ["claude", "codex"])
+        self.assertIsNone(history[1]["handoff"])
+        self.assertNotIn("reading", history[1])
+        start = next(call for call in self.calls if call[0] == "start")
+        self.assertEqual(start[1:5], ("codex", False, None, None))
+        self.assertIn("switched directly, no handoff needed", said)
+
+        # Even if parked, a blank stream switches cleanly without read-only wait mode.
+        self.calls.clear()
+        self.registry(("claude", "cl-empty"), parked=True)
+        with (
+            mock.patch.object(desk, "needs_handoff", Switch.real_needs_handoff),
+            mock.patch.object(desk, "record_of", lambda _seg: None),
+            mock.patch.object(
+                desk,
+                "write_handoff",
+                lambda *a: handoff_called.append(a) or self.handoff,
+            ),
+        ):
+            code, said = self.switch("--to", "agy")
+        self.assertEqual(code, 0)
+        self.assertEqual(handoff_called, [])
+        start = next(call for call in self.calls if call[0] == "start")
+        self.assertEqual(start[1:5], ("agy", False, None, None))
+
+        # Adding --note still writes a handoff so the new agent receives the note.
+        self.calls.clear()
+        self.registry(("claude", "cl-empty"))
+        with (
+            mock.patch.object(desk, "needs_handoff", Switch.real_needs_handoff),
+            mock.patch.object(desk, "record_of", lambda _seg: None),
+            mock.patch.object(
+                desk,
+                "write_handoff",
+                lambda *a: handoff_called.append(a) or self.handoff,
+            ),
+        ):
+            code, _said = self.switch("--to", "codex", "--note", "Start with auth.py")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(handoff_called), 1)
+
+        # Returning from an empty codex segment to claude resumes claude directly with no handoff.
+        self.calls.clear()
+        handoff_called.clear()
+        self.registry(("claude", "cl-1"), ("codex", "cx-empty"))
+        with (
+            mock.patch.object(desk, "needs_handoff", Switch.real_needs_handoff),
+            mock.patch.object(
+                desk,
+                "happened",
+                lambda seg: {
+                    "title": None,
+                    "said": [(None, "user", "Fix bug")] if seg["agent"] == "claude" else [],
+                    "commands": [],
+                    "files": [],
+                    "question": None,
+                    "record": None,
+                },
+            ),
+            mock.patch.object(
+                desk,
+                "write_handoff",
+                lambda *a: handoff_called.append(a) or self.handoff,
+            ),
+        ):
+            code, said = self.switch("--to", "claude")
+        self.assertEqual(code, 0)
+        self.assertEqual(handoff_called, [])
+        start = next(call for call in self.calls if call[0] == "start")
+        self.assertEqual(start[1:5], ("claude", True, None, None))
+        self.assertIn("back in its own claude conversation", said)
+
 
 Switch.real_accept_trust = staticmethod(desk.accept_trust)
+Switch.real_needs_handoff = staticmethod(desk.needs_handoff)
 
 
 class ParkWhenRead(unittest.TestCase):
@@ -2549,17 +2640,22 @@ class ContainerIntegration(unittest.TestCase):
                     self.assertEqual(desk.main(["switch", "p/cl", "--to", "local-gpu"]), 1)
                 self.assertIn("p/gpu1 is using it", err_sw.getvalue())
 
-                # 4) Switch claude -> local-gpu succeeds when GPU is free, using Claude read-only flags on parked --wait.
+                # 4) Switch claude -> local-gpu with a note writes handoff and uses Claude read-only flags on parked --wait.
                 out_sw = io.StringIO()
                 with (
                     mock.patch.object(desk, "open_sessions", return_value={}),
                     contextlib.redirect_stdout(out_sw),
                 ):
-                    self.assertEqual(desk.main(["switch", "p/cl", "--to", "local-gpu"]), 0)
+                    self.assertEqual(
+                        desk.main(
+                            ["switch", "p/cl", "--to", "local-gpu", "--note", "Carry on"]
+                        ),
+                        0,
+                    )
                 self.assertIn("p/cl now runs in local-gpu", out_sw.getvalue())
                 self.assertEqual(started, [("p/cl", ["--permission-mode", "plan"])])
 
-                # 5) Switch local-gpu -> codex also works cleanly from the custom claude_like harness.
+                # 5) Switch local-gpu (empty) -> codex switches directly with no handoff.
                 started.clear()
                 out_back = io.StringIO()
                 with (
@@ -2570,4 +2666,5 @@ class ContainerIntegration(unittest.TestCase):
                         desk.main(["switch", "p/cl", "--to", "codex", "--carry-on"]), 0
                     )
                 self.assertIn("p/cl now runs in codex", out_back.getvalue())
+                self.assertIn("switched directly, no handoff needed", out_back.getvalue())
                 self.assertEqual(started, [("p/cl", None)])

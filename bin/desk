@@ -2104,6 +2104,23 @@ def handoff_segments(entry: dict, to: str) -> list[dict]:
     return history[last + 1 :]
 
 
+def needs_handoff(entry: dict, to: str, note: str | None) -> bool:
+    """Whether switching to `to` actually has conversation or work to hand off (or a user note)."""
+    if note and note.strip():
+        return True
+    for seg in handoff_segments(entry, to):
+        found = happened(seg)
+        said = [
+            line
+            for line in found["said"]
+            if line[1] == "agent"
+            or (line[1] == "user" and not line[2].startswith(FIRST_PROMPT[:30]))
+        ]
+        if said or found["files"] or found["commands"]:
+            return True
+    return False
+
+
 def git(folder: str, *args: str) -> str:
     try:
         done = subprocess.run(
@@ -2364,7 +2381,10 @@ def cmd_switch(args: argparse.Namespace) -> None:
             tmux("send-keys", "-t", session["pane"], "Escape")
             time.sleep(2)
     remember_conversation(registry, entry)
-    path = write_handoff(entry, to, args.note)
+    do_handoff = needs_handoff(entry, to, args.note)
+    reading = bool(do_handoff and wait)
+    path = write_handoff(entry, to, args.note) if do_handoff else None
+    clear_agy_status(entry)
     tmux("kill-session", "-t", "=" + tmux_name(entry["id"]), check=False)
     current(entry)["ended"] = int(time.time())
     before = next(
@@ -2374,8 +2394,9 @@ def cmd_switch(args: argparse.Namespace) -> None:
     if not conversation and to in claude_like_harnesses():
         conversation = str(uuid.uuid4())
     seg = segment(to, conversation)
-    seg["handoff"] = str(path)
-    if wait:
+    if path:
+        seg["handoff"] = str(path)
+    if reading:
         seg["reading"] = True
     entry["history"].append(seg)
     entry["parked"] = False
@@ -2386,14 +2407,16 @@ def cmd_switch(args: argparse.Namespace) -> None:
     start(
         entry,
         resume=resume,
-        extra=read_only_flags(to) if wait else None,
-        prompt=(READ_PROMPT if wait else FIRST_PROMPT).format(
+        extra=read_only_flags(to) if reading else None,
+        prompt=(READ_PROMPT if reading else FIRST_PROMPT).format(
             stream=entry["id"], source=source, path=path
-        ),
+        )
+        if path
+        else None,
     )
     pane = open_sessions().get(tmux_name(entry["id"]), {}).get("pane")
-    trusted = bool(pane) and accept_trust(pane, 8)
-    found = remember_conversation(registry, entry, wait=30)
+    trusted = bool(pane) and accept_trust(pane, 8 if do_handoff else 5)
+    found = remember_conversation(registry, entry, wait=30 if do_handoff else 0)
     said = [
         f"{entry['id']} now runs in {to}"
         + (
@@ -2401,17 +2424,21 @@ def cmd_switch(args: argparse.Namespace) -> None:
             if resume
             else ", in a new conversation"
         )
-        + f". Handoff: {path}"
+        + (
+            f". Handoff: {path}"
+            if path
+            else " (no prior conversation — switched directly, no handoff needed)."
+        )
     ]
     if trusted:
         said.append(f"{to} asked whether to trust {entry['dir']}; desk said yes.")
-    if wait:
+    if reading:
         said.append(
             "It was paused, so it only reads the handoff, in its read-only mode, and says where the work stands; "
             f"desk parks it again once it has replied. desk restore {entry['id']} carries on in its normal mode."
         )
     if to in ("codex", "agy"):
-        if not found:
+        if do_handoff and not found:
             said.append(
                 f"Its {to} conversation id was not found yet; desk looks again on the next restore."
             )

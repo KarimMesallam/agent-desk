@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::git::GitSnapshot;
 use crate::links::LinkHit;
 use crate::modals::ModalState;
+use crate::sound::BellKind;
 use crate::tmux::tmux_name;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -990,6 +991,14 @@ pub struct AppState {
     pub notified_shell_requests: HashSet<String>,
     /// True while the outer terminal window has OS focus (tracked via `EnableFocusChange`).
     pub terminal_focused: bool,
+    /// When true, suppress audio notification bells for this session (toggleable in Command Palette).
+    pub sound_muted: bool,
+    /// When true, suppress bells for the currently focused active Stage stream.
+    pub sound_background_only: bool,
+    /// Suppress chimes during initial startup snapshot hydration.
+    pub bell_ready_at: Instant,
+    /// Optional one-shot bell queued by UI actions (e.g. unmuting in Command Palette).
+    pub pending_bell: Option<BellKind>,
     pub popup_mode: bool,
     pub popup_client: Option<String>,
     pub should_quit: bool,
@@ -1050,6 +1059,14 @@ impl AppState {
             pending_shell_stage: HashMap::new(),
             notified_shell_requests: HashSet::new(),
             terminal_focused: true,
+            sound_muted: !crate::config::sound_enabled(),
+            sound_background_only: crate::config::sound_background_only(),
+            bell_ready_at: if cfg!(test) {
+                Instant::now() - Duration::from_secs(1)
+            } else {
+                Instant::now() + Duration::from_secs(2)
+            },
+            pending_bell: None,
             popup_mode,
             popup_client,
             should_quit: false,

@@ -10,6 +10,7 @@ mod modals;
 mod model;
 mod persist;
 mod pty_pool;
+mod sound;
 mod terminal_guard;
 mod theme;
 mod tmux;
@@ -47,6 +48,7 @@ use crate::model::{
     TextSelection, Toast, WorkspaceMode,
 };
 use crate::pty_pool::{PtyNotice, PtyPool};
+use crate::sound::{BellKind, SoundPlayer};
 use crate::terminal_guard::{TerminalGuard, copy_to_clipboard, emit_osc52, restore_terminal};
 use crate::tmux::TmuxClient;
 use crate::wall_poller::{WallPlan, WallUpdate, spawn_wall_poller};
@@ -162,6 +164,7 @@ fn main() -> io::Result<()> {
         action_tx,
         git_tx: git_req_tx,
     };
+    let sound = SoundPlayer::spawn(config::sound_volume());
     flush_pending_seen(&mut state, &workers);
 
     let mut guard = TerminalGuard::enter()?;
@@ -241,6 +244,9 @@ fn main() -> io::Result<()> {
                     while let Ok(more) = input_rx.try_recv() {
                         handle_input(more, &mut state, &mut pty_pool, &workers, last_areas.as_ref());
                     }
+                    if let Some(bell) = state.pending_bell.take() {
+                        sound.play(bell);
+                    }
                     dirty = true;
                     urgent_redraw = true;
                 }
@@ -260,9 +266,12 @@ fn main() -> io::Result<()> {
             }
             idx if idx == s_idx => {
                 if let Ok(ev) = oper.recv(&sync_rx) {
-                    apply_sync(ev, &mut state, &workers);
+                    let mut bell = apply_sync(ev, &mut state, &workers);
                     while let Ok(more) = sync_rx.try_recv() {
-                        apply_sync(more, &mut state, &workers);
+                        bell = BellKind::merge(bell, apply_sync(more, &mut state, &workers));
+                    }
+                    if let Some(kind) = bell {
+                        sound.play(kind);
                     }
                     state.ensure_slot_populated(None);
                     maybe_activate_pending_shell(&mut state, &workers);
@@ -503,15 +512,56 @@ fn handle_pty_notice(notice: PtyNotice, state: &mut AppState, areas: Option<&She
     }
 }
 
-fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) {
+fn should_chime_for_stream(state: &AppState, stream_id: &str) -> bool {
+    if !state.sound_background_only {
+        return true;
+    }
+    let viewing_focused = state.terminal_focused
+        && state.mode != WorkspaceMode::Wall
+        && !matches!(state.focus, FocusTarget::Rail)
+        && state.active_stream_id() == Some(stream_id);
+    !viewing_focused
+}
+
+fn stream_transition_bell(prev: &StreamInfo, next: &StreamInfo) -> Option<BellKind> {
+    let prev_lbl = prev.normalized_label();
+    let next_lbl = next.normalized_label();
+    if prev_lbl != "Needs you" && next_lbl == "Needs you" {
+        Some(BellKind::Waiting)
+    } else if prev_lbl == "Working" && next_lbl == "Idle" {
+        Some(BellKind::Done)
+    } else {
+        None
+    }
+}
+
+fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<BellKind> {
     let hovered_rail_row = if state.focus == FocusTarget::Rail {
         state.rail_row_at(state.rail_cursor)
     } else {
         None
     };
+    let mut bell: Option<BellKind> = None;
 
     match ev {
-        SyncEvent::Snapshot(snap) => state.fleet.apply_snapshot(snap),
+        SyncEvent::Snapshot(snap) => {
+            for s in &snap.streams {
+                if let Some(prev) = state.fleet.streams.get(&s.id)
+                    && should_chime_for_stream(state, &s.id)
+                {
+                    bell = BellKind::merge(bell, stream_transition_bell(prev, s));
+                }
+            }
+            for r in &snap.requests {
+                if r.status == "waiting"
+                    && !state.fleet.requests.contains_key(&r.id)
+                    && should_chime_for_stream(state, &r.stream_id)
+                {
+                    bell = BellKind::merge(bell, Some(BellKind::Waiting));
+                }
+            }
+            state.fleet.apply_snapshot(snap);
+        }
         SyncEvent::ProjectsChanged(projects) => {
             state.fleet.projects = projects;
         }
@@ -523,6 +573,9 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) {
                 if can_open_now && active_id.as_deref() == Some(req.stream.as_str()) {
                     let stream = req.stream.clone();
                     let note = req.note.clone();
+                    if should_chime_for_stream(state, &stream) {
+                        bell = BellKind::merge(bell, Some(BellKind::Waiting));
+                    }
                     state.activate_shell_request(req);
                     let _ = workers
                         .action_tx
@@ -535,6 +588,7 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) {
                     state.toast = Some(Toast::info(msg));
                 } else {
                     if !req.id.is_empty() && state.notified_shell_requests.insert(req.id.clone()) {
+                        bell = BellKind::merge(bell, Some(BellKind::Waiting));
                         let summary = if !req.note.is_empty() {
                             req.note.clone()
                         } else if !req.cmd.is_empty() {
@@ -552,9 +606,24 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) {
             }
             state.fleet.pending_shell_requests = next_pending;
         }
-        SyncEvent::StreamChanged(s) => state.fleet.upsert_stream(s),
+        SyncEvent::StreamChanged(s) => {
+            if let Some(prev) = state.fleet.streams.get(&s.id)
+                && should_chime_for_stream(state, &s.id)
+            {
+                bell = BellKind::merge(bell, stream_transition_bell(prev, &s));
+            }
+            state.fleet.upsert_stream(s);
+        }
         SyncEvent::StreamGone(id) => state.fleet.remove_stream(&id),
-        SyncEvent::RequestChanged(r) => state.fleet.upsert_request(r),
+        SyncEvent::RequestChanged(r) => {
+            if r.status == "waiting"
+                && !state.fleet.requests.contains_key(&r.id)
+                && should_chime_for_stream(state, &r.stream_id)
+            {
+                bell = BellKind::merge(bell, Some(BellKind::Waiting));
+            }
+            state.fleet.upsert_request(r);
+        }
         SyncEvent::UsageChanged(u) => state.fleet.apply_usage(u),
         SyncEvent::AlarmChanged(a) => state.fleet.alarm = a,
         SyncEvent::DirectivesChanged(n) => state.fleet.directives_open = n,
@@ -607,6 +676,12 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) {
 
     if let Some(row) = hovered_rail_row {
         state.sync_rail_cursor_to_row(Some(&row));
+    }
+
+    if !state.sound_muted && Instant::now() >= state.bell_ready_at {
+        bell
+    } else {
+        None
     }
 }
 
@@ -1497,7 +1572,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 Ok(()) => {
                     let to = f.selected_target().to_string();
                     state.toast = Some(Toast::working(format!(
-                        "Switching {} → {to} (writing handoff)…",
+                        "Switching {} → {to}…",
                         f.stream_id
                     )));
                     let _ = workers.action_tx.try_send(ActionCmd::SwitchHarness {
@@ -1623,6 +1698,15 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
             }
         }
         PaletteAction::ToggleShell => toggle_shell(state),
+        PaletteAction::ToggleSound => {
+            state.sound_muted = !state.sound_muted;
+            if state.sound_muted {
+                state.toast = Some(Toast::info("Notification bell muted"));
+            } else {
+                state.pending_bell = Some(BellKind::Done);
+                state.toast = Some(Toast::info("Notification bell enabled (sonar)"));
+            }
+        }
         PaletteAction::ToggleZen => state.toggle_zen(),
         PaletteAction::NextUrgent => jump_next_urgent(state),
         PaletteAction::RawTmux => {
@@ -4368,6 +4452,128 @@ mod tests {
         assert!(
             st.fleet.gpu_health().is_some(),
             "SSE usage update without harnesses must preserve probed local health"
+        );
+    }
+
+    #[test]
+    fn sonar_bell_triggers_on_done_and_waiting_transitions_and_respects_mute_and_background_only() {
+        let mut st = sample_state();
+        st.open_stream("acme/watch");
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+
+        // Make desk/improve Working first (transition Idle -> Working produces no bell).
+        let mut working = st.fleet.streams["desk/improve"].clone();
+        working.state = "busy".into();
+        working.state_label = "Working".into();
+        assert_eq!(apply_sync(SyncEvent::StreamChanged(working.clone()), &mut st, &workers), None);
+
+        // Working -> Idle triggers Done sonar glide.
+        let mut done = working.clone();
+        done.state = "idle".into();
+        done.state_label = "Idle".into();
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(done.clone()), &mut st, &workers),
+            Some(BellKind::Done)
+        );
+        // Staying Idle never chimes again.
+        assert_eq!(apply_sync(SyncEvent::StreamChanged(done), &mut st, &workers), None);
+
+        // Transitioning into Needs you triggers Waiting double-blip.
+        let mut waiting = st.fleet.streams["desk/improve"].clone();
+        waiting.state = "needs you".into();
+        waiting.state_label = "Needs you".into();
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(waiting), &mut st, &workers),
+            Some(BellKind::Waiting)
+        );
+
+        // New agent-requested companion shell also triggers Waiting.
+        let req = crate::model::ShellRequest {
+            id: "bell-shell-1".into(),
+            stream: "webapp/build".into(),
+            cwd: "/tmp".into(),
+            cmd: "sudo echo hi".into(),
+            note: "Needs sudo".into(),
+            focus: true,
+            created_at: 1,
+        };
+        assert_eq!(
+            apply_sync(SyncEvent::ShellRequests(vec![req]), &mut st, &workers),
+            Some(BellKind::Waiting)
+        );
+
+        // background_only suppresses active focused stream, but still chimes when terminal unfocused.
+        st.sound_background_only = true;
+        st.terminal_focused = true;
+        let mut active_work = st.fleet.streams["acme/watch"].clone();
+        active_work.state = "busy".into();
+        active_work.state_label = "Working".into();
+        let _ = apply_sync(SyncEvent::StreamChanged(active_work.clone()), &mut st, &workers);
+        let mut active_done = active_work.clone();
+        active_done.state = "idle".into();
+        active_done.state_label = "Idle".into();
+        assert_eq!(apply_sync(SyncEvent::StreamChanged(active_done), &mut st, &workers), None);
+
+        // When terminal window loses focus, even active stream chimes.
+        st.terminal_focused = false;
+        let _ = apply_sync(SyncEvent::StreamChanged(active_work), &mut st, &workers);
+        let mut active_done_away = st.fleet.streams["acme/watch"].clone();
+        active_done_away.state = "idle".into();
+        active_done_away.state_label = "Idle".into();
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(active_done_away), &mut st, &workers),
+            Some(BellKind::Done)
+        );
+
+        // Muting via Command Palette suppresses chimes; unmuting queues a Done confirmation blip.
+        execute_palette_action(PaletteAction::ToggleSound, &mut st, &workers);
+        assert!(st.sound_muted);
+        assert_eq!(st.pending_bell, None);
+        let mut req_new = crate::model::HeldRequest {
+            id: "req-muted".into(),
+            stream_id: "desk/improve".into(),
+            status: "waiting".into(),
+            questions: vec![],
+            default_answers: None,
+            deadline_at: None,
+            waits_because: None,
+            second_opinion: None,
+            second_agrees: None,
+            inserted_at: None,
+        };
+        assert_eq!(
+            apply_sync(SyncEvent::RequestChanged(req_new.clone()), &mut st, &workers),
+            None
+        );
+
+        execute_palette_action(PaletteAction::ToggleSound, &mut st, &workers);
+        assert!(!st.sound_muted);
+        assert_eq!(st.pending_bell, Some(BellKind::Done));
+        req_new.id = "req-unmuted".into();
+        assert_eq!(
+            apply_sync(SyncEvent::RequestChanged(req_new), &mut st, &workers),
+            Some(BellKind::Waiting)
+        );
+
+        // Startup grace period suppresses hydration chimes.
+        st.bell_ready_at = Instant::now() + Duration::from_secs(10);
+        let req_startup = crate::model::HeldRequest {
+            id: "req-startup".into(),
+            stream_id: "desk/improve".into(),
+            status: "waiting".into(),
+            questions: vec![],
+            default_answers: None,
+            deadline_at: None,
+            waits_because: None,
+            second_opinion: None,
+            second_agrees: None,
+            inserted_at: None,
+        };
+        assert_eq!(
+            apply_sync(SyncEvent::RequestChanged(req_startup), &mut st, &workers),
+            None
         );
     }
 }

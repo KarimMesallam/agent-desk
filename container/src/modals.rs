@@ -474,6 +474,7 @@ pub enum PaletteAction {
     SplitHorizontal,
     ToggleGitDiff,
     ToggleShell,
+    ToggleSound,
     ToggleZen,
     NextUrgent,
     RawTmux,
@@ -527,6 +528,15 @@ impl PaletteState {
             ("Split top / bottom", "Alt+- · 2 stacked live harnesses", PaletteAction::SplitHorizontal),
             ("Toggle Live Git Diff", "Alt+d · status, diff, commits", PaletteAction::ToggleGitDiff),
             ("Toggle Companion Shell", "Alt+t · shell in stream folder", PaletteAction::ToggleShell),
+            (
+                if state.sound_muted {
+                    "Unmute notification bell"
+                } else {
+                    "Mute notification bell"
+                },
+                "sonar chime on agent done / waiting",
+                PaletteAction::ToggleSound,
+            ),
             ("Toggle Zen Zoom", "Alt+z · full-screen active harness", PaletteAction::ToggleZen),
             ("Next stream needing you", "Alt+a · jump to urgent stream", PaletteAction::NextUrgent),
             ("Open in raw tmux", "Alt+Enter · native tmux attach", PaletteAction::RawTmux),

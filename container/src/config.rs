@@ -26,12 +26,42 @@ pub struct HarnessConfig {
     pub tag: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_sound_volume() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SoundConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_sound_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub background_only: bool,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 1.0,
+            background_only: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UserConfig {
     #[serde(default)]
     pub project_colors: HashMap<String, String>,
     #[serde(default)]
     pub harnesses: HashMap<String, HarnessConfig>,
+    #[serde(default)]
+    pub sound: SoundConfig,
 }
 
 static USER_CONFIG: OnceLock<UserConfig> = OnceLock::new();
@@ -232,6 +262,18 @@ pub fn harness_tag(agent: &str) -> String {
     user_config().harness_tag(agent)
 }
 
+pub fn sound_enabled() -> bool {
+    user_config().sound.enabled
+}
+
+pub fn sound_volume() -> f32 {
+    user_config().sound.volume
+}
+
+pub fn sound_background_only() -> bool {
+    user_config().sound.background_only
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +326,14 @@ mod tests {
         assert!(cfg.has_gpu_harness());
         assert_eq!(cfg.gpu_harnesses(), vec![("local-llm".into(), "Local GPU".into())]);
         assert_eq!(cfg.harness_tag("local-llm"), "lg");
+        assert!(cfg.sound.enabled);
+        assert!(!cfg.sound.background_only);
+
+        let sound_cfg = parse_config(
+            r#"{"sound": {"enabled": false, "volume": 0.6, "background_only": true}}"#,
+        );
+        assert!(!sound_cfg.sound.enabled);
+        assert!((sound_cfg.sound.volume - 0.6).abs() < 0.01);
+        assert!(sound_cfg.sound.background_only);
     }
 }

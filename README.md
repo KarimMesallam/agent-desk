@@ -21,7 +21,7 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
 
 - **Persistent tmux-backed streams (`<project>/<stream>`)**: `desk new`, `desk ls`, `desk park` / `desk restore`, `desk rename`, and `desk send` (with `--interrupt` for urgent steering).
 - **Attention rail & read-only skim preview**:
-  - Streams needing you (pending shell request, held question, or newly finished turn) surface at the top of the left rail under `ATTENTION`.
+  - Streams needing you (pending shell request, held question, or newly finished turn) surface at the top of the left rail under `ATTENTION`, accompanied by a subtle built-in sonar chime (distinct tones for finished vs waiting; muteable via `Alt+p` or `config.json`).
   - Press `Alt+b` and arrow through the rail (`↑`/`↓`) to **skim** running streams live with a slate-grey preview overlay without marking unread streams as read. Press `Esc` to snap back to your active stream, or `Enter` to open. Automatically disabled on narrow viewports (<85 cols).
 - **Multi-pane cockpit**:
   - Focus mode, Side-by-side (`Alt+\`, up to 3 live PTYs), Top/Bottom split (`Alt+-`), Zen zoom (`Alt+z`), and a live multi-terminal **Mission Control Wall** (`Alt+w`).
@@ -171,6 +171,11 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
       "label": "Local GPU",
       "tag": "lg"
     }
+  },
+  "sound": {
+    "enabled": true,
+    "volume": 1.0,
+    "background_only": false
   }
 }
 ```
@@ -178,6 +183,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 - **`owner`**: Name used in handoff notes (defaults to `"User"`).
 - **`project_colors`**: Optional palette overrides (`mint`, `blue`, `rose`, `amber`, `coral`, or `#RRGGBB`). Unlisted projects get a deterministic accent color.
 - **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or register custom harnesses (for example a local-GPU LLM wrapper with `"exclusive_slot": "gpu"` so only one stream holds your GPU at a time, and an optional `"health_url"` probed with a short timeout to display live online/offline status, context window, and loaded model name in `desk usage` and `desk-ui`).
+- **`sound`**: Optional subtle sonar notification bell when an agent finishes or waits for input (`enabled`, `volume`, and `background_only`). Plays via `paplay`/`pw-play`/`aplay` on Linux/WSL and `afplay` on macOS with zero external audio files.
 - **Safe by default**: Agents never launch with permission-bypass flags unless you explicitly pass `--yolo` on `desk new` or add flags to `extra_args` in your own `config.json`.
 
 ## Security & Privacy

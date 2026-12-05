@@ -708,7 +708,7 @@ fn render_move_tab(frame: &mut Frame, area: Rect, f: &MoveTabForm) {
 fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm) {
     let rect = centered(area, 76, 15);
     frame.render_widget(Clear, rect);
-    let block = modal_block("Switch Harness (writes handoff & starts new harness)");
+    let block = modal_block("Switch Harness (direct if empty, else writes handoff)");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
@@ -744,7 +744,7 @@ fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm
     } else {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            " Enter: start handoff (takes up to a minute) · Esc: cancel",
+            " Enter: switch harness · Esc: cancel",
             Style::default().fg(theme::MUTED),
         )));
     }
