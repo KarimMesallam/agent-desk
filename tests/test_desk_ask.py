@@ -106,6 +106,34 @@ class Hook(unittest.TestCase):
         self.assertEqual((code, out), (0, ""))
         self.assertEqual(calls[-1], ("POST", "/hooks/claude/question/r1/gone"))
 
+    def test_it_notifies_gone_when_parent_process_disappears(self):
+        ppids = iter([1000, 1])
+        with mock.patch.object(ask.os, "getppid", side_effect=lambda: next(ppids)):
+            code, out, calls = run(EVENT, [{"hold": True, "id": "r1"}, None])
+        self.assertEqual((code, out), (0, ""))
+        self.assertEqual(calls, [("POST", "/hooks/claude/question"), ("POST", "/hooks/claude/question/r1/gone")])
+
+    def test_it_notifies_gone_when_cancelled_by_signal(self):
+        calls = []
+
+        def fake_call(method, path, body=None, timeout=5):
+            calls.append((method, path))
+            if method == "POST" and path == "/hooks/claude/question":
+                return {"hold": True, "id": "r1"}
+            if method == "GET":
+                ask.os.kill(ask.os.getpid(), ask.signal.SIGTERM)
+            return None
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(ask, "call", fake_call),
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(EVENT))),
+            mock.patch.object(sys, "stdout", out),
+        ):
+            code = ask.main()
+        self.assertEqual((code, out.getvalue()), (0, ""))
+        self.assertEqual(calls[-1], ("POST", "/hooks/claude/question/r1/gone"))
+
 
 if __name__ == "__main__":
     unittest.main()

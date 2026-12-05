@@ -2091,21 +2091,50 @@ class SplitWindow(unittest.TestCase):
 
 class ContainerIntegration(unittest.TestCase):
     def test_grouped_view_sessions_are_hidden_and_fold_activity_onto_target(self):
-        fake_stdout = "\n".join(
-            [
-                "webapp/tasks\twebapp/tasks\t0\t1000\t%1\t1\t\tclaude",
-                "_desk_v_42_0\twebapp/tasks\t1\t2500\t%1\t1\t\tclaude",
-                "desk/app\t\t0\t900\t%2\t1\t\tclaude",
-            ]
+        fake_stdout = (
+            "webapp/tasks\twebapp/tasks\t0\t1000\t%1\t1\t\tclaude\n"
+            "_desk_v_42_0\twebapp/tasks\t1\t2500\t%1\t1\t\tclaude\n"
+            "desk/app\t\t0\t900\t%2\t1\t\tclaude\n"
+            "alpha/solo\t\t0\t800\t%3\t1\t\tclaude\n"
+            "_desk_v_42_1\talpha/solo\t1\t2600\t%4\t1\t\tclaude"
         )
         fake = subprocess.CompletedProcess([], 0, stdout=fake_stdout, stderr="")
         with mock.patch.object(desk, "tmux", return_value=fake):
             sessions = desk.open_sessions()
         self.assertNotIn("_desk_v_42_0", sessions)
+        self.assertNotIn("_desk_v_42_1", sessions)
         self.assertIn("webapp/tasks", sessions)
         self.assertTrue(sessions["webapp/tasks"]["attached"])
         self.assertEqual(sessions["webapp/tasks"]["touched_at"], 2500)
         self.assertFalse(sessions["desk/app"]["attached"])
+        # Even when a target has empty session_group, a view grouped under its name still folds.
+        self.assertTrue(sessions["alpha/solo"]["attached"])
+        self.assertEqual(sessions["alpha/solo"]["touched_at"], 2600)
+
+    def test_kill_session_tree_kills_grouped_views_before_target(self):
+        calls = []
+
+        def fake_tmux(*args, check=True):
+            calls.append(args)
+            if args[:1] == ("list-sessions",):
+                stdout = (
+                    "webapp/renamed\twebapp/old\n"
+                    "_desk_v_99_1\twebapp/old\n"
+                    "_desk_v_99_2\twebapp/renamed\n"
+                    "_desk_v_99_3\tother/stream\n"
+                    "other/stream\tother/stream"
+                )
+                return subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+        with mock.patch.object(desk, "tmux", side_effect=fake_tmux):
+            desk.kill_session_tree("webapp/renamed")
+
+        killed = [args[2] for args in calls if args[:2] == ("kill-session", "-t")]
+        self.assertEqual(
+            killed,
+            ["=_desk_v_99_1", "=_desk_v_99_2", "=webapp/renamed"],
+        )
 
     def test_capture_screens_parses_batched_panes(self):
         def fake_tmux(*args, check=True):

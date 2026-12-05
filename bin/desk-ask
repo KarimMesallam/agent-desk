@@ -10,6 +10,7 @@ It never fails a session: any trouble means "nothing to say".
 
 import json
 import os
+import signal
 import sys
 import time
 import urllib.error
@@ -17,6 +18,10 @@ import urllib.request
 
 DESK = os.environ.get("DESK_URL", "http://127.0.0.1:4475")
 HOLD_SECONDS = int(os.environ.get("DESK_HOLD_SECONDS", "21600"))
+
+
+class _HookCancelled(BaseException):
+    """Raised when the hook receives SIGTERM/SIGHUP/SIGINT so Desk marks the question gone."""
 
 
 def call(method: str, path: str, body: dict | None = None, timeout: float = 5):
@@ -43,28 +48,58 @@ def answered(questions: list, answers: dict) -> dict:
     }
 
 
+def notify_gone(request_id: str) -> None:
+    """Best-effort notice to Desk that this hook is no longer waiting."""
+    try:
+        call("POST", f"/hooks/claude/question/{request_id}/gone", {}, timeout=2)
+    except OSError:
+        pass
+
+
 def wait_for_answer(
     request_id: str, hold_seconds: float, pause: float = 2
 ) -> dict | None:
     """The answers once he gives them. None when Desk lets go of the question or the wait runs out."""
-    deadline = time.monotonic() + hold_seconds
-    while time.monotonic() < deadline:
+    initial_ppid = os.getppid()
+    previous_handlers: dict[int, object] = {}
+
+    def _on_cancel(_signum, _frame):
+        raise _HookCancelled()
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         try:
-            said = call("GET", f"/hooks/claude/question/{request_id}", timeout=40)
-        except urllib.error.HTTPError:
-            return None
-        except OSError:
-            time.sleep(pause)
-            continue
-        if said and said.get("answers"):
-            return said["answers"]
-        if said and said.get("gone"):
-            return None
+            previous_handlers[sig] = signal.signal(sig, _on_cancel)
+        except (ValueError, OSError):
+            pass
+
+    deadline = time.monotonic() + hold_seconds
     try:
-        call("POST", f"/hooks/claude/question/{request_id}/gone", {})
-    except OSError:
-        pass
-    return None
+        while time.monotonic() < deadline:
+            if os.getppid() != initial_ppid:
+                notify_gone(request_id)
+                return None
+            try:
+                said = call("GET", f"/hooks/claude/question/{request_id}", timeout=40)
+            except urllib.error.HTTPError:
+                return None
+            except OSError:
+                time.sleep(pause)
+                continue
+            if said and said.get("answers"):
+                return said["answers"]
+            if said and said.get("gone"):
+                return None
+        notify_gone(request_id)
+        return None
+    except _HookCancelled:
+        notify_gone(request_id)
+        return None
+    finally:
+        for sig, handler in previous_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
 
 
 def main() -> int:

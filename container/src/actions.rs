@@ -65,6 +65,10 @@ pub enum ActionCmd {
         stream_id: String,
         answers: HashMap<String, String>,
     },
+    DismissRequest {
+        req_id: String,
+        stream_id: String,
+    },
     SendDirective {
         text: String,
         streams: Vec<String>,
@@ -400,6 +404,10 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
         } => match desk_api::post_answer(&req_id, &answers) {
             Ok(()) => ok_outcome(format!("Answered {stream_id}")),
             Err(e) => err_outcome(format!("Answer failed: {e}")),
+        },
+        ActionCmd::DismissRequest { req_id, stream_id } => match desk_api::post_dismiss(&req_id) {
+            Ok(()) => ok_outcome(format!("Dismissed question for {stream_id}")),
+            Err(e) => err_outcome(format!("Dismiss failed: {e}")),
         },
         ActionCmd::SendDirective {
             text,

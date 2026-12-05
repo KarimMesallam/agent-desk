@@ -427,6 +427,11 @@ impl Fleet {
         self.requests = snap
             .requests
             .into_iter()
+            .filter(|r| {
+                self.streams
+                    .get(&r.stream_id)
+                    .is_none_or(StreamInfo::is_open_live)
+            })
             .map(|r| (r.id.clone(), r))
             .collect();
         if !snap.usage.plans.is_empty() || !snap.usage.harnesses.is_empty() {
@@ -455,11 +460,15 @@ impl Fleet {
         } else {
             suppress_if_acknowledged(&mut s, &mut self.acknowledged_finished);
         }
+        if !s.is_open_live() {
+            self.requests.retain(|_, r| r.stream_id != s.id);
+        }
         self.streams.insert(s.id.clone(), s);
     }
 
     pub fn remove_stream(&mut self, id: &str) {
         self.streams.remove(id);
+        self.requests.retain(|_, r| r.stream_id != id);
     }
 
     pub fn upsert_request(&mut self, req: HeldRequest) {
@@ -539,7 +548,21 @@ impl Fleet {
     }
 
     pub fn request_for_stream(&self, stream_id: &str) -> Option<&HeldRequest> {
-        self.requests.values().find(|r| r.stream_id == stream_id)
+        if let Some(s) = self.streams.get(stream_id)
+            && !s.is_open_live()
+        {
+            return None;
+        }
+        self.requests
+            .values()
+            .filter(|r| r.stream_id == stream_id)
+            .max_by(|a, b| {
+                a.inserted_at
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.inserted_at.as_deref().unwrap_or(""))
+                    .then_with(|| a.id.cmp(&b.id))
+            })
     }
 
     pub fn next_urgent(&self, except_id: Option<&str>) -> Option<String> {

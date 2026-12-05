@@ -142,7 +142,7 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
         if let Some(req) = state.fleet.request_for_stream(&s.id).cloned() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                format!("● QUESTION ({}) — focus & press 1–9 to answer", req.status),
+                format!("● QUESTION ({}) — 1–9 answer · x dismiss", req.status),
                 Style::default()
                     .fg(theme::AMBER_INK)
                     .bg(theme::AMBER)

@@ -119,7 +119,12 @@ impl TmuxClient {
 
         let mut sessions = HashMap::with_capacity(raw.len());
         for (name, (mut fact, _marked, group)) in raw {
-            if let Some((v_att, v_at)) = views.get(&group) {
+            let view_key = if group.is_empty() {
+                name.as_str()
+            } else {
+                group.as_str()
+            };
+            if let Some((v_att, v_at)) = views.get(view_key) {
                 fact.attached = fact.attached || *v_att;
                 if let Some(t) = v_at {
                     fact.touched_at = Some(fact.touched_at.map_or(*t, |p| p.max(*t)));

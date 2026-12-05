@@ -575,6 +575,40 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
             }
             state.fleet.apply_snapshot(snap);
         }
+        SyncEvent::LocalWake(snap) => {
+            if !state.fleet.desk_connected {
+                for s in &snap.streams {
+                    if let Some(prev) = state.fleet.streams.get(&s.id)
+                        && should_chime_for_stream(state, &s.id)
+                    {
+                        bell = BellKind::merge(bell, stream_transition_bell(prev, s));
+                    }
+                }
+                state.fleet.apply_snapshot(snap);
+            } else {
+                // While connected to Phoenix, only merge `agy` waiting-state changes so
+                // `desk-agy-hook` remains instant without clobbering Phoenix's requests,
+                // transcript steps, or non-agy stream states with tmux `@desk` marks.
+                for local in snap.streams {
+                    if local.agent != "agy" {
+                        continue;
+                    }
+                    if let Some(existing) = state.fleet.streams.get(&local.id) {
+                        let prev_wait = existing.normalized_label() == "Needs you";
+                        let next_wait = local.normalized_label() == "Needs you";
+                        if prev_wait != next_wait {
+                            if should_chime_for_stream(state, &local.id) {
+                                bell = BellKind::merge(bell, stream_transition_bell(existing, &local));
+                            }
+                            if let Some(target) = state.fleet.streams.get_mut(&local.id) {
+                                target.state = local.state;
+                                target.state_label = local.state_label;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         SyncEvent::ProjectsChanged(projects) => {
             state.fleet.projects = projects;
         }
@@ -2036,6 +2070,20 @@ fn handle_inspector_key(
                     req_id: req.id,
                     stream_id,
                     answers,
+                });
+            }
+        }
+        KeyCode::Char('x') if state.inspector_tab == InspectorTab::Overview => {
+            if let Some(stream_id) = state.active_stream_id().map(str::to_string)
+                && let Some(req) = state.fleet.request_for_stream(&stream_id).cloned()
+            {
+                state.fleet.requests.remove(&req.id);
+                state.toast = Some(Toast::working(format!(
+                    "Dismissing question for {stream_id}…"
+                )));
+                let _ = workers.action_tx.try_send(ActionCmd::DismissRequest {
+                    req_id: req.id,
+                    stream_id,
                 });
             }
         }
@@ -4831,6 +4879,109 @@ mod tests {
                 assert_eq!(park_first.as_deref(), Some("desk/improve"));
             }
             other => panic!("expected ActionCmd::RestoreStream, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_wake_preserves_phoenix_requests_and_merges_only_agy_when_connected() {
+        let mut st = sample_state();
+        st.fleet.desk_connected = true;
+        if let Some(s) = st.fleet.streams.get_mut("acme/watch") {
+            s.state = "busy".into();
+            s.state_label = "Working".into();
+        }
+        st.fleet.streams.insert(
+            "acme/agy-one".into(),
+            StreamInfo {
+                id: "acme/agy-one".into(),
+                project: "acme".into(),
+                name: "agy-one".into(),
+                number: Some(4),
+                agent: "agy".into(),
+                state: "busy".into(),
+                state_label: "Working".into(),
+                in_desk: true,
+                attached: false,
+                touched_at: None,
+                finished_at: None,
+                dir: Some("/tmp".into()),
+                title: None,
+                doing: Some("running tests".into()),
+                limit: None,
+                runner: Some("tmux".into()),
+                pane: Some("%4".into()),
+                steerable: true,
+                recent: vec![],
+                tmux_session: Some("acme/agy-one".into()),
+                worktree: None,
+                busy_since: None,
+                finished_epoch: None,
+            },
+        );
+        // Existing Phoenix-synced held request and busy Claude stream must NOT be clobbered.
+        st.fleet.upsert_request(HeldRequest {
+            id: "req-1".into(),
+            stream_id: "acme/watch".into(),
+            status: "waiting".into(),
+            questions: vec![QuestionItem {
+                question: "Continue?".into(),
+                header: Some("Next".into()),
+                multi_select: false,
+                options: vec![QuestionOption {
+                    label: "Yes".into(),
+                    description: None,
+                }],
+            }],
+            default_answers: None,
+            deadline_at: None,
+            waits_because: None,
+            second_opinion: None,
+            second_agrees: None,
+            inserted_at: Some("2026-12-05T17:28:00Z".into()),
+        });
+
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+
+        // Simulate `desk-agy-hook` wake: local snapshot has empty requests and tmux `@desk=needs you`
+        // on the non-agy stream, plus `needs you` on the agy stream.
+        let mut fake_claude = st.fleet.streams["acme/watch"].clone();
+        fake_claude.state = "needs you".into();
+        fake_claude.state_label = "Needs you".into();
+        let mut fake_agy = st.fleet.streams["acme/agy-one"].clone();
+        fake_agy.state = "needs you: approval".into();
+        fake_agy.state_label = "Needs you".into();
+        let local_snap = crate::model::CockpitSnapshot {
+            streams: vec![fake_claude, fake_agy],
+            projects: vec![],
+            requests: vec![],
+            ..Default::default()
+        };
+
+        apply_sync(SyncEvent::LocalWake(local_snap), &mut st, &workers);
+
+        // Phoenix requests preserved; non-agy stream was NOT flipped to Needs you; agy stream DID update.
+        assert!(st.fleet.requests.contains_key("req-1"));
+        assert_eq!(st.fleet.streams["acme/watch"].normalized_label(), "Working");
+        assert_eq!(st.fleet.streams["acme/agy-one"].normalized_label(), "Needs you");
+
+        // Pressing `x` in Inspector Overview dismisses the active stream's question.
+        st.slots = vec!["acme/watch".into()];
+        st.active_slot = 0;
+        st.focus = FocusTarget::Inspector;
+        st.inspector_tab = InspectorTab::Overview;
+        handle_inspector_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &mut st, &workers, None);
+        assert!(st.fleet.request_for_stream("acme/watch").is_none());
+        match a_rx.try_recv().expect("x should dispatch DismissRequest") {
+            ActionCmd::DismissRequest { req_id, stream_id } => {
+                assert_eq!(req_id, "req-1");
+                assert_eq!(stream_id, "acme/watch");
+            }
+            other => panic!("expected ActionCmd::DismissRequest, got {other:?}"),
         }
     }
 }

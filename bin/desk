@@ -834,7 +834,7 @@ def open_sessions() -> dict[str, dict]:
     for name, session in sessions.items():
         agent = agent_of(session.pop("panes"))
         session["pane"], session["command"] = agent["pane"], agent["command"]
-        view = views.get(groups.get(name, ""))
+        view = views.get(groups.get(name) or name)
         if view:
             view_att, view_at = view
             session["attached"] = session["attached"] or view_att
@@ -1037,6 +1037,38 @@ def claude_agents() -> dict[str, dict]:
     return {row["sessionId"]: row for row in rows if row.get("sessionId")}
 
 
+def kill_grouped_views(target: str) -> None:
+    """Kill every ephemeral `_desk_v_*` view grouped with `target` (or orphaned under its name)."""
+    listed = tmux(
+        "list-sessions",
+        "-F",
+        "#{session_name}\t#{session_group}",
+        check=False,
+    )
+    if listed.returncode != 0:
+        return
+    rows = [
+        line.split("\t", 1)
+        for line in listed.stdout.splitlines()
+        if "\t" in line
+    ]
+    target_groups = {target}
+    for name, group in rows:
+        if name == target and group:
+            target_groups.add(group)
+    for name, group in rows:
+        if name.startswith(VIEW_PREFIX) and group in target_groups:
+            tmux("kill-session", "-t", "=" + name, check=False)
+
+
+def kill_session_tree(target: str) -> None:
+    """Kill a tmux session along with any `_desk_v_*` grouped views sharing its window.
+    Without killing grouped views first, `tmux kill-session -t =<target>` leaves the shared
+    window and agent process alive inside `_desk_v_*`, causing duplicate agents on restore."""
+    kill_grouped_views(target)
+    tmux("kill-session", "-t", "=" + target, check=False)
+
+
 def start(
     entry: dict,
     resume: bool,
@@ -1054,6 +1086,8 @@ def start(
         raise Refused(f"{entry['id']} is already open: desk attach {entry['id']}")
     if not Path(entry["dir"]).is_dir():
         raise Refused(f"{entry['dir']} is not a folder")
+    # Clear any orphaned `_desk_v_*` view left over under `name`'s group before starting fresh.
+    kill_grouped_views(name)
     command = agent_command(
         harness_of(entry),
         conversation_of(entry),
@@ -2390,7 +2424,7 @@ def cmd_switch(args: argparse.Namespace) -> None:
     reading = bool(do_handoff and wait)
     path = write_handoff(entry, to, args.note) if do_handoff else None
     clear_agy_status(entry)
-    tmux("kill-session", "-t", "=" + tmux_name(entry["id"]), check=False)
+    kill_session_tree(tmux_name(entry["id"]))
     current(entry)["ended"] = int(time.time())
     before = next(
         (seg for seg in reversed(entry["history"]) if seg["agent"] == to), None
@@ -2742,7 +2776,7 @@ def stop_agent(entry: dict) -> None:
     if runner_of(entry) == "aoe":
         aoe("session", "stop", entry["aoe"])
     else:
-        tmux("kill-session", "-t", "=" + tmux_name(entry["id"]), check=False)
+        kill_session_tree(tmux_name(entry["id"]))
 
 
 def cmd_rm(args: argparse.Namespace) -> None:

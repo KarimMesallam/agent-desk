@@ -19,6 +19,9 @@ use crate::tmux::{TmuxClient, TmuxSessionFact, tmux_name};
 #[derive(Debug, Clone)]
 pub enum SyncEvent {
     Snapshot(CockpitSnapshot),
+    /// Fast local wake triggered by `desk-agy-hook` (`ui-wake-*.sock` byte `'2'`).
+    /// Full snapshot in standalone mode; merges only `agy` waiting states when Phoenix is connected.
+    LocalWake(CockpitSnapshot),
     ProjectsChanged(Vec<ProjectInfo>),
     ShellRequests(Vec<ShellRequest>),
     StreamChanged(StreamInfo),
@@ -397,7 +400,7 @@ pub fn spawn_sync_thread(tmux: TmuxClient, tx: Sender<SyncEvent>) {
                 if woke_status {
                     let (snap, sessions) = read_local_snapshot(&tmux_watch);
                     if tx_watch.send(SyncEvent::TmuxSessions(sessions)).is_err()
-                        || tx_watch.send(SyncEvent::Snapshot(snap)).is_err()
+                        || tx_watch.send(SyncEvent::LocalWake(snap)).is_err()
                     {
                         break;
                     }
@@ -600,6 +603,32 @@ pub fn post_answer(req_id: &str, answers: &HashMap<String, String>) -> Result<()
         .post(&url)
         .header("content-type", "application/json")
         .send(payload.to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    if status < 300 {
+        Ok(())
+    } else {
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Err(msg)
+    }
+}
+
+pub fn post_dismiss(req_id: &str) -> Result<(), String> {
+    let url = format!("{}/api/cockpit/dismiss/{req_id}", desk_url());
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .build(),
+    );
+    let mut resp = agent
+        .post(&url)
+        .header("content-type", "application/json")
+        .send(b"{}")
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     let body = resp.body_mut().read_to_string().unwrap_or_default();
