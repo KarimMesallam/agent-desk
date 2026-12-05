@@ -8,6 +8,11 @@ use crossbeam_channel::{Sender, bounded};
 
 const SAMPLE_RATE: u32 = 44_100;
 const DEBOUNCE: Duration = Duration::from_millis(1500);
+// Pad short chimes with silent lead-in and tail so suspended audio sinks (especially WSLg's
+// `module-rdp-sink`, which wakes from SUSPENDED on first packet) prime cleanly before sample 1
+// of the tone plays and drain without clipping the tail.
+const LEAD_IN_SECS: f64 = 0.14;
+const TAIL_SECS: f64 = 0.20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BellKind {
@@ -69,6 +74,12 @@ impl SoundPlayer {
     }
 }
 
+fn write_wav_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
 fn prepare_wav_files(volume: f64) -> Option<(PathBuf, PathBuf)> {
     let dir = std::env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -79,12 +90,8 @@ fn prepare_wav_files(volume: f64) -> Option<(PathBuf, PathBuf)> {
     let vol_tag = (volume * 100.0).round() as u32;
     let done = dir.join(format!("agent-desk-sonar-done-v{vol_tag}.wav"));
     let wait = dir.join(format!("agent-desk-sonar-waiting-v{vol_tag}.wav"));
-    if !done.is_file() {
-        std::fs::write(&done, synthesize_wav(BellKind::Done, volume)).ok()?;
-    }
-    if !wait.is_file() {
-        std::fs::write(&wait, synthesize_wav(BellKind::Waiting, volume)).ok()?;
-    }
+    write_wav_atomic(&done, &synthesize_wav(BellKind::Done, volume)).ok()?;
+    write_wav_atomic(&wait, &synthesize_wav(BellKind::Waiting, volume)).ok()?;
     Some((done, wait))
 }
 
@@ -92,7 +99,12 @@ fn play_wav(path: &Path) {
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("afplay", &[])];
     #[cfg(not(target_os = "macos"))]
-    let candidates: &[(&str, &[&str])] = &[("paplay", &[]), ("pw-play", &[]), ("aplay", &["-q"])];
+    let candidates: &[(&str, &[&str])] = &[
+        ("paplay", &["--latency-msec=100"]),
+        ("paplay", &[]),
+        ("pw-play", &[]),
+        ("aplay", &["-q"]),
+    ];
 
     for (prog, args) in candidates {
         let ok = Command::new(prog)
@@ -114,15 +126,17 @@ pub fn synthesize_wav(kind: BellKind, volume: f64) -> Vec<u8> {
     let vol = volume.clamp(0.0, 2.0);
     let samples = match kind {
         BellKind::Done => {
-            let mut buf = vec![0.0f64; (0.34 * SAMPLE_RATE as f64) as usize];
-            add_sonar_note(&mut buf, 0.00, 659.25, 0.14, 0.17 * vol, 14.0);
-            add_sonar_note(&mut buf, 0.08, 987.77, 0.22, 0.16 * vol, 11.0);
+            let total = LEAD_IN_SECS + 0.34 + TAIL_SECS;
+            let mut buf = vec![0.0f64; (total * SAMPLE_RATE as f64) as usize];
+            add_sonar_note(&mut buf, LEAD_IN_SECS + 0.00, 659.25, 0.14, 0.17 * vol, 14.0);
+            add_sonar_note(&mut buf, LEAD_IN_SECS + 0.08, 987.77, 0.22, 0.16 * vol, 11.0);
             buf
         }
         BellKind::Waiting => {
-            let mut buf = vec![0.0f64; (0.42 * SAMPLE_RATE as f64) as usize];
-            add_sonar_note(&mut buf, 0.00, 783.99, 0.14, 0.17 * vol, 16.0);
-            add_sonar_note(&mut buf, 0.14, 783.99, 0.20, 0.18 * vol, 12.0);
+            let total = LEAD_IN_SECS + 0.42 + TAIL_SECS;
+            let mut buf = vec![0.0f64; (total * SAMPLE_RATE as f64) as usize];
+            add_sonar_note(&mut buf, LEAD_IN_SECS + 0.00, 783.99, 0.14, 0.17 * vol, 16.0);
+            add_sonar_note(&mut buf, LEAD_IN_SECS + 0.14, 783.99, 0.20, 0.18 * vol, 12.0);
             buf
         }
     };
@@ -200,6 +214,14 @@ mod tests {
                 .unwrap_or(0);
             assert!(max_sample > 1000, "sonar wav should be audible");
             assert!(max_sample < 12_000, "sonar wav should stay gentle/minor at volume 1.0");
+            // Verify silent lead-in padding exists so waking sinks don't clip sample 1.
+            let lead_in_bytes = ((LEAD_IN_SECS * SAMPLE_RATE as f64) as usize) * 4;
+            assert!(
+                wav[44..44 + lead_in_bytes.saturating_sub(16)]
+                    .iter()
+                    .all(|&b| b == 0),
+                "sonar wav should begin with digital silence lead-in"
+            );
         }
         assert_eq!(BellKind::merge(Some(BellKind::Done), Some(BellKind::Waiting)), Some(BellKind::Waiting));
         assert_eq!(BellKind::merge(Some(BellKind::Waiting), Some(BellKind::Done)), Some(BellKind::Waiting));

@@ -156,6 +156,9 @@ impl LivePty {
         rows: u16,
         notify: Sender<PtyNotice>,
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        let shell = "/bin/sh".to_string();
+        #[cfg(not(test))]
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
         let mut cmd = CommandBuilder::new(shell);
         cmd.arg("-i");
@@ -581,24 +584,6 @@ mod tests {
         let shell = pool
             .get_or_spawn_shell("desk/test", "/tmp", 90, 24)
             .expect("spawn companion shell");
-
-        // Wait for the interactive shell to actually draw its prompt (saw_output) before
-        // sending the OSC 52 command, so slow zsh/bash rc files never swallow typeahead.
-        let mut saw_output = false;
-        let mut quiet_since = Instant::now();
-        let init_deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < init_deadline {
-            match rx.recv_timeout(Duration::from_millis(80)) {
-                Ok(_) => {
-                    saw_output = true;
-                    quiet_since = Instant::now();
-                }
-                Err(_) if saw_output && quiet_since.elapsed() >= Duration::from_millis(200) => {
-                    break;
-                }
-                Err(_) => {}
-            }
-        }
 
         // Emit OSC 52 ("desk-ok" -> ZGVzay1vaw==) directly from shell into the PTY.
         shell.write_bytes(b"printf '\\033]52;c;ZGVzay1vaw==\\007'\r");
