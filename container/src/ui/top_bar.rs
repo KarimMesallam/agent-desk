@@ -1,0 +1,239 @@
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::config;
+use crate::model::{AppState, ClickTarget, HitRegion, WorkspaceMode};
+use crate::theme;
+
+pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let counts = state.fleet.counts();
+    let mut left: Vec<Span<'static>> = Vec::new();
+    let mut cur_x = area.x;
+
+    // Brand badge
+    let brand = " DESK ";
+    left.push(Span::styled(
+        brand,
+        Style::default()
+            .fg(theme::AMBER_INK)
+            .bg(theme::AMBER)
+            .add_modifier(Modifier::BOLD),
+    ));
+    cur_x = cur_x.saturating_add(brand.len() as u16);
+
+    // Mode pill (clickable to toggle Wall)
+    let mode_text = match state.mode {
+        WorkspaceMode::Focus => " Focus ",
+        WorkspaceMode::SplitVertical => " Split ◫ ",
+        WorkspaceMode::SplitHorizontal => " Split ⬓ ",
+        WorkspaceMode::Wall => " Wall ⊞ ",
+        WorkspaceMode::Zen => " Zen ",
+    };
+    let mode_w = mode_text.chars().count() as u16;
+    state.hit_regions.push(HitRegion {
+        rect: Rect::new(cur_x + 1, area.y, mode_w, 1),
+        target: ClickTarget::TopBarWallToggle,
+    });
+    left.push(Span::raw(" "));
+    left.push(Span::styled(
+        mode_text,
+        Style::default()
+            .fg(if state.mode == WorkspaceMode::Wall {
+                theme::AMBER
+            } else {
+                theme::TEXT
+            })
+            .bg(theme::RAISED),
+    ));
+    cur_x = cur_x.saturating_add(1 + mode_w);
+
+    // Fleet counts
+    if counts.needs_you > 0 {
+        let chip = format!(" ● {} ask ", counts.needs_you);
+        let w = chip.chars().count() as u16;
+        state.hit_regions.push(HitRegion {
+            rect: Rect::new(cur_x + 1, area.y, w, 1),
+            target: ClickTarget::TopBarNextUrgent,
+        });
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            chip,
+            Style::default()
+                .fg(theme::AMBER_INK)
+                .bg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ));
+        cur_x = cur_x.saturating_add(1 + w);
+    }
+
+    if counts.working > 0 {
+        let txt = format!(" {} {} run", theme::spinner(state.spinner_frame), counts.working);
+        left.push(Span::styled(txt, Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD)));
+    }
+    if counts.finished > 0 {
+        let txt = format!("  ✓ {} done", counts.finished);
+        let w = txt.chars().count() as u16;
+        if counts.needs_you == 0 {
+            state.hit_regions.push(HitRegion {
+                rect: Rect::new(cur_x, area.y, w, 1),
+                target: ClickTarget::TopBarNextUrgent,
+            });
+        }
+        left.push(Span::styled(txt, Style::default().fg(theme::MINT)));
+    }
+    if area.width >= 75 {
+        left.push(Span::styled(
+            format!("  ○ {} idle", counts.idle),
+            Style::default().fg(theme::QUIET),
+        ));
+    }
+    if counts.parked > 0 && area.width >= 95 {
+        left.push(Span::styled(
+            format!("  ⏸ {}", counts.parked),
+            Style::default().fg(theme::MUTED),
+        ));
+    }
+    if counts.stopped > 0 && area.width >= 95 {
+        left.push(Span::styled(
+            format!("  ✕ {}", counts.stopped),
+            Style::default().fg(theme::CORAL),
+        ));
+    }
+
+    // Right side telemetry: alarm, GPU slot, usage meters, directives, live badge
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if !state.fleet.alarm.findings.is_empty() && state.fleet.alarm.silenced_until.is_none() {
+        right.push(Span::styled(
+            format!(" ⚠ {} ALARM ", state.fleet.alarm.findings.len()),
+            Style::default()
+                .fg(theme::GROUND)
+                .bg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
+        ));
+        right.push(Span::raw(" "));
+    }
+
+    let show_gpu = config::has_gpu_harness()
+        || state.fleet.gpu_holder().is_some()
+        || state.fleet.usage.gpu_holder.is_some();
+    if area.width >= 130 && show_gpu {
+        if let Some(holder) = state
+            .fleet
+            .gpu_holder()
+            .or(state.fleet.usage.gpu_holder.as_deref())
+        {
+            right.push(Span::styled(
+                format!("GPU:{holder} "),
+                Style::default().fg(theme::AMBER),
+            ));
+        } else {
+            right.push(Span::styled("GPU:free ", Style::default().fg(theme::MINT)));
+        }
+    }
+
+    let mut usage_spans: Vec<Span<'static>> = Vec::new();
+    if area.width >= 118 && !state.fleet.usage.plans.is_empty() {
+        for plan in &state.fleet.usage.plans {
+            if plan.id == "openrouter" {
+                continue;
+            }
+            let is_primary = matches!(plan.id.as_str(), "claude" | "codex" | "gemini");
+            let peak = plan
+                .windows
+                .iter()
+                .filter(|w| !w.reset)
+                .filter_map(|w| w.used)
+                .max()
+                .or_else(|| (!plan.windows.is_empty()).then_some(0));
+            if let Some(pct) = peak {
+                if !is_primary && pct < 90 {
+                    continue;
+                }
+                let short: String = match plan.id.as_str() {
+                    "claude" => "Cl".to_string(),
+                    "codex" => "Cx".to_string(),
+                    "gemini" => "Gm".to_string(),
+                    other => {
+                        let mut chars = other.chars();
+                        match chars.next() {
+                            Some(first) => {
+                                let second = chars.next().map(|c| c.to_string()).unwrap_or_default();
+                                format!("{}{}", first.to_uppercase(), second)
+                            }
+                            None => plan.name.chars().take(2).collect(),
+                        }
+                    }
+                };
+                let color = if pct >= 90 {
+                    theme::CORAL
+                } else if pct >= 75 {
+                    theme::AMBER
+                } else {
+                    theme::QUIET
+                };
+                usage_spans.push(Span::styled(
+                    format!("│ {short}:{pct}% "),
+                    Style::default().fg(color),
+                ));
+            }
+        }
+    }
+    let usage_w: u16 = usage_spans
+        .iter()
+        .map(|s| s.content.chars().count() as u16)
+        .sum();
+    let usage_offset_in_right: u16 = right
+        .iter()
+        .map(|s| s.content.chars().count() as u16)
+        .sum();
+    right.extend(usage_spans);
+
+    if state.fleet.directives_open > 0 && area.width >= 110 {
+        right.push(Span::styled(
+            format!("│ ✉ {} ", state.fleet.directives_open),
+            Style::default().fg(theme::AMBER),
+        ));
+    }
+
+    if !state.fleet.usage.alerts.is_empty() && area.width >= 110 {
+        right.push(Span::styled(
+            format!("│ ⚠ {} limit ", state.fleet.usage.alerts.len()),
+            Style::default().fg(theme::AMBER),
+        ));
+    }
+
+    let live_span = if state.fleet.desk_connected {
+        Span::styled("│ ● live ", Style::default().fg(theme::MINT))
+    } else {
+        Span::styled("│ ○ local ", Style::default().fg(theme::MUTED))
+    };
+    right.push(live_span);
+
+    let left_len: usize = left.iter().map(|s| s.content.chars().count()).sum();
+    let right_len: usize = right.iter().map(|s| s.content.chars().count()).sum();
+    let pad = (area.width as usize).saturating_sub(left_len + right_len);
+
+    if usage_w > 0 {
+        let usage_x = area.x.saturating_add((left_len + pad) as u16).saturating_add(usage_offset_in_right);
+        state.hit_regions.push(HitRegion {
+            rect: Rect::new(usage_x, area.y, usage_w, 1),
+            target: ClickTarget::TopBarUsage,
+        });
+    }
+
+    let mut spans = left;
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
+    spans.extend(right);
+
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::BAR).fg(theme::TEXT));
+    frame.render_widget(bar, area);
+}

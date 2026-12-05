@@ -1,0 +1,2289 @@
+"""The parts of desk that decide things without touching tmux or an agent."""
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import ClassVar
+from unittest import mock
+
+_loader = importlib.machinery.SourceFileLoader(
+    "desk", str(Path(__file__).resolve().parent.parent / "bin" / "desk")
+)
+_spec = importlib.util.spec_from_loader("desk", _loader)
+desk = importlib.util.module_from_spec(_spec)
+_loader.exec_module(desk)
+
+
+class Names(unittest.TestCase):
+    def test_a_stream_is_its_project_and_its_own_name(self):
+        self.assertEqual(
+            desk.stream_id("acme", "ui-redesign"), "acme/ui-redesign"
+        )
+
+    def test_a_release_number_is_a_fine_stream_name(self):
+        self.assertEqual(
+            desk.stream_id("webapp", "release-8.3.0"), "webapp/release-8.3.0"
+        )
+
+    def test_names_tmux_or_a_path_would_misread_are_refused(self):
+        for bad in ("", "Has Space", "a/b", "a:b", "-leading", "UPPER", "x" * 60):
+            with self.assertRaises(desk.Refused):
+                desk.stream_id("acme", bad)
+            with self.assertRaises(desk.Refused):
+                desk.stream_id(bad, "ok")
+
+    def test_a_slip_of_a_known_worktree_name_is_caught(self):
+        known = ["jev-inbox", "perf-server", "ui-redesign"]
+        self.assertEqual(desk.near_miss("per-server", known), "perf-server")
+        self.assertEqual(desk.near_miss("ui-redesing", known), "ui-redesign")
+        self.assertIsNone(desk.near_miss("perf-server", known))
+        self.assertIsNone(desk.near_miss("release-8.3.0", known))
+
+    def test_tmux_is_given_a_name_without_its_own_marks(self):
+        self.assertEqual(desk.tmux_name("webapp/release-8.3.0"), "webapp/release-8_3_0")
+
+
+class Commands(unittest.TestCase):
+    SID = "11111111-2222-3333-4444-555555555555"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patch = mock.patch.dict(os.environ, {"DESK_HOME": self.tmp.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_new_claude_stream_is_given_its_conversation_id_and_name(self):
+        self.assertEqual(
+            desk.agent_command("claude", self.SID, "ee/x", False, None, []),
+            ["claude", "--session-id", self.SID, "--name", "ee/x"],
+        )
+
+    def test_a_restored_claude_stream_resumes_that_conversation(self):
+        self.assertEqual(
+            desk.agent_command("claude", self.SID, "ee/x", True, "x", []),
+            ["claude", "--resume", self.SID, "--name", "ee/x"],
+        )
+
+    def test_a_worktree_is_asked_for_only_when_the_stream_starts(self):
+        self.assertIn(
+            "--worktree", desk.agent_command("claude", self.SID, "ee/x", False, "x", [])
+        )
+
+    def test_custom_harness_and_extra_args_come_from_config_json(self):
+        desk.write_json(
+            desk.user_config_file(),
+            {
+                "harnesses": {
+                    "local-llm": {
+                        "binary": "claude-local",
+                        "claude_like": True,
+                        "worktree": True,
+                        "exclusive_slot": "gpu",
+                    },
+                    "agy": {"extra_args": ["--custom-flag"]},
+                }
+            },
+        )
+        cmd = desk.agent_command("local-llm", self.SID, "ee/x", False, "x", [])
+        self.assertEqual(cmd[0], "claude-local")
+        self.assertIn("--worktree", cmd)
+        self.assertEqual(
+            desk.agent_command("agy", self.SID, "ee/x", True, None, []),
+            ["agy", "--conversation", self.SID, "--custom-flag"],
+        )
+
+    def test_yolo_flag_is_opt_in_and_safe_by_default(self):
+        self.assertEqual(
+            desk.agent_command("agy", None, "ee/x", False, None, []),
+            ["agy"],
+        )
+        self.assertEqual(
+            desk.agent_command("agy", None, "ee/x", False, None, [], yolo=True),
+            ["agy", "--dangerously-skip-permissions"],
+        )
+        self.assertIn(
+            "--dangerously-skip-permissions",
+            desk.agent_command("claude", self.SID, "ee/x", False, None, [], yolo=True),
+        )
+        self.assertEqual(
+            desk.agent_command("codex", None, "ee/x", False, None, [], yolo=True),
+            ["codex", "--full-auto"],
+        )
+
+    def test_codex_and_agy_resume_their_own_conversation_by_id(self):
+        self.assertEqual(
+            desk.agent_command("codex", None, "ee/x", False, None, []), ["codex"]
+        )
+        self.assertEqual(
+            desk.agent_command("codex", self.SID, "ee/x", True, None, []),
+            ["codex", "resume", self.SID],
+        )
+        self.assertEqual(
+            desk.agent_command("agy", self.SID, "ee/x", True, None, []),
+            ["agy", "--conversation", self.SID],
+        )
+        # an id that was never found starts afresh rather than picking the most recent conversation
+        self.assertEqual(
+            desk.agent_command("codex", None, "ee/x", True, None, []), ["codex"]
+        )
+        self.assertEqual(
+            desk.agent_command("agy", None, "ee/x", True, None, []),
+            ["agy"],
+        )
+        self.assertEqual(
+            desk.agent_command("opencode", self.SID, "ee/x", True, None, []),
+            ["opencode", "--continue"],
+        )
+
+    def test_a_first_prompt_goes_where_each_harness_takes_it(self):
+        self.assertEqual(
+            desk.agent_command("claude", self.SID, "ee/x", True, None, [], "Read it")[
+                -1
+            ],
+            "Read it",
+        )
+        self.assertEqual(
+            desk.agent_command("codex", self.SID, "ee/x", True, None, [], "Read it"),
+            ["codex", "resume", self.SID, "Read it"],
+        )
+        self.assertEqual(
+            desk.agent_command("agy", None, "ee/x", False, None, [], "Read it"),
+            ["agy", "-i", "Read it"],
+        )
+
+    def test_each_harness_reads_in_its_own_read_only_mode(self):
+        def read_only(agent, conversation=None, resume=False):
+            return desk.agent_command(
+                agent,
+                conversation,
+                "ee/x",
+                resume,
+                None,
+                desk.READ_ONLY[agent],
+                "Read it",
+            )
+
+        self.assertEqual(
+            read_only("agy"),
+            [
+                "agy",
+                "--mode",
+                "plan",
+                "-i",
+                "Read it",
+            ],
+        )
+        self.assertEqual(
+            read_only("claude", self.SID),
+            ["claude", "--session-id", self.SID, "--name", "ee/x"]
+            + ["--permission-mode", "plan", "Read it"],
+        )
+        self.assertEqual(
+            read_only("codex", self.SID, resume=True),
+            ["codex", "resume", self.SID, "--sandbox", "read-only"]
+            + ["--ask-for-approval", "never", "Read it"],
+        )
+
+    def test_what_follows_the_dashes_goes_to_the_agent_as_it_is(self):
+        self.assertEqual(
+            desk.agent_command(
+                "claude", self.SID, "ee/x", False, None, ["--model", "m"]
+            )[-2:],
+            ["--model", "m"],
+        )
+
+    def test_an_unknown_agent_is_refused(self):
+        with self.assertRaises(desk.Refused):
+            desk.agent_command("emacs", self.SID, "ee/x", False, None, [])
+
+    def test_the_pane_keeps_a_shell_after_the_agent_exits(self):
+        line = desk.pane_command(["claude", "--name", "it's"])
+        self.assertIn("-ic", line)
+        self.assertIn("the agent exited", line)
+        self.assertIn("exec", line)
+
+
+class States(unittest.TestCase):
+    ENTRY: ClassVar[dict] = {
+        "id": "ee/x",
+        "history": [desk.segment("claude", "s1")],
+        "parked": False,
+    }
+    RUNNING: ClassVar[dict] = {"attached": False, "command": "claude"}
+    SHOWN: ClassVar[dict] = {"attached": True, "command": "claude"}
+
+    def test_a_pane_back_at_the_shell_means_the_agent_exited(self):
+        shell = Path(os.environ.get("SHELL") or "/bin/sh").name
+        at_shell = {"attached": False, "command": shell}
+        self.assertEqual(
+            desk.state_of(self.ENTRY, {"ee/x": at_shell}, {"s1": {"status": "busy"}}),
+            ("agent exited", ""),
+        )
+
+    def test_a_stream_with_no_tmux_session_is_down_or_parked(self):
+        self.assertEqual(desk.state_of(self.ENTRY, {}, {}), ("down", ""))
+        self.assertEqual(
+            desk.state_of({**self.ENTRY, "parked": True}, {}, {}), ("parked", "")
+        )
+
+    def test_an_open_stream_the_agent_does_not_report_is_just_open(self):
+        self.assertEqual(
+            desk.state_of(self.ENTRY, {"ee/x": self.RUNNING}, {}), ("open", "")
+        )
+
+    def test_the_agent_s_own_status_is_shown_and_waiting_wins(self):
+        self.assertEqual(
+            desk.state_of(self.ENTRY, {"ee/x": self.SHOWN}, {"s1": {"status": "busy"}}),
+            ("busy", "yes"),
+        )
+        self.assertEqual(
+            desk.state_of(
+                self.ENTRY,
+                {"ee/x": self.RUNNING},
+                {"s1": {"status": "waiting", "waitingFor": "input needed"}},
+            ),
+            ("needs you: input needed", ""),
+        )
+
+
+class WorkingOnScreen(unittest.TestCase):
+    """Codex and agy do not report their state: Desk reads it off the screen."""
+
+    AGY_QUEUED = (
+        "● Ran 2 commands (+1 · ps aux)\n"
+        "⣽  Running command... 2s\n"
+        "└ Tip: Use /fork to branch the conversation from an earlier point.\n"
+        "▸ you can have read access to supabase (alt+m to send immediately)\n"
+        "────────────\n>\n────────────\n"
+        "  Press up to edit queued messages\n"
+    )
+    AGY_IDLE = (
+        "● Ran (date) (ctrl+o to expand)\n  I created note.txt containing hi.\n"
+        "────────────\n>\n────────────\n"
+        "? for shortcuts              auto · Gemini 4 Argon · high\n"
+    )
+
+    def test_agy_is_working_while_its_mark_turns_even_with_a_message_queued(self):
+        self.assertTrue(desk.busy_on_screen("agy", self.AGY_QUEUED))
+        self.assertTrue(
+            desk.busy_on_screen(
+                "agy", "⢿  Thinking about the plan\n>\n  esc to cancel\n"
+            )
+        )
+        self.assertTrue(desk.busy_on_screen("agy", "● Editing\n>\n  esc to cancel\n"))
+
+    def test_agy_waiting_on_a_command_it_started_is_working_with_no_mark_turning(self):
+        waiting = (
+            "     ○ Judge candidates and compile findings report\n"
+            "▸ Create a plan and let me approve it first (alt+m to send immediately)\n"
+            "────────────\n>\n────────────\n"
+            "  ● [21:44:44] RND=/home/k/scratch/rnd run_one()\n"
+            "────────────\n"
+            "  Press up to edit queued messages\n"
+        )
+        self.assertTrue(desk.busy_on_screen("agy", waiting))
+        # Each sign alone is enough: a command in the background, or a message in its queue.
+        background = "● Done so far.\n────\n>\n────\n  ● [21:44:44] bun run eval\n────\n? for shortcuts\n"
+        self.assertTrue(desk.busy_on_screen("agy", background))
+        queued = "▸ and then run the tests (alt+m to send immediately)\n────\n>\n────\n"
+        self.assertTrue(desk.busy_on_screen("agy", queued))
+
+    def test_agy_at_rest_is_idle_and_a_drawing_further_up_is_not_work(self):
+        self.assertFalse(desk.busy_on_screen("agy", self.AGY_IDLE))
+        logo = "⣿⣿ a drawing in dots\n" + "\n".join(f"line {n}" for n in range(14))
+        self.assertFalse(desk.busy_on_screen("agy", logo + "\n" + self.AGY_IDLE))
+
+    def test_codex_says_so_in_words(self):
+        self.assertTrue(
+            desk.busy_on_screen("codex", "• Working (3s • esc to interrupt)\n")
+        )
+        self.assertFalse(desk.busy_on_screen("codex", "⣽  not its sign\n› Ask Codex\n"))
+
+
+class Conversations(unittest.TestCase):
+    AGENTS: ClassVar[dict] = {
+        "aaaa1111-0000": {"name": "ledger-core-7d"},
+        "aaaa2222-0000": {"name": "webapp-fb"},
+    }
+    SAVED: ClassVar[list] = ["aaaa1111-0000", "bbbb3333-0000"]
+
+    def test_a_conversation_is_named_by_its_id_its_start_or_its_session_name(self):
+        pick = desk.pick_conversation
+        self.assertEqual(
+            pick("bbbb3333-0000", self.AGENTS, self.SAVED), "bbbb3333-0000"
+        )
+        self.assertEqual(pick("bbbb", self.AGENTS, self.SAVED), "bbbb3333-0000")
+        self.assertEqual(
+            pick("ledger-core-7d", self.AGENTS, self.SAVED), "aaaa1111-0000"
+        )
+
+    def test_a_start_shared_by_several_or_by_none_is_refused(self):
+        with self.assertRaises(desk.Refused):
+            desk.pick_conversation("aaaa", self.AGENTS, self.SAVED)
+        with self.assertRaises(desk.Refused):
+            desk.pick_conversation("zzzz", self.AGENTS, self.SAVED)
+
+    def test_a_folder_is_filed_the_way_claude_code_files_it(self):
+        self.assertEqual(
+            desk.stored_as("/home/dev/ledger-core/.claude/worktrees/ui-redesign"),
+            "-home-dev-ledger-core--claude-worktrees-ui-redesign",
+        )
+
+    def test_only_a_running_process_counts_as_alive(self):
+        self.assertFalse(desk.is_alive(None))
+        self.assertFalse(desk.is_alive({"name": "x"}))
+        self.assertTrue(desk.is_alive({"pid": os.getpid()}))
+
+
+class Unlisted(unittest.TestCase):
+    PROJECTS: ClassVar[dict] = {
+        "acme": "/home/k/ledger-core",
+        "webapp": "/var/www/webapp",
+        "webapp-docs": "/var/www/webapp/docs",
+    }
+
+    def test_a_folder_belongs_to_the_deepest_project_that_holds_it(self):
+        project_of = desk.project_of
+        self.assertEqual(
+            project_of("/home/k/ledger-core/.claude/worktrees/x", self.PROJECTS),
+            "acme",
+        )
+        self.assertEqual(
+            project_of("/var/www/webapp/docs/pages", self.PROJECTS), "webapp-docs"
+        )
+        self.assertEqual(project_of("/var/www/webapp", self.PROJECTS), "webapp")
+        self.assertEqual(project_of("/home/k/ledger-core-old", self.PROJECTS), "other")
+
+    def test_a_demo_desk_can_keep_to_sessions_under_one_folder(self):
+        alive = os.getpid()
+        agents = {
+            "demo": {"kind": "interactive", "pid": alive, "cwd": "/tmp/demo/repo"},
+            "his": {"kind": "interactive", "pid": alive, "cwd": "/home/k/ledger-core"},
+        }
+        with (
+            mock.patch.dict(os.environ, {"DESK_TABS_UNDER": "/tmp/demo"}),
+            mock.patch.object(desk, "panes_by_tty", dict),
+        ):
+            rows = desk.unlisted({}, agents, {})
+        self.assertEqual([row["id"] for row in rows], ["demo"])
+
+    def test_live_interactive_sessions_outside_desk_are_listed_once(self):
+        alive = os.getpid()
+        registry = {"acme/a": {"history": [desk.segment("claude", "in-desk")]}}
+        agents = {
+            "in-desk": {
+                "kind": "interactive",
+                "pid": alive,
+                "cwd": "/home/k/ledger-core",
+            },
+            "loose-one": {
+                "kind": "interactive",
+                "pid": alive,
+                "cwd": "/var/www/webapp",
+                "name": "release",
+                "status": "busy",
+            },
+            "asking": {
+                "kind": "interactive",
+                "pid": alive,
+                "cwd": "/tmp",
+                "status": "idle",
+                "waitingFor": "permission",
+            },
+            "background": {"kind": "background", "pid": alive, "cwd": "/tmp"},
+            "gone": {"kind": "interactive", "pid": 0, "cwd": "/tmp"},
+        }
+        rows = desk.unlisted(registry, agents, self.PROJECTS)
+        self.assertEqual(
+            [(row["id"], row["project"], row["name"], row["state"]) for row in rows],
+            [
+                ("asking", "other", "asking", "needs you: permission"),
+                ("loose-one", "webapp", "release", "busy"),
+            ],
+        )
+        self.assertFalse(any(row["in_desk"] for row in rows))
+        self.assertTrue(all(row["transcript"] is None for row in rows))
+
+
+class Answering(unittest.TestCase):
+    def test_one_single_choice_question_is_its_number_alone(self):
+        self.assertEqual(
+            desk.answer_keys([{"options": 2, "picks": [2]}]), [("key", "2")]
+        )
+
+    def test_own_words_are_the_type_something_number_then_the_words(self):
+        self.assertEqual(
+            desk.answer_keys([{"options": 2, "picks": [], "text": "Medium"}]),
+            [("key", "3"), ("text", "Medium"), ("key", "Enter")],
+        )
+
+    def test_several_questions_or_tick_boxes_end_on_the_review_screen(self):
+        plan = [
+            {"options": 2, "picks": [2]},
+            {"options": 3, "multi": True, "picks": [1, 3]},
+        ]
+        self.assertEqual(
+            desk.answer_keys(plan),
+            [
+                ("key", "2"),
+                ("key", "1"),
+                ("key", "3"),
+                ("key", "Tab"),
+                ("review", ""),
+                ("key", "1"),
+            ],
+        )
+        self.assertEqual(
+            desk.answer_keys([{"options": 3, "multi": True, "picks": [2]}]),
+            [("key", "2"), ("key", "Tab"), ("review", ""), ("key", "1")],
+        )
+
+
+class TmuxConfig(unittest.TestCase):
+    """tmux/desk.conf loads cleanly on a private tmux server, with the key sheet on h and the terminal popup on t."""
+
+    def test_it_loads_and_binds_the_sheet_and_the_popup(self):
+        socket = ["tmux", "-L", f"desk-conf-{os.getpid()}", "-f", "/dev/null"]
+
+        def run(*args):
+            return subprocess.run(
+                socket + list(args), capture_output=True, text=True, check=False
+            )
+
+        self.addCleanup(run, "kill-server")
+        run("new-session", "-d", "-s", "t/conf")
+        conf = desk.REPO / "tmux" / "desk.conf"
+
+        loaded = run("source-file", str(conf))
+
+        self.assertEqual((loaded.returncode, loaded.stderr), (0, ""))
+        self.assertIn("display-popup", run("list-keys", "-T", "prefix", "h").stdout)
+        self.assertIn("DESK_KEYS/show", run("list-keys", "-T", "prefix", "h").stdout)
+        self.assertIn(
+            "#{pane_current_path}", run("list-keys", "-T", "prefix", "t").stdout
+        )
+        keys = (
+            run("show-environment", "-g", "DESK_KEYS").stdout.strip().split("=", 1)[1]
+        )
+        self.assertTrue(os.access(os.path.join(keys, "show"), os.X_OK))
+        self.assertIn(
+            "desk rename --prompt", run("list-keys", "-T", "prefix", "$").stdout
+        )
+        self.assertIn("desk rm --park", run("list-keys", "-T", "prefix", "X").stdout)
+        notes = run("list-keys", "-N", "-T", "prefix").stdout
+        for key in "swnShat$X":
+            self.assertRegex(notes, rf"(?m)^{re.escape(key)}\s+\S")
+        desk_bin = (
+            run("show-environment", "-g", "DESK_BIN").stdout.strip().split("=", 1)[1]
+        )
+        self.assertTrue(os.access(os.path.join(desk_bin, "desk"), os.X_OK))
+
+
+class Seen(unittest.TestCase):
+    def test_switching_to_a_stream_tells_desk_by_its_stream_id(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.dict(os.environ, {"DESK_HOME": folder}),
+        ):
+            desk.write_json(
+                desk.registry_file(),
+                {"webapp/release-8.3.0": {"id": "webapp/release-8.3.0"}},
+            )
+            sent = []
+            with mock.patch.object(
+                desk.urllib.request,
+                "urlopen",
+                lambda r, timeout: sent.append(r) or io.BytesIO(b""),
+            ):
+                desk.main(["seen", "webapp/release-8_3_0"])
+                desk.main(["seen", "not-a-stream"])
+            self.assertEqual(
+                [json.loads(r.data) for r in sent], [{"stream": "webapp/release-8.3.0"}]
+            )
+            self.assertTrue(sent[0].full_url.endswith("/hooks/seen"))
+
+    def test_it_is_quiet_when_desk_is_not_running(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.dict(os.environ, {"DESK_HOME": folder}),
+        ):
+            desk.write_json(desk.registry_file(), {"t/a": {"id": "t/a"}})
+            with mock.patch.object(
+                desk.urllib.request, "urlopen", side_effect=ConnectionRefusedError()
+            ):
+                self.assertEqual(desk.main(["seen", "t/a"]), 0)
+
+
+class LocalSlot(unittest.TestCase):
+    def test_only_one_stream_runs_on_the_local_model(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.dict(os.environ, {"DESK_HOME": folder}),
+        ):
+            desk.write_json(
+                desk.user_config_file(),
+                {
+                    "harnesses": {
+                        "local-llm": {
+                            "binary": "claude-local",
+                            "claude_like": True,
+                            "exclusive_slot": "gpu",
+                        }
+                    }
+                },
+            )
+            registry = {
+                "a/one": {"history": [desk.segment("local-llm")]},
+                "a/two": {"history": [desk.segment("claude")]},
+                "a/old": {"history": [desk.segment("local-llm")]},
+            }
+            running = {
+                "a/one": {"attached": False, "command": "node"},
+                "a/two": {"attached": False, "command": "node"},
+            }
+            self.assertEqual(desk.local_slot_holder(registry, running), "a/one")
+            self.assertIsNone(
+                desk.local_slot_holder(registry, {"a/two": running["a/two"]})
+            )
+            exited = {"a/one": {"attached": False, "command": "zsh"}}
+            self.assertIsNone(desk.local_slot_holder(registry, exited))
+
+
+class Tabs(unittest.TestCase):
+    def test_a_title_becomes_a_name_desk_accepts_cut_at_a_word(self):
+        name = desk.stream_name_from(
+            "Trove action execution with user approval", "df19a61a-09a0"
+        )
+        self.assertEqual(name, "trove-action-execution-with-user")
+        self.assertEqual(desk.stream_id("acme", name), f"acme/{name}")
+        self.assertEqual(
+            desk.stream_name_from("Webapp 8.3.0 release plan!", "x"),
+            "webapp-8-3-0-release-plan",
+        )
+        self.assertEqual(
+            desk.stream_name_from(None, "df19a61a-09a0"), "session-df19a61a"
+        )
+        self.assertEqual(
+            desk.stream_name_from("???", "df19a61a-09a0"), "session-df19a61a"
+        )
+
+    def test_the_title_is_the_last_one_in_the_transcript(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.jsonl"
+            path.write_text(
+                '{"type":"ai-title","aiTitle":"First"}\n'
+                '{"type":"assistant","message":{"content":[]}}\n'
+                '{"type":"ai-title","aiTitle":"Model \\"cap\\" is slow"}\n'
+            )
+            self.assertEqual(desk.title_of(str(path)), 'Model "cap" is slow')
+            self.assertIsNone(desk.title_of(str(Path(folder) / "missing.jsonl")))
+            self.assertIsNone(desk.title_of(None))
+
+
+class Registry(unittest.TestCase):
+    def test_streams_are_found_by_full_or_short_name_and_by_project(self):
+        registry = {
+            "ee/ui": {"id": "ee/ui", "project": "ee"},
+            "ee/perf": {"id": "ee/perf", "project": "ee"},
+            "webapp/ui": {"id": "webapp/ui", "project": "webapp"},
+        }
+        self.assertEqual(desk.lookup(registry, "ee/ui")["id"], "ee/ui")
+        self.assertEqual(desk.lookup(registry, "perf")["id"], "ee/perf")
+        with self.assertRaises(desk.Refused):
+            desk.lookup(registry, "ui")
+        with self.assertRaises(desk.Refused):
+            desk.lookup(registry, "nothing")
+        self.assertEqual(len(desk.targets(registry, "ee")), 2)
+        self.assertEqual(len(desk.targets(registry, "all")), 3)
+        self.assertEqual(
+            [e["id"] for e in desk.targets(registry, "webapp/ui")], ["webapp/ui"]
+        )
+
+    def test_streams_are_numbered_in_the_order_they_were_made(self):
+        registry = {
+            "ee/ui": {"id": "ee/ui", "created": 300},
+            "desk/app": {"id": "desk/app", "created": 100},
+            "webapp/b": {"id": "webapp/b", "created": 200},
+            "webapp/a": {"id": "webapp/a", "created": 200},
+            "old/one": {"id": "old/one"},
+        }
+        self.assertEqual(
+            desk.numbers(registry),
+            {"old/one": 1, "desk/app": 2, "webapp/a": 3, "webapp/b": 4, "ee/ui": 5},
+        )
+
+    def test_the_registry_is_written_whole_and_read_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os.environ["DESK_HOME"] = folder
+            try:
+                desk.write_json(desk.registry_file(), {"ee/x": {"id": "ee/x"}})
+                self.assertEqual(
+                    desk.read_json(desk.registry_file()), {"ee/x": {"id": "ee/x"}}
+                )
+                self.assertEqual(
+                    json.loads(Path(folder, "streams.json").read_text())["ee/x"]["id"],
+                    "ee/x",
+                )
+                self.assertEqual(desk.read_json(Path(folder, "missing.json")), {})
+            finally:
+                del os.environ["DESK_HOME"]
+
+
+class Next(unittest.TestCase):
+    def test_a_stream_that_asks_comes_before_an_idle_one_and_the_current_is_skipped(
+        self,
+    ):
+        marked = [("idle", "ee/ops"), ("", "ee/busy"), ("needs you", "cx/phasing")]
+        self.assertEqual(desk.next_stream(marked, "ee/busy"), "cx/phasing")
+        self.assertEqual(desk.next_stream(marked, "cx/phasing"), "ee/ops")
+        self.assertIsNone(
+            desk.next_stream([("", "ee/busy"), ("idle", "ee/ops")], "ee/ops")
+        )
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class Rename(unittest.TestCase):
+    """desk rename: an open stream's session is renamed live with its agent untouched, a parked stream's entry
+    moves, and a taken or bad name is refused. Runs a private tmux server (DESK_TMUX_SOCKET)."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.told = []
+        patches = [
+            mock.patch.dict(
+                os.environ,
+                {
+                    "DESK_TMUX_SOCKET": f"desk-rename-{os.getpid()}",
+                    "DESK_HOME": self.home.name,
+                    "SHELL": "/bin/bash",
+                },
+            ),
+            mock.patch.object(
+                desk, "agent_command", return_value=["sh", "-c", FAKE_AGENT]
+            ),
+            mock.patch.object(
+                desk,
+                "tell_desk",
+                lambda path, body: self.told.append((path, body)) or True,
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(self.home.cleanup)
+        self.addCleanup(lambda: desk.tmux("kill-server", check=False))
+
+    def entry(self, name, parked=False):
+        return {
+            "id": f"t/{name}",
+            "project": "t",
+            "stream": name,
+            "dir": self.home.name,
+            "history": [desk.segment("claude", f"s-{name}")],
+            "parked": parked,
+        }
+
+    def rename(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            desk.main(["rename", *args])
+        return out.getvalue()
+
+    def test_an_open_stream_is_renamed_live_with_the_same_agent(self):
+        entry = self.entry("agent")
+        desk.write_json(desk.registry_file(), {"t/agent": entry})
+        desk.start(entry, resume=False)
+        pane = desk.open_sessions()["t/agent"]["pane"]
+        pid = desk.tmux("display-message", "-p", "-t", pane, "#{pane_pid}").stdout
+
+        said = self.rename("t/agent", "ship.v2")
+
+        sessions = desk.open_sessions()
+        self.assertNotIn("t/agent", sessions)
+        self.assertEqual(sessions["t/ship_v2"]["pane"], pane)
+        self.assertEqual(
+            desk.tmux("display-message", "-p", "-t", pane, "#{pane_pid}").stdout, pid
+        )
+        registry = desk.read_json(desk.registry_file())
+        self.assertEqual(list(registry), ["t/ship.v2"])
+        self.assertEqual(
+            (
+                registry["t/ship.v2"]["id"],
+                registry["t/ship.v2"]["stream"],
+                desk.conversation_of(registry["t/ship.v2"]),
+            ),
+            ("t/ship.v2", "ship.v2", "s-agent"),
+        )
+        self.assertEqual(
+            self.told, [("/hooks/renamed", {"from": "t/agent", "to": "t/ship.v2"})]
+        )
+        self.assertIn("same agent still running", said)
+        self.assertIn(
+            "its own label for the conversation until the stream next restarts", said
+        )
+
+    def test_a_parked_stream_only_moves_its_entry(self):
+        desk.write_json(desk.registry_file(), {"t/old": self.entry("old", parked=True)})
+
+        said = self.rename("old", "new")
+
+        self.assertEqual(desk.open_sessions(), {})
+        registry = desk.read_json(desk.registry_file())
+        self.assertEqual(list(registry), ["t/new"])
+        self.assertTrue(registry["t/new"]["parked"])
+        self.assertEqual(said.strip(), "t/old is now t/new.")
+        self.assertEqual(
+            self.told, [("/hooks/renamed", {"from": "t/old", "to": "t/new"})]
+        )
+
+    def test_a_taken_bad_or_other_project_name_is_refused(self):
+        registry = {
+            "t/a": self.entry("a", parked=True),
+            "t/b": self.entry("b", parked=True),
+        }
+        desk.write_json(desk.registry_file(), registry)
+        for name in ("b", "Has Space", "other/a", "a"):
+            with self.subTest(name=name), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(desk.main(["rename", "t/a", name]), 1)
+        self.assertEqual(desk.read_json(desk.registry_file()), registry)
+        self.assertEqual(self.told, [])
+
+    def test_desk_not_answering_is_said(self):
+        desk.write_json(desk.registry_file(), {"t/old": self.entry("old", parked=True)})
+        with mock.patch.object(desk, "tell_desk", return_value=False):
+            said = self.rename("old", "new")
+        self.assertIn("keep the old name", said)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# An agent stand-in: shows a question dialog, takes one key, then echoes whatever it is sent.
+FAKE_AGENT = (
+    "printf 'Which size?\\n1. Small\\n2. Large\\nEnter to select\\n'; stty -icanon -echo; "
+    "c=$(dd bs=1 count=1 2>/dev/null); printf '\\033[2J\\033[H'; echo \"picked $c\"; "
+    "stty icanon echo; exec cat"
+)
+
+
+class History(unittest.TestCase):
+    """A stream's segments: Codex and agy pick their own conversation ids, which desk finds afterwards in their
+    records, and a later restore resumes that conversation by id."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        root = Path(self.home.name)
+        self.folder = root / "repo"
+        self.folder.mkdir()
+        patch = mock.patch.dict(
+            os.environ,
+            {
+                "DESK_HOME": str(root / "desk"),
+                "CODEX_HOME": str(root / "codex"),
+                "DESK_AGY_HOME": str(root / "agy"),
+            },
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def rollout(self, conversation, folder, forked=False):
+        day = Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "11" / "28"
+        day.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "id": conversation,
+            "cwd": str(folder),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+        }
+        if forked:
+            meta["forked_from_id"] = "parent"
+        (day / f"rollout-2026-11-28T04-29-37-{conversation}.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": meta}) + "\n"
+        )
+
+    def entry(self, agent, conversation=None):
+        return {
+            "id": "t/a",
+            "project": "t",
+            "stream": "a",
+            "dir": str(self.folder),
+            "parked": True,
+            "history": [desk.segment(agent, conversation)],
+        }
+
+    def test_a_codex_segment_finds_its_own_conversation(self):
+        entry = self.entry("codex")
+        other = {
+            "id": "t/b",
+            "dir": str(self.folder),
+            "history": [desk.segment("codex", "taken")],
+        }
+        registry = {"t/a": entry, "t/b": other}
+        self.rollout("elsewhere", "/somewhere/else")
+        self.rollout("taken", self.folder)
+        self.rollout("sub-agent", self.folder, forked=True)
+        self.rollout("mine", self.folder)
+        desk.write_json(desk.registry_file(), registry)
+
+        self.assertEqual(desk.remember_conversation(registry, entry), "mine")
+        self.assertEqual(
+            desk.conversation_of(desk.read_json(desk.registry_file())["t/a"]), "mine"
+        )
+
+    def test_an_agy_segment_finds_the_conversation_it_started(self):
+        brain = Path(os.environ["DESK_AGY_HOME"]) / "brain"
+        (brain / "claimed").mkdir(parents=True)
+        (brain / "new-one").mkdir()
+        entry = self.entry("agy")
+        registry = {"t/a": entry, "t/b": {"history": [desk.segment("agy", "claimed")]}}
+
+        self.assertEqual(desk.find_conversation(entry, registry), "new-one")
+        entry["history"][-1]["started"] = int(time.time()) + 60
+        self.assertIsNone(desk.find_conversation(entry, registry))
+
+    def test_restore_resumes_codex_by_its_id(self):
+        entry = self.entry("codex", "c-123")
+        desk.write_json(desk.registry_file(), {"t/a": entry})
+        with (
+            mock.patch.object(desk, "open_sessions", return_value={}),
+            mock.patch.object(desk, "start") as start,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            desk.main(["restore", "t/a"])
+        self.assertEqual(start.call_args.kwargs["resume"], True)
+        self.assertEqual(desk.conversation_of(start.call_args.args[0]), "c-123")
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def since(stamp, ended=None, agent="claude", conversation="c"):
+    seg = desk.segment(agent, conversation)
+    seg["started"], seg["ended"] = desk.epoch(stamp), ended and desk.epoch(ended)
+    return seg
+
+
+class Records(unittest.TestCase):
+    """Each harness's own record, read for one segment: user's words, the agent's, commands, files, a question."""
+
+    def found(self, read, name, seg):
+        found = {
+            "title": None,
+            "said": [],
+            "commands": [],
+            "files": [],
+            "question": None,
+            "record": None,
+        }
+        read(FIXTURES / name, seg, found)
+        return found
+
+    def test_claude(self):
+        found = self.found(
+            desk.read_claude, "claude-session.jsonl", since("2026-11-28T01:59:00")
+        )
+        self.assertEqual(
+            [(who, text) for _at, who, text in found["said"]],
+            [
+                ("user", "Create notes.txt with alpha, and keep it short."),
+                ("agent", "I will write notes.txt."),
+                ("agent", "notes.txt is written. One question before I commit."),
+            ],
+        )
+        self.assertEqual(found["commands"], ["git status --short"])
+        self.assertEqual(found["files"], ["/work/repo/notes.txt"])
+        self.assertEqual(found["question"][0]["question"], "Commit notes.txt now?")
+        self.assertEqual(found["title"], "Notes file for the probe")
+
+    def test_codex(self):
+        found = self.found(
+            desk.read_codex, "codex-rollout.jsonl", since("2026-11-28T02:09:00")
+        )
+        self.assertEqual(
+            [(who, text) for _at, who, text in found["said"]],
+            [
+                ("user", "Read the handoff, then add beta to notes.txt."),
+                ("agent", "I'll read the handoff first."),
+                ("agent", "beta is added and src/app.py now sets x to 2."),
+            ],
+        )
+        self.assertEqual(
+            found["commands"], ["printf 'beta\\n' >> notes.txt\ngit status"]
+        )
+        self.assertEqual(found["files"], ["src/app.py"])
+
+    def test_agy(self):
+        found = self.found(
+            desk.read_agy, "agy-transcript.jsonl", since("2026-11-28T02:19:00")
+        )
+        self.assertEqual(
+            [(who, text) for _at, who, text in found["said"]],
+            [
+                ("user", "Append gamma to notes.txt, then run git status."),
+                ("agent", "gamma is appended and docs/plan.md is written."),
+            ],
+        )
+        self.assertEqual(found["commands"], ["echo gamma >> notes.txt && git status"])
+        self.assertEqual(found["files"], ["/work/repo/docs/plan.md"])
+
+    def test_only_the_segment_s_own_stretch_is_read(self):
+        found = self.found(
+            desk.read_claude,
+            "claude-session.jsonl",
+            since("2026-11-28T00:00:00", "2026-11-28T01:30:00"),
+        )
+        self.assertEqual(
+            [text for _at, _who, text in found["said"]],
+            ["An older request, before this stretch"],
+        )
+
+
+class Handoff(unittest.TestCase):
+    """The handoff file: what the new harness has not seen, from each record, with Desk's summary or the reason
+    there is none."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        env = {
+            "HOME": str(root),
+            "DESK_HOME": str(root / "desk"),
+            "CODEX_HOME": str(root / "codex"),
+            "DESK_AGY_HOME": str(root / "agy"),
+        }
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        claude = root / ".claude" / "projects" / "-work-repo"
+        claude.mkdir(parents=True)
+        shutil.copy(FIXTURES / "claude-session.jsonl", claude / "cl-1.jsonl")
+        day = root / "codex" / "sessions" / "2026" / "11" / "28"
+        day.mkdir(parents=True)
+        shutil.copy(
+            FIXTURES / "codex-rollout.jsonl",
+            day / "rollout-2026-11-28T04-10-00-cx-1.jsonl",
+        )
+        logs = root / "agy" / "brain" / "ag-1" / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        shutil.copy(FIXTURES / "agy-transcript.jsonl", logs / "transcript_full.jsonl")
+        db = sqlite3.connect(root / "agy" / "conversation_summaries.db")
+        db.execute(
+            "create table conversation_summaries (conversation_id text, title text)"
+        )
+        db.execute("insert into conversation_summaries values ('ag-1', 'Append Gamma')")
+        db.commit()
+        db.close()
+        self.repo = root / "repo"
+        (self.repo / ".planning" / "p").mkdir(parents=True)
+        (self.repo / ".planning" / "p" / "task_plan.md").write_text(
+            "# Plan\n\n## Next Step\nAdd delta.\n"
+        )
+        subprocess.run(
+            ["git", "init", "-q", str(self.repo)], capture_output=True, check=True
+        )
+        (self.repo / "notes.txt").write_text("alpha\nbeta\n")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "add", "notes.txt"],
+            capture_output=True,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.repo),
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "Add notes",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        (self.repo / "notes.txt").write_text("alpha\nbeta\ngamma\n")
+        self.entry = {
+            "id": "t/a",
+            "project": "t",
+            "stream": "a",
+            "dir": str(self.repo),
+            "history": [
+                since("2026-11-28T01:59:00", "2026-11-28T02:05:00", "claude", "cl-1"),
+                since("2026-11-28T02:09:00", "2026-11-28T02:15:00", "codex", "cx-1"),
+                since("2026-11-28T02:19:00", None, "agy", "ag-1"),
+            ],
+        }
+
+    def test_a_harness_sees_what_happened_since_it_left_or_everything(self):
+        agents = lambda to: [
+            seg["agent"] for seg in desk.handoff_segments(self.entry, to)
+        ]
+        self.assertEqual(agents("claude"), ["codex", "agy"])
+        self.assertEqual(agents("codex"), ["agy"])
+        self.entry["history"] = self.entry["history"][:1]
+        self.assertEqual(agents("agy"), ["claude"])
+
+    def test_the_file_holds_the_note_summary_desk_items_digest_and_transcripts(self):
+        reply = {
+            "summary": "Where things stand: notes has three lines.",
+            "error": None,
+            "desk": "- User is to do: Give a login",
+        }
+        with mock.patch.object(desk, "ask_desk", return_value=reply) as asked:
+            path = desk.write_handoff(self.entry, "claude", "Mind the rounding")
+        text = path.read_text()
+
+        self.assertEqual(
+            path.parent, Path(os.environ["DESK_HOME"]) / "handoffs" / "t" / "a"
+        )
+        self.assertRegex(path.name, r"^\d{8}-\d{6}-agy-to-claude\.md$")
+        for expected in [
+            "## User's note\n\nMind the rounding",
+            "Where things stand: notes has three lines.",
+            "- User is to do: Give a login",
+            "Read the handoff, then add beta to notes.txt.",
+            "Append gamma to notes.txt, then run git status.",
+            "gamma is appended and docs/plan.md is written.",
+            "- src/app.py",
+            "- /work/repo/docs/plan.md",
+            "- `echo gamma >> notes.txt && git status`",
+            "Title: Append Gamma",
+            "Branch: ",
+            " M notes.txt",
+            "Add notes",
+            "Next step in ",
+            "Add delta.",
+            "rollout-2026-11-28T04-10-00-cx-1.jsonl",
+            "transcript_full.jsonl",
+        ]:
+            self.assertIn(expected, text)
+        self.assertNotIn(
+            "Create notes.txt with alpha",
+            text,
+            "Claude's own stretch is not handed back to it",
+        )
+        self.assertEqual(asked.call_args.args[0], "/hooks/handoff")
+        self.assertIn("Append gamma", asked.call_args.args[1]["digest"])
+
+    def test_desk_s_own_first_prompt_is_not_listed_as_user_s(self):
+        seg = since("2026-11-28T02:09:00", None, "codex", "cx-1")
+        prompt = desk.FIRST_PROMPT.format(stream="t/a", source="claude", path="/h.md")
+        found = {
+            "title": None,
+            "said": [
+                ("2026-11-28T02:10:00Z", "user", prompt),
+                ("2026-11-28T02:11:00Z", "user", "Also bump the version."),
+            ],
+            "commands": [],
+            "files": [],
+            "question": None,
+            "record": None,
+        }
+        text = desk.digest(self.entry, [(seg, found)])
+        self.assertIn("Also bump the version.", text)
+        self.assertNotIn("You are taking over", text)
+
+    def test_without_desk_or_a_summary_the_file_says_so_and_is_still_written(self):
+        with mock.patch.object(desk, "ask_desk", return_value=None):
+            down = desk.write_handoff(self.entry, "codex", None).read_text()
+        self.assertIn(
+            "No summary: Desk could not be reached. The digest below is complete.", down
+        )
+        self.assertIn(
+            "its directives, errands and questions for this stream are not listed", down
+        )
+        self.assertIn("Append gamma to notes.txt", down)
+
+        failed = {
+            "summary": None,
+            "error": "DeepSeek did not answer within 90 seconds",
+            "desk": "Nothing.",
+        }
+        with mock.patch.object(desk, "ask_desk", return_value=failed):
+            text = desk.write_handoff(self.entry, "codex", None).read_text()
+        self.assertIn(
+            "No summary: DeepSeek did not answer within 90 seconds. The digest below is complete.",
+            text,
+        )
+
+
+class Switch(unittest.TestCase):
+    """desk switch, with tmux and the agents stood in for: the history, the handoff, park and start."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patch = mock.patch.dict(os.environ, {"DESK_HOME": self.tmp.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.calls = []
+        self.state = "idle"
+        self.handoff = Path(self.tmp.name) / "handoff.md"
+        stubs = {
+            "open_sessions": lambda: {
+                "t_a": {"pane": "%7", "attached": False, "command": "node"}
+            },
+            "state_of": lambda entry, sessions, agents: (self.state, ""),
+            "claude_agents": dict,
+            "write_handoff": lambda entry, to, note: self.handoff,
+            "start": lambda entry, resume, extra=None, prompt=None: self.calls.append(
+                ("start", desk.harness_of(entry), resume, prompt, extra)
+            ),
+            "tmux": lambda *args, check=True: (
+                self.calls.append(("tmux", *args)) or mock.Mock(stdout="")
+            ),
+            "remember_conversation": lambda registry, entry, wait=0: (
+                desk.conversation_of(entry) or "found-id"
+            ),
+            "has_conversation": lambda conversation: True,
+            "accept_trust": lambda pane, seconds: False,
+        }
+        for name, stub in stubs.items():
+            patcher = mock.patch.object(desk, name, stub)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        mock.patch.object(desk.time, "sleep", lambda seconds: None).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def registry(self, *segments, parked=False):
+        entry = {
+            "id": "t_a",
+            "project": "t",
+            "stream": "a",
+            "dir": self.tmp.name,
+            "parked": parked,
+            "history": [
+                desk.segment(agent, conversation) for agent, conversation in segments
+            ],
+        }
+        desk.write_json(desk.registry_file(), {"t_a": entry})
+
+    def switch(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = desk.main(["switch", "t_a", *args])
+        return code, out.getvalue()
+
+    def test_claude_to_codex_starts_codex_on_the_handoff(self):
+        self.registry(("claude", "cl-1"))
+        code, said = self.switch("--to", "codex", "--note", "Mind the rounding")
+
+        self.assertEqual(code, 0)
+        history = desk.read_json(desk.registry_file())["t_a"]["history"]
+        self.assertEqual([seg["agent"] for seg in history], ["claude", "codex"])
+        self.assertIsNotNone(history[0]["ended"])
+        self.assertEqual(history[1]["handoff"], str(self.handoff))
+        self.assertIn(("tmux", "kill-session", "-t", "=t_a"), self.calls)
+        start = next(call for call in self.calls if call[0] == "start")
+        self.assertEqual(start[1:3], ("codex", False))
+        self.assertIn(f"Read the handoff file {self.handoff} first", start[3])
+        self.assertIn("Carry on from the next steps", start[3])
+        self.assertNotIn("'", start[3])
+        self.assertIsNone(start[4])
+        self.assertNotIn("reading", history[1])
+        self.assertIn("in a new conversation", said)
+        self.assertIn("no Claude hooks", said)
+
+    def test_a_parked_stream_only_reads_in_the_new_harness_and_waits(self):
+        self.registry(("claude", "cl-1"), parked=True)
+        code, said = self.switch("--to", "agy")
+
+        self.assertEqual(code, 0)
+        history = desk.read_json(desk.registry_file())["t_a"]["history"]
+        self.assertTrue(history[1]["reading"])
+        start = next(call for call in self.calls if call[0] == "start")
+        self.assertEqual(start[4], ["--mode", "plan"])
+        self.assertIn(f"Read the handoff file {self.handoff} first", start[3])
+        self.assertIn("do not carry on with the work yet", start[3])
+        self.assertIn("Change nothing", start[3])
+        self.assertNotIn("'", start[3])
+        self.assertTrue(start[3].startswith(desk.FIRST_PROMPT[:30]))
+        self.assertIn("desk parks it again once it has replied", said)
+
+    def test_either_way_can_be_chosen_over_the_default(self):
+        self.registry(("claude", "cl-1"), parked=True)
+        self.switch("--to", "agy", "--carry-on")
+        history = desk.read_json(desk.registry_file())["t_a"]["history"]
+        self.assertNotIn("reading", history[-1])
+        self.assertIsNone(self.calls[-1][4])
+
+        self.registry(("claude", "cl-1"))
+        self.switch("--to", "codex", "--wait")
+        history = desk.read_json(desk.registry_file())["t_a"]["history"]
+        self.assertTrue(history[-1]["reading"])
+        self.assertEqual(self.calls[-1][4], desk.READ_ONLY["codex"])
+        with self.assertRaises(SystemExit):
+            self.switch("--to", "agy", "--wait", "--carry-on")
+
+    def test_back_to_claude_resumes_its_own_conversation(self):
+        self.registry(("claude", "cl-1"), ("codex", "cx-1"))
+        code, said = self.switch("--to", "claude")
+
+        self.assertEqual(code, 0)
+        history = desk.read_json(desk.registry_file())["t_a"]["history"]
+        self.assertEqual(
+            [(seg["agent"], seg["conversation"]) for seg in history],
+            [("claude", "cl-1"), ("codex", "cx-1"), ("claude", "cl-1")],
+        )
+        start = next(call for call in self.calls if call[0] == "start")
+        self.assertEqual(start[1:3], ("claude", True))
+        self.assertIn("back in its own claude conversation", said)
+        self.assertNotIn("no Claude hooks", said)
+
+    def test_a_busy_agent_is_refused_unless_now_interrupts_it(self):
+        self.registry(("claude", "cl-1"))
+        self.state = "busy"
+        code, said = self.switch("--to", "agy")
+        self.assertEqual(code, 1)
+        self.assertIn("add --now to interrupt it", said)
+        self.assertEqual(self.calls, [])
+
+        code, _said = self.switch("--to", "agy", "--now")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls[0], ("tmux", "send-keys", "-t", "%7", "Escape"))
+
+    def test_the_same_harness_or_one_that_cannot_switch_is_refused(self):
+        self.registry(("codex", "cx-1"))
+        self.assertEqual(self.switch("--to", "codex")[0], 1)
+        self.registry(("opencode", None))
+        code, said = self.switch("--to", "claude")
+        self.assertEqual(code, 1)
+        self.assertIn("streams switch between claude, codex, agy", said)
+
+    def trust(self, screens):
+        screens, sent = iter(screens), []
+
+        def tmux(*args, check=True):
+            if args[0] == "capture-pane":
+                return mock.Mock(stdout=next(screens))
+            sent.append(args[-1])
+            return mock.Mock(stdout="")
+
+        # setUp stands in for accept_trust; these tests check the real one, kept before that.
+        with mock.patch.object(desk, "tmux", tmux):
+            answered = Switch.real_accept_trust("%7", 5)
+        return answered, sent
+
+    def test_codex_and_agy_trust_questions_are_answered_with_enter(self):
+        codex = "Trust this folder? Codex can read...\n\u203a 1. Trust and continue\n  2. Back to Agent Command Center"
+        self.assertEqual(self.trust(["starting", codex]), (True, ["Enter"]))
+        agy = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit"
+        self.assertEqual(self.trust([agy]), (True, ["Enter"]))
+
+    def test_claude_s_trust_question_moves_to_yes_first(self):
+        asked = "Quick safety check: Is this a project you created or one you trust?\n"
+        on_no = asked + " \u276f No, exit\n   Yes, I trust this folder\n"
+        on_yes = asked + "   No, exit\n \u276f Yes, I trust this folder\n"
+        self.assertEqual(self.trust([on_no, on_yes]), (True, ["Down", "Enter"]))
+
+
+Switch.real_accept_trust = staticmethod(desk.accept_trust)
+
+
+class ParkWhenRead(unittest.TestCase):
+    """A paused stream switched to another harness is parked again once the new agent has read and replied."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.open = {"t_a": {"pane": "%7", "attached": False, "command": "agy"}}
+        self.state, self.conversation, self.stopped = "idle", "agy-1", []
+        self.said = [("2026-12-04T10:00:00Z", "user", desk.READ_PROMPT[:60])]
+        stubs = {
+            "open_sessions": lambda: dict(self.open),
+            "claude_agents": dict,
+            "state_of": lambda entry, sessions, agents: (
+                ("parked", "") if entry.get("parked") else (self.state, "")
+            ),
+            "remember_conversation": lambda registry, entry, wait=0: self.conversation,
+            "happened": lambda seg: {"said": self.said},
+            "stop_agent": lambda entry: (
+                self.stopped.append(entry["id"]) or self.open.pop(entry["id"], None)
+            ),
+            "hand_back": lambda sessions: None,
+            "follow_clears": lambda registry, sessions, agents: [],
+            "transcript_of": lambda session_id: None,
+            "limit_hit": lambda entry: None,
+        }
+        patches = [mock.patch.dict(os.environ, {"DESK_HOME": self.tmp.name})]
+        patches += [mock.patch.object(desk, name, stub) for name, stub in stubs.items()]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        seg = desk.segment("agy", "agy-1") | {"reading": True}
+        entry = {
+            "id": "t_a",
+            "project": "t",
+            "stream": "a",
+            "dir": self.tmp.name,
+            "parked": False,
+            "history": [desk.segment("claude", "cl-1"), seg],
+        }
+        desk.write_json(desk.registry_file(), {"t_a": entry})
+
+    def listed(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            desk.main(["ls", "--json"])
+        entry = desk.read_json(desk.registry_file())["t_a"]
+        return json.loads(out.getvalue())[0]["state"], desk.current(entry)
+
+    def test_once_it_has_replied_and_stopped_it_is_parked_again(self):
+        self.said.append(("2026-12-04T10:01:00Z", "agent", "Where it stands: ..."))
+        state, seg = self.listed()
+        self.assertEqual(state, "parked")
+        self.assertEqual(self.stopped, ["t_a"])
+        self.assertNotIn("reading", seg)
+        self.assertTrue(desk.read_json(desk.registry_file())["t_a"]["parked"])
+
+    def test_it_is_left_alone_while_it_reads_or_before_it_has_said_anything(self):
+        self.state = "busy"
+        self.said.append(("2026-12-04T10:01:00Z", "agent", "Reading the handoff"))
+        self.assertEqual(self.listed()[0], "busy")
+        self.state, self.said = "idle", self.said[:1]
+        state, seg = self.listed()
+        self.assertEqual((state, self.stopped), ("idle", []))
+        self.assertTrue(seg["reading"])
+
+    def test_without_its_conversation_id_it_waits_since_a_restore_could_not_reopen_it(
+        self,
+    ):
+        self.conversation = None
+        self.said.append(("2026-12-04T10:01:00Z", "agent", "Where it stands: ..."))
+        state, seg = self.listed()
+        self.assertEqual((state, self.stopped), ("idle", []))
+        self.assertTrue(seg["reading"])
+
+    def test_once_he_has_written_to_it_it_is_his_and_stays_open(self):
+        self.said += [
+            ("2026-12-04T10:01:00Z", "agent", "Where it stands: ..."),
+            ("2026-12-04T10:02:00Z", "user", "Go ahead with the next step"),
+            ("2026-12-04T10:03:00Z", "agent", "Done."),
+        ]
+        state, seg = self.listed()
+        self.assertEqual((state, self.stopped), ("idle", []))
+        self.assertNotIn("reading", seg)
+
+    def test_parking_or_restoring_it_by_hand_ends_the_wait(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            desk.main(["park", "t_a"])
+        entry = desk.read_json(desk.registry_file())["t_a"]
+        self.assertNotIn("reading", desk.current(entry))
+
+
+class LimitHit(unittest.TestCase):
+    """A stream whose last turn stopped because its plan ran out, read from the harness's own record."""
+
+    def record(self, rows):
+        path = Path(self.tmp.name) / "record.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return path
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def hit(self, agent, rows):
+        entry = {"history": [desk.segment(agent, "x")]}
+        with mock.patch.object(desk, "record_of", return_value=self.record(rows)):
+            return desk.limit_hit(entry)
+
+    def test_claude_s_rate_limit_error_until_he_types_again(self):
+        stopped = {
+            "type": "assistant",
+            "error": "rate_limit",
+            "isApiErrorMessage": True,
+            "message": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You've hit your session limit · resets 2:40pm",
+                    }
+                ]
+            },
+        }
+        working = {
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "Done."}]},
+        }
+        typed = {"type": "user", "message": {"content": "carry on"}}
+        self.assertEqual(
+            self.hit("claude", [working, stopped]),
+            "You've hit your session limit · resets 2:40pm",
+        )
+        self.assertIsNone(self.hit("claude", [stopped, typed]))
+        self.assertIsNone(self.hit("claude", [stopped, typed, working]))
+
+    def test_codex_s_usage_limit_ends_its_last_turn(self):
+        def turn(error=None):
+            payload = {"type": "task_complete"} | ({"error": error} if error else {})
+            return {"type": "event_msg", "payload": payload}
+
+        limit = {
+            "message": "You've hit your usage limit. Try again at 8:03 PM.",
+            "codex_error_info": "usage_limit_exceeded",
+        }
+        self.assertEqual(self.hit("codex", [turn(), turn(limit)]), limit["message"])
+        self.assertIsNone(self.hit("codex", [turn(limit), turn()]))
+        self.assertIsNone(
+            self.hit("codex", [turn({"message": "boom", "codex_error_info": "other"})])
+        )
+
+    def test_a_stop_from_long_ago_is_not_news(self):
+        old = {
+            "type": "assistant",
+            "error": "rate_limit",
+            "timestamp": "2026-10-29T11:34:14.278Z",
+            "message": {
+                "content": [{"type": "text", "text": "You've hit your session limit"}]
+            },
+        }
+        self.assertIsNone(self.hit("claude", [old]))
+        fresh = old | {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        }
+        self.assertEqual(self.hit("claude", [fresh]), "You've hit your session limit")
+
+    def test_another_api_error_falls_back_to_what_the_screen_says(self):
+        other = {
+            "type": "assistant",
+            "error": "unknown",
+            "isApiErrorMessage": True,
+            "message": {"content": [{"type": "text", "text": "API Error"}]},
+        }
+        limit = "You've hit your session limit · resets 2:40pm"
+        with mock.patch.object(desk, "limit_on_screen", return_value=limit):
+            self.assertEqual(self.hit("claude", [other]), limit)
+        with mock.patch.object(desk, "limit_on_screen", return_value=None):
+            self.assertIsNone(self.hit("claude", [other]))
+
+    def test_the_screen_text_is_read_from_the_agent_s_pane(self):
+        screen = (
+            "...\n  ⎿  You've hit your session limit · resets 2:40pm (Africa/Cairo)\n❯ "
+        )
+        with (
+            mock.patch.object(
+                desk, "open_sessions", return_value={"t_a": {"pane": "%3"}}
+            ),
+            mock.patch.object(desk, "tmux", return_value=mock.Mock(stdout=screen)),
+        ):
+            self.assertEqual(
+                desk.limit_on_screen({"id": "t_a"}),
+                "You've hit your session limit · resets 2:40pm (Africa/Cairo)",
+            )
+
+    def test_agy_is_left_to_its_plan_s_usage(self):
+        self.assertIsNone(self.hit("agy", [{"type": "USER_INPUT"}]))
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class AnyPane(unittest.TestCase):
+    """Any Claude in any tmux pane can be steered, found from its process: pid -> tty -> the pane on that tty, in
+    any session on the server. A Claude outside tmux can be watched only. Runs a private tmux server."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.told = []
+        patches = [
+            mock.patch.dict(
+                os.environ,
+                {
+                    "DESK_TMUX_SOCKET": f"desk-anypane-{os.getpid()}",
+                    "DESK_HOME": self.home.name,
+                    "SHELL": "/bin/bash",
+                },
+            ),
+            mock.patch.object(
+                desk,
+                "tell_desk",
+                lambda path, body: self.told.append((path, body)) or True,
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(lambda: desk.tmux("kill-server", check=False))
+        desk.write_json(desk.registry_file(), {})
+        # A Claude someone started in a plain tmux session (Claude Squad, Agent of Empires, by hand...).
+        desk.tmux(
+            "new-session",
+            "-d",
+            "-s",
+            "squad_work",
+            "-x",
+            "120",
+            "-y",
+            "30",
+            "sh",
+            "-c",
+            FAKE_AGENT,
+        )
+        self.pane = desk.tmux(
+            "display-message", "-p", "-t", "=squad_work:", "#{pane_id}"
+        ).stdout.strip()
+        self.pid = int(
+            desk.tmux("display-message", "-p", "-t", self.pane, "#{pane_pid}").stdout
+        )
+        self.until(lambda: "Enter to select" in self.screen())
+        self.bare = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL)
+        self.addCleanup(self.bare.kill)
+        agents = {
+            "0a1b2c3d-squad": {
+                "pid": self.pid,
+                "kind": "interactive",
+                "status": "waiting",
+                "name": "squad work",
+            },
+            "9f8e7d6c-tab": {
+                "pid": self.bare.pid,
+                "kind": "interactive",
+                "status": "idle",
+                "name": "a tab",
+            },
+        }
+        patch = mock.patch.object(desk, "claude_agents", lambda: agents)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def screen(self):
+        return desk.tmux("capture-pane", "-p", "-t", self.pane, check=False).stdout
+
+    def until(self, ready, seconds=5):
+        deadline = time.monotonic() + seconds
+        while not ready():
+            if time.monotonic() > deadline:
+                self.fail(f"timed out; the pane shows:\n{self.screen()}")
+            time.sleep(0.1)
+
+    def run_desk(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = desk.main(list(args))
+        return code, out.getvalue()
+
+    def test_a_claude_s_pane_is_found_from_its_process(self):
+        self.assertEqual(desk.pane_of_pid(self.pid), self.pane)
+        self.assertIsNone(desk.pane_of_pid(self.bare.pid))
+        self.assertIsNone(desk.pane_of_pid(None))
+        self.assertEqual(desk.reach("0a1b2c3d-squad"), ("0a1b2c3d-squad", self.pane))
+        self.assertEqual(desk.reach("0a1b2c3d"), ("0a1b2c3d-squad", self.pane))
+        self.assertEqual(desk.reach("squad work"), ("0a1b2c3d-squad", self.pane))
+
+    def test_the_pane_is_found_where_a_process_s_open_files_cannot_be_read(self):
+        """Desk's own service may not read /proc/<pid>/fd of what he started in his terminal."""
+
+        def refused(path, *args, **kwargs):
+            raise PermissionError(13, "Permission denied", path)
+
+        with mock.patch.object(os, "readlink", refused):
+            self.assertEqual(desk.pane_of_pid(self.pid), self.pane)
+
+    def test_a_claude_outside_tmux_is_watch_only(self):
+        code, said = self.run_desk("send", "9f8e7d6c-tab", "hello")
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "a tab runs outside tmux: Desk can watch it but cannot type into it", said
+        )
+        self.assertEqual(
+            self.run_desk("send", "nobody", "x")[1].strip(),
+            "desk: no stream or Claude session 'nobody'",
+        )
+
+    def test_answer_capture_and_mark_reach_it(self):
+        self.assertIn("Which size?", self.run_desk("capture", "0a1b2c3d-squad")[1])
+        plan = json.dumps(
+            [
+                {
+                    "question": "Which size?",
+                    "options": 2,
+                    "picks": [2],
+                    "multi": False,
+                    "text": None,
+                }
+            ]
+        )
+        code, said = self.run_desk("answer", "0a1b2c3d-squad", plan)
+        self.assertEqual((code, said.strip()), (0, "answered 0a1b2c3d-squad"))
+        self.until(lambda: "picked 2" in self.screen())
+
+        self.run_desk("mark", "0a1b2c3d-squad=needs you")
+        self.assertEqual(
+            desk.tmux(
+                "show-options", "-v", "-t", "=squad_work:", "@desk"
+            ).stdout.strip(),
+            "needs you",
+        )
+
+    def test_send_types_into_it_and_interrupt_presses_escape_first(self):
+        self.run_desk(
+            "answer",
+            "0a1b2c3d-squad",
+            json.dumps(
+                [
+                    {
+                        "question": "Which size?",
+                        "options": 2,
+                        "picks": [1],
+                        "multi": False,
+                        "text": None,
+                    }
+                ]
+            ),
+        )
+        self.until(lambda: "picked 1" in self.screen())
+        code, said = self.run_desk("send", "squad work", "carry on")
+        self.assertEqual((code, said.strip()), (0, "sent to 0a1b2c3d-squad"))
+        self.until(lambda: "carry on" in self.screen())
+
+    def test_switching_to_its_session_tells_desk_its_session_id(self):
+        self.run_desk("seen", "squad_work")
+        self.assertEqual(self.told, [("/hooks/seen", {"stream": "0a1b2c3d-squad"})])
+
+    def test_ls_says_which_terminal_tabs_can_be_steered(self):
+        with (
+            mock.patch.object(desk, "is_alive", lambda row: True),
+            mock.patch.object(desk, "transcript_of", lambda s: None),
+        ):
+            rows = {
+                row["id"]: row
+                for row in json.loads(self.run_desk("ls", "--json", "--all")[1])
+            }
+        self.assertEqual(rows["0a1b2c3d-squad"]["pane"], self.pane)
+        self.assertIsNone(rows["9f8e7d6c-tab"]["pane"])
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class Cleared(unittest.TestCase):
+    """/clear in a stream's Claude starts a conversation with a new id in the same pane: the stream carries on
+    with it, instead of losing its agent to a 'session outside desk' that desk move would stop."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        patches = [
+            mock.patch.dict(
+                os.environ,
+                {
+                    "DESK_TMUX_SOCKET": f"desk-cleared-{os.getpid()}",
+                    "DESK_HOME": self.home.name,
+                    "SHELL": "/bin/bash",
+                },
+            ),
+            mock.patch.object(
+                desk, "agent_command", return_value=["sh", "-c", FAKE_AGENT]
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(lambda: desk.tmux("kill-server", check=False))
+        self.entry = {
+            "id": "shop/work",
+            "project": "shop",
+            "stream": "work",
+            "dir": self.home.name,
+            "history": [desk.segment("claude", "old-conv")],
+            "parked": False,
+        }
+        self.entry["history"][0]["started"] = desk.epoch("2026-12-01T10:00:00Z")
+        desk.write_json(desk.config_file(), {"shop": self.home.name})
+        desk.write_json(desk.registry_file(), {"shop/work": self.entry})
+        desk.start(self.entry, resume=False)
+        deadline = time.monotonic() + 5
+        # The agent is in front once the shell that starts it has handed over.
+        while desk.open_sessions()["shop/work"]["command"] == "bash":
+            self.assertLess(time.monotonic(), deadline, "the agent never started")
+            time.sleep(0.05)
+        pane = desk.open_sessions()["shop/work"]["pane"]
+        pid = int(desk.tmux("display-message", "-p", "-t", pane, "#{pane_pid}").stdout)
+        transcript = Path(self.home.name) / "new-conv.jsonl"
+        transcript.write_text(
+            '{"type":"custom-title"}\n'
+            '{"type":"user","timestamp":"2026-12-01T16:55:11.058Z","message":{"content":"/clear"}}\n'
+        )
+        agents = {
+            "new-conv": {"pid": pid, "kind": "interactive", "status": "busy"},
+            # Claude in a terminal tab of its own stays outside desk.
+            "a-tab": {"pid": os.getpid(), "kind": "interactive", "status": "idle"},
+        }
+        for patch in [
+            mock.patch.object(desk, "claude_agents", lambda: agents),
+            mock.patch.object(
+                desk,
+                "transcript_of",
+                lambda s: str(transcript) if s == "new-conv" else None,
+            ),
+            mock.patch.object(desk, "panes_by_tty", self.panes_with_tab),
+        ]:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    @staticmethod
+    def panes_with_tab():
+        listed = desk.tmux(
+            "list-panes", "-a", "-F", "#{pane_tty}\t#{pane_id}\t#{session_name}"
+        ).stdout
+        return {
+            tty: (pane, session)
+            for tty, pane, session in (line.split("\t") for line in listed.splitlines())
+        }
+
+    def run_desk(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = desk.main(list(argv))
+        return code, out.getvalue()
+
+    def test_the_stream_carries_on_with_the_new_conversation(self):
+        code, said = self.run_desk("ls", "--json", "--all")
+        self.assertEqual(code, 0, said)
+        rows = {row["id"]: row for row in json.loads(said)}
+
+        self.assertEqual(rows["shop/work"]["session_id"], "new-conv")
+        self.assertEqual(rows["shop/work"]["state"], "busy")
+        self.assertNotIn("new-conv", rows)
+        self.assertIn("a-tab", rows)
+
+        old, new = desk.read_json(desk.registry_file())["shop/work"]["history"]
+        cleared_at = desk.epoch("2026-12-01T16:55:11Z")
+        self.assertEqual((old["conversation"], old["ended"]), ("old-conv", cleared_at))
+        self.assertEqual(
+            (new["agent"], new["conversation"], new["started"], new["ended"]),
+            ("claude", "new-conv", cleared_at, None),
+        )
+
+        # Listed again, nothing more moves.
+        self.run_desk("ls", "--json")
+        self.assertEqual(
+            len(desk.read_json(desk.registry_file())["shop/work"]["history"]), 2
+        )
+
+    def test_move_refuses_a_stream_s_own_claude_after_a_clear(self):
+        code, said = self.run_desk("move", "new-conv", "shop", "build")
+        self.assertEqual(code, 1)
+        self.assertIn("shop/work is a desk stream", said)
+        self.assertIn("shop/work", desk.open_sessions())
+        self.assertNotIn("shop/build", desk.read_json(desk.registry_file()))
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class Runners(unittest.TestCase):
+    """A stream runs under desk's own tmux runner, or under Agent of Empires (`--runner aoe`, or a project's
+    default). The runner starts, parks, restores and attaches; desk reaches the agent through its pane either way.
+    Runs a private tmux server and a stand-in aoe."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.folder = Path(self.home.name) / "repo"
+        self.folder.mkdir()
+        self.log = Path(self.home.name) / "aoe.log"
+        patches = [
+            mock.patch.dict(
+                os.environ,
+                {
+                    "DESK_TMUX_SOCKET": f"desk-runners-{os.getpid()}",
+                    "DESK_HOME": self.home.name,
+                    "DESK_AOE": str(FIXTURES / "fake-aoe"),
+                    "FAKE_AOE_LOG": str(self.log),
+                    "SHELL": "/bin/bash",
+                },
+            ),
+            mock.patch.object(desk, "agent_command", return_value=["sh", "-c", "cat"]),
+            mock.patch.object(desk, "claude_agents", dict),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(lambda: desk.tmux("kill-server", check=False))
+        desk.write_json(desk.config_file(), {"t": str(self.folder)})
+
+    def run_desk(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = desk.main(list(args))
+        return code, out.getvalue()
+
+    def aoe_calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_desk_s_own_runner_is_the_default(self):
+        self.assertEqual(self.run_desk("new", "t", "a")[0], 0)
+        entry = desk.read_json(desk.registry_file())["t/a"]
+        self.assertEqual(desk.runner_of(entry), "tmux")
+        self.assertIn("t/a", desk.open_sessions())
+        self.assertEqual(self.aoe_calls(), [])
+
+    def test_an_aoe_stream_is_started_parked_and_restored_by_aoe(self):
+        code, said = self.run_desk(
+            "new", "t", "a", "--runner", "aoe", "--", "--model", "claude-haiku-5-5"
+        )
+        self.assertEqual(code, 0, said)
+        entry = desk.read_json(desk.registry_file())["t/a"]
+        self.assertEqual((entry["runner"], entry["aoe"]), ("aoe", "1a2b3c4d5e6f7a8b"))
+        self.assertEqual(desk.conversation_of(entry), "claude-conv-1")
+        self.assertEqual(
+            self.aoe_calls()[0],
+            f"add {self.folder} -t t-a -c claude --launch --extra-args --model claude-haiku-5-5",
+        )
+        self.assertEqual(desk.session_name(entry), "aoe_t-a_1a2b3c4d")
+        self.assertEqual(desk.state_of(entry, desk.open_sessions(), {})[0], "open")
+
+        self.run_desk("park", "t/a")
+        self.assertIn("session stop 1a2b3c4d5e6f7a8b", self.aoe_calls())
+        entry = desk.read_json(desk.registry_file())["t/a"]
+        self.assertEqual(desk.state_of(entry, desk.open_sessions(), {})[0], "parked")
+
+        self.run_desk("restore", "t/a")
+        self.assertIn("session start 1a2b3c4d5e6f7a8b", self.aoe_calls())
+        self.assertIn("aoe_t-a_1a2b3c4d", desk.open_sessions())
+
+    def test_a_project_can_default_to_aoe_and_a_stream_can_still_choose(self):
+        self.run_desk("project", "t", "--runner", "aoe")
+        self.run_desk("new", "t", "a")
+        self.run_desk("new", "t", "b", "--runner", "tmux")
+        registry = desk.read_json(desk.registry_file())
+        self.assertEqual(
+            (desk.runner_of(registry["t/a"]), desk.runner_of(registry["t/b"])),
+            ("aoe", "tmux"),
+        )
+        self.assertEqual(
+            desk.read_json(desk.config_file()),
+            {"t": str(self.folder)},
+            "the folder list keeps its shape",
+        )
+
+    def test_an_aoe_stream_is_reached_through_its_pane_and_marked_on_its_session(self):
+        self.run_desk("new", "t", "a", "--runner", "aoe")
+        self.assertEqual(self.run_desk("send", "t/a", "hello"), (0, "sent to t/a\n"))
+        self.assertIn("hello", self.run_desk("capture", "t/a")[1])
+        self.run_desk("mark", "t/a=working")
+        self.assertEqual(
+            desk.tmux(
+                "show-options", "-v", "-t", "=aoe_t-a_1a2b3c4d:", "@desk"
+            ).stdout.strip(),
+            "working",
+        )
+
+    def test_an_aoe_pane_that_shows_a_shell_still_has_its_agent(self):
+        # AoE runs Claude under a shell, so tmux reports the shell as the pane's command.
+        self.run_desk("new", "t", "a", "--runner", "aoe")
+        entry = desk.read_json(desk.registry_file())["t/a"]
+        with mock.patch.object(desk, "agent_exited", return_value=True):
+            self.assertEqual(desk.state_of(entry, desk.open_sessions(), {})[0], "open")
+
+    def test_switching_harness_is_not_offered_for_aoe_streams_yet(self):
+        self.run_desk("new", "t", "a", "--runner", "aoe")
+        code, said = self.run_desk("switch", "t/a", "--to", "codex")
+        self.assertEqual(code, 1)
+        self.assertIn("runs under Agent of Empires", said)
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class SplitWindow(unittest.TestCase):
+    """A stream's window split with a shell beside the agent, the shell pane active: Desk still reaches
+    the agent. Runs a private tmux server (DESK_TMUX_SOCKET)."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        patches = [
+            mock.patch.dict(
+                os.environ,
+                {
+                    "DESK_TMUX_SOCKET": f"desk-test-{os.getpid()}",
+                    "DESK_HOME": self.home.name,
+                    "SHELL": "/bin/bash",
+                },
+            ),
+            mock.patch.object(
+                desk, "agent_command", return_value=["sh", "-c", FAKE_AGENT]
+            ),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(self.home.cleanup)
+        self.addCleanup(lambda: desk.tmux("kill-server", check=False))
+        self.entry = {
+            "id": "t/agent",
+            "project": "t",
+            "stream": "agent",
+            "dir": self.home.name,
+            "history": [desk.segment("claude", "s1")],
+        }
+        desk.write_json(desk.registry_file(), {"t/agent": self.entry})
+        desk.start(self.entry, resume=False)
+        self.until(lambda: "Enter to select" in self.screen(self.agent()))
+        desk.tmux("split-window", "-t", "=t/agent:", "-c", self.home.name, "bash")
+        self.shell = desk.tmux(
+            "display-message", "-p", "-t", "=t/agent:", "#{pane_id}"
+        ).stdout.strip()
+        self.assertNotEqual(
+            self.shell, self.agent(), "the shell pane is the active one"
+        )
+
+    def agent(self):
+        return desk.open_sessions()["t/agent"]["pane"]
+
+    def screen(self, pane):
+        return desk.tmux("capture-pane", "-p", "-t", pane, check=False).stdout
+
+    def until(self, ready, seconds=5):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if ready():
+                return
+            time.sleep(0.1)
+        self.fail("timed out")
+
+    def run_desk(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(desk.main(list(argv)), 0)
+        return out.getvalue()
+
+    def test_send_answer_capture_and_state_reach_the_agent_not_the_active_shell(self):
+        self.assertEqual(
+            desk.state_of(self.entry, desk.open_sessions(), {}), ("open", "")
+        )
+
+        plan = json.dumps([{"question": "Which size?", "options": 2, "picks": [2]}])
+        self.run_desk("answer", "t/agent", plan)
+        self.until(lambda: "picked 2" in self.screen(self.agent()))
+
+        self.run_desk("send", "t/agent", "hello", "agent")
+        self.until(lambda: "hello agent" in self.screen(self.agent()))
+        self.run_desk("send", "t/agent", "again", "--interrupt")
+        self.until(lambda: "again" in self.screen(self.agent()))
+
+        self.assertIn("hello agent", self.run_desk("capture", "t/agent"))
+        self.assertNotIn("hello", self.screen(self.shell))
+        self.assertEqual(
+            desk.state_of(self.entry, desk.open_sessions(), {}), ("open", "")
+        )
+
+    def test_a_stream_started_before_panes_were_marked_is_found_by_its_first_pane(self):
+        agent = self.agent()
+        desk.tmux("set-option", "-p", "-u", "-t", agent, desk.AGENT_MARK)
+        self.assertEqual(self.agent(), agent)
+        self.run_desk("send", "t/agent", "2")
+        self.until(lambda: "picked 2" in self.screen(agent))
+        marked = desk.tmux(
+            "show-options", "-p", "-v", "-t", agent, desk.AGENT_MARK, check=False
+        ).stdout
+        self.assertEqual(marked.strip(), "1")
+
+
+class ContainerIntegration(unittest.TestCase):
+    def test_grouped_view_sessions_are_hidden_and_fold_activity_onto_target(self):
+        fake_stdout = "\n".join(
+            [
+                "webapp/tasks\twebapp/tasks\t0\t1000\t%1\t1\t\tclaude",
+                "_desk_v_42_0\twebapp/tasks\t1\t2500\t%1\t1\t\tclaude",
+                "desk/app\t\t0\t900\t%2\t1\t\tclaude",
+            ]
+        )
+        fake = subprocess.CompletedProcess([], 0, stdout=fake_stdout, stderr="")
+        with mock.patch.object(desk, "tmux", return_value=fake):
+            sessions = desk.open_sessions()
+        self.assertNotIn("_desk_v_42_0", sessions)
+        self.assertIn("webapp/tasks", sessions)
+        self.assertTrue(sessions["webapp/tasks"]["attached"])
+        self.assertEqual(sessions["webapp/tasks"]["touched_at"], 2500)
+        self.assertFalse(sessions["desk/app"]["attached"])
+
+    def test_capture_screens_parses_batched_panes(self):
+        def fake_tmux(*args, check=True):
+            sentinel = args[2][: -len("%1")]
+            out = f"{sentinel}%1\nline a\nesc to cancel\n{sentinel}%2\nidle prompt\n"
+            return subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+
+        with mock.patch.object(desk, "tmux", side_effect=fake_tmux):
+            captured = desk.capture_screens(["%1", "%2", "%1"])
+        self.assertEqual(captured["%1"], "line a\nesc to cancel")
+        self.assertEqual(captured["%2"], "idle prompt")
+
+    def test_no_args_and_wall_dispatch_to_desk_ui(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "desk-ui"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_bin.chmod(0o755)
+            with (
+                mock.patch.dict(os.environ, {"DESK_UI_BIN": str(fake_bin)}),
+                mock.patch.object(os, "execvp") as execvp,
+            ):
+                desk.main([])
+                execvp.assert_called_once_with(
+                    str(fake_bin), [str(fake_bin), "--mode", "focus"]
+                )
+            with (
+                mock.patch.dict(os.environ, {"DESK_UI_BIN": str(fake_bin)}),
+                mock.patch.object(os, "execvp") as execvp,
+            ):
+                desk.main(["wall", "--popup", "--client", "/dev/pts/1"])
+                execvp.assert_called_once_with(
+                    str(fake_bin),
+                    [
+                        str(fake_bin),
+                        "--mode",
+                        "wall",
+                        "--popup",
+                        "--client",
+                        "/dev/pts/1",
+                    ],
+                )
+
+    def test_missing_desk_ui_binary_refuses_cleanly(self):
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"DESK_UI_BIN": "/nonexistent/desk-ui"}),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(desk.main(["ui"]), 1)
+        self.assertIn("not built yet", err.getvalue())
+
+    def test_project_mkdir_creates_missing_folder_and_refuses_without_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "brand-new" / "repo"
+            err = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(root / "state")}),
+                contextlib.redirect_stderr(err),
+            ):
+                self.assertEqual(desk.main(["project", "newproj", str(target)]), 1)
+            self.assertIn("--mkdir", err.getvalue())
+            self.assertFalse(target.exists())
+
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(root / "state")}),
+                contextlib.redirect_stdout(out),
+            ):
+                self.assertEqual(
+                    desk.main(["project", "newproj", str(target), "--mkdir"]), 0
+                )
+            self.assertTrue(target.is_dir())
+            self.assertIn("newproj", out.getvalue())
+
+    def test_shell_writes_request_wakes_ui_socket_rejects_newlines_and_clears(self):
+        import socket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            proj_dir = root / "proj"
+            proj_dir.mkdir(parents=True)
+            desk.write_json(
+                state / "streams.json",
+                {
+                    "p/dev": {
+                        "id": "p/dev",
+                        "project": "p",
+                        "stream": "dev",
+                        "dir": str(proj_dir),
+                        "history": [{"agent": "claude"}],
+                    }
+                },
+            )
+            sock_path = state / "ui-wake-99999.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            srv.bind(str(sock_path))
+            srv.settimeout(1.0)
+            try:
+                # 1) Multi-line cmd must be rejected (never auto-executes).
+                err = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"DESK_HOME": str(state)}),
+                    contextlib.redirect_stderr(err),
+                ):
+                    self.assertEqual(
+                        desk.main(
+                            ["shell", "p/dev", "--cmd", "sudo id\nwhoami", "--note", "bad"]
+                        ),
+                        1,
+                    )
+                self.assertIn("single line", err.getvalue())
+
+                # 2) Valid single-line request via DESK_STREAM auto-detect writes JSON & wakes socket!
+                out = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        os.environ, {"DESK_HOME": str(state), "DESK_STREAM": "p/dev"}
+                    ),
+                    contextlib.redirect_stdout(out),
+                ):
+                    self.assertEqual(
+                        desk.main(
+                            [
+                                "shell",
+                                "--note",
+                                "Restart nginx",
+                                "--cmd",
+                                "sudo systemctl restart nginx",
+                            ]
+                        ),
+                        0,
+                    )
+                self.assertIn("opened companion shell in desk TUI for p/dev", out.getvalue())
+                ping = srv.recv(16)
+                self.assertEqual(ping, b"1")
+
+                # 3) --list --json reports pending request cleanly.
+                list_out = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"DESK_HOME": str(state)}),
+                    contextlib.redirect_stdout(list_out),
+                ):
+                    self.assertEqual(desk.main(["shell", "--list", "--json"]), 0)
+                listed = json.loads(list_out.getvalue())
+                self.assertEqual(len(listed), 1)
+                self.assertEqual(listed[0]["stream"], "p/dev")
+                self.assertEqual(listed[0]["cmd"], "sudo systemctl restart nginx")
+                self.assertEqual(listed[0]["note"], "Restart nginx")
+
+                # 4) --clear removes the pending file.
+                clr_out = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"DESK_HOME": str(state)}),
+                    contextlib.redirect_stdout(clr_out),
+                ):
+                    self.assertEqual(desk.main(["shell", "p/dev", "--clear"]), 0)
+                self.assertFalse((state / "shell-requests" / "p%2Fdev.json").exists())
+            finally:
+                srv.close()
+
+    def test_usage_reads_local_db_computes_reset_alerts_and_parses_agy_output(self):
+        import datetime
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            db_path = state / "desk.db"
+            now = datetime.datetime.now(datetime.UTC)
+            future = (now + datetime.timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%S")
+            past = (now - datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S")
+            read_ts = (now - datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S")
+
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                'CREATE TABLE usage_readings ("id" INTEGER PRIMARY KEY, "source" TEXT, "plan" TEXT, "window" TEXT, "used" NUMERIC, "resets_at" TEXT, "read_at" TEXT)'
+            )
+            conn.executemany(
+                "INSERT INTO usage_readings (source, plan, window, used, resets_at, read_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("claude", "claude", "7-day", 92, future, read_ts),
+                    ("gemini", "gemini", "5-hour", 15, future, read_ts),
+                    ("codex", "codex", "5-hour", 40, past, read_ts),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            desk.write_json(
+                state / "config.json",
+                {
+                    "harnesses": {
+                        "local-gpu": {
+                            "binary": "claude-local",
+                            "claude_like": True,
+                            "exclusive_slot": "gpu",
+                            "label": "Local GPU",
+                        }
+                    }
+                },
+            )
+            desk.write_json(
+                state / "streams.json",
+                {
+                    "p/s1": {
+                        "id": "p/s1",
+                        "project": "p",
+                        "stream": "s1",
+                        "dir": str(root),
+                        "history": [{"agent": "claude"}],
+                    }
+                },
+            )
+
+            out_json = io.StringIO()
+            out_table = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "DESK_HOME": str(state),
+                        "DESK_CODEX_SESSIONS": str(root / "no-codex"),
+                    },
+                ),
+                mock.patch.object(desk, "open_sessions", return_value={}),
+            ):
+                with contextlib.redirect_stdout(out_json):
+                    self.assertEqual(desk.main(["usage", "--json"]), 0)
+                with contextlib.redirect_stdout(out_table):
+                    self.assertEqual(desk.main(["usage"]), 0)
+
+            payload = json.loads(out_json.getvalue())
+            by_id = {p["id"]: p for p in payload["plans"]}
+            self.assertEqual(by_id["claude"]["windows"][0]["used"], 92)
+            self.assertEqual(by_id["gemini"]["windows"][0]["used"], 15)
+            self.assertTrue(by_id["codex"]["windows"][0]["reset"])
+            self.assertTrue(any("Claude" in a["text"] for a in payload["alerts"]))
+            self.assertIn("Gemini (agy)", out_table.getvalue())
+            self.assertIn("Local GPU", out_table.getvalue())
+
+            # Verify agy multi-space & tab-separated output parser.
+            sample_agy = (
+                "Quota:\n"
+                "Gemini Models          Weekly Limit Remaining     41%   2026-12-08 12:56 EET\n"
+                "Gemini Models          Five Hour Limit Remaining  93%   2026-12-05 16:11 EET\n"
+            )
+            parsed = desk._parse_agy_usage_output(sample_agy, now)
+            self.assertEqual(len(parsed), 2)
+            self.assertEqual(parsed[0]["name"], "weekly")
+            self.assertEqual(parsed[0]["used"], 59)
+            self.assertEqual(parsed[1]["name"], "5-hour")
+            self.assertEqual(parsed[1]["used"], 7)
+
+    def test_init_bootstraps_config_project_and_bundled_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "myapp"
+            proj.mkdir()
+            state = root / "state"
+            out = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"HOME": str(root), "DESK_HOME": str(state)},
+                ),
+                contextlib.redirect_stdout(out),
+            ):
+                self.assertEqual(
+                    desk.main(["init", "--project", "myapp", str(proj)]), 0
+                )
+            self.assertTrue((state / "config.json").is_file())
+            self.assertEqual(
+                desk.read_json(state / "projects.json"), {"myapp": str(proj.resolve())}
+            )
+            self.assertTrue((root / ".agents" / "skills" / "desk" / "SKILL.md").is_file())
+            self.assertTrue((root / ".claude" / "skills" / "desk").is_symlink())

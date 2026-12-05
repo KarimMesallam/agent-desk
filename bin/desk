@@ -1,0 +1,4433 @@
+#!/usr/bin/env python3
+"""desk: run each workstream's agent inside its own tmux session, so it outlives the terminal.
+
+A stream is `<project>/<stream>`. Its agent runs in a tmux session of the same name; the registry remembers
+where it lives and which conversation it holds, so `desk restore` can reopen everything after a reboot.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import datetime
+import difflib
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+
+NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+AGENTS = ("claude", "codex", "agy", "opencode")
+DEFAULT_HARNESSES: dict[str, dict] = {
+    "claude": {"binary": "claude", "claude_like": True, "worktree": True, "extra_args": []},
+    "codex": {"binary": "codex", "claude_like": False, "worktree": False, "extra_args": []},
+    "agy": {"binary": "agy", "claude_like": False, "worktree": False, "extra_args": []},
+    "opencode": {"binary": "opencode", "claude_like": False, "worktree": False, "extra_args": []},
+}
+YOLO_ARGS: dict[str, list[str]] = {
+    "claude": ["--dangerously-skip-permissions"],
+    "agy": ["--dangerously-skip-permissions"],
+    "codex": ["--full-auto"],
+}
+# What runs a stream's agent: desk's own tmux sessions, or Agent of Empires (`aoe`), which brings worktrees, diff
+# review and sandboxes. Either way desk reaches the agent through its tmux pane.
+RUNNERS = ("tmux", "aoe")
+# The harnesses a stream can switch between (`desk switch`).
+SWITCHABLE = ("claude", "codex", "agy")
+# What Codex and agy show on screen while they work: they have no hooks, so their state is read from the screen.
+BUSY_ON_SCREEN = {"codex": "esc to interrupt", "agy": "esc to cancel"}
+# agy's other signs that it is working, around its prompt. Its "esc to cancel" hint gives way to another line
+# while a message waits in its queue, so the hint alone is not enough:
+#   - a turning mark at the start of a line, with what it is doing beside it;
+#   - a message waiting in its queue: it only queues what he types while its turn is not over;
+#   - a command it started in the background and is waiting on, listed under the prompt with the time it began.
+AGY_WORKING = re.compile(
+    r"^[\u2800-\u28ff]\s{1,3}\S"
+    r"|Press up to edit queued messages|\(alt\+m to send immediately\)"
+    r"|^\s*● \[\d{2}:\d{2}:\d{2}\] ",
+    re.MULTILINE,
+)
+REPO = Path(__file__).resolve().parent.parent
+
+
+class Refused(Exception):
+    """Something the person asked for cannot be done; the message says why."""
+
+
+def home() -> Path:
+    return Path(
+        os.environ.get("DESK_HOME") or Path.home() / ".local" / "state" / "desk"
+    )
+
+
+def config_file() -> Path:
+    if os.environ.get("DESK_HOME"):
+        return home() / "projects.json"
+    return Path.home() / ".config" / "desk" / "projects.json"
+
+
+def user_config_file() -> Path:
+    return config_file().with_name("config.json")
+
+
+def load_user_config() -> dict:
+    raw = read_json(user_config_file())
+    return raw if isinstance(raw, dict) else {}
+
+
+def owner_name() -> str:
+    name = str(load_user_config().get("owner") or "").strip()
+    return name or "User"
+
+
+def configured_harnesses() -> dict[str, dict]:
+    merged: dict[str, dict] = {k: dict(v) for k, v in DEFAULT_HARNESSES.items()}
+    custom = load_user_config().get("harnesses")
+    if isinstance(custom, dict):
+        for name, spec in custom.items():
+            if not isinstance(name, str) or not isinstance(spec, dict):
+                continue
+            base = dict(
+                merged.get(
+                    name,
+                    {
+                        "binary": name,
+                        "claude_like": False,
+                        "worktree": False,
+                        "extra_args": [],
+                    },
+                )
+            )
+            base.update(spec)
+            merged[name] = base
+    return merged
+
+
+def claude_like_harnesses() -> dict[str, str]:
+    return {
+        name: str(spec.get("binary") or name)
+        for name, spec in configured_harnesses().items()
+        if spec.get("claude_like")
+    }
+
+
+def gpu_slot_harnesses() -> set[str]:
+    return {
+        name
+        for name, spec in configured_harnesses().items()
+        if spec.get("exclusive_slot") == "gpu"
+    }
+
+
+def registry_file() -> Path:
+    return home() / "streams.json"
+
+
+def read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def write_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    partial.replace(path)
+
+
+def worktrees_of(root: Path) -> list[str]:
+    return sorted(found.name for found in (root / ".claude" / "worktrees").glob("*/"))
+
+
+def near_miss(wanted: str, known: list[str]) -> str | None:
+    """A known name `wanted` is probably a slip of: close, and not the same."""
+    close = difflib.get_close_matches(wanted, known, n=1, cutoff=0.8)
+    return close[0] if close and close[0] != wanted else None
+
+
+def stream_id(project: str, stream: str) -> str:
+    for label, value in (("project", project), ("stream", stream)):
+        if not NAME.match(value):
+            raise Refused(
+                f"{label} name {value!r}: use lower-case letters, digits, dot, dash or underscore"
+            )
+    return f"{project}/{stream}"
+
+
+def tmux_name(stream: str) -> str:
+    """tmux keeps `.` and `:` for itself in a session name."""
+    return stream.replace(".", "_").replace(":", "_")
+
+
+def runner_of(entry: dict) -> str:
+    return entry.get("runner") or "tmux"
+
+
+def session_name(entry: dict, sessions: dict | None = None) -> str | None:
+    """The tmux session a stream's agent runs in: desk's own, named after the stream, or the one Agent of
+    Empires made (aoe_<title>_<first 8 of its id>). None while an aoe stream has no session (parked)."""
+    if runner_of(entry) != "aoe":
+        return tmux_name(entry["id"])
+    tail = "_" + (entry.get("aoe") or "?")[:8]
+    names = sessions if sessions is not None else open_sessions()
+    return next(
+        (name for name in names if name.startswith("aoe_") and name.endswith(tail)),
+        None,
+    )
+
+
+def runners_file() -> Path:
+    """Each project's default runner, beside the folder list (which keeps its plain name -> folder shape)."""
+    return config_file().with_name("runners.json")
+
+
+def aoe(*args: str) -> subprocess.CompletedProcess:
+    """Agent of Empires' CLI. Its own environment (XDG_CONFIG_HOME, AOE_SERVE_PORT) comes from desk's."""
+    binary = (
+        os.environ.get("DESK_AOE")
+        or shutil.which("aoe")
+        or str(Path.home() / ".local" / "bin" / "aoe")
+    )
+    try:
+        done = subprocess.run(
+            [binary, *args], capture_output=True, text=True, timeout=90, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as failed:
+        raise Refused(f"aoe {args[0]}: {failed}") from None
+    if done.returncode != 0:
+        raise Refused(f"aoe {args[0]}: {(done.stderr or done.stdout).strip()[:300]}")
+    return done
+
+
+def start_aoe(entry: dict, resume: bool, extra: list[str], prompt: str | None) -> None:
+    """Start a stream under Agent of Empires, or resume its session there; AoE resumes the same Claude
+    conversation, and reports its id, which desk keeps in the stream's history."""
+    if resume and entry.get("aoe"):
+        aoe("session", "start", entry["aoe"])
+    else:
+        args = [
+            "add",
+            entry["dir"],
+            "-t",
+            f"{entry['project']}-{entry['stream']}",
+            "-c",
+            "claude",
+            "--launch",
+        ]
+        claude_args = [*extra, *([prompt] if prompt else [])]
+        if claude_args:
+            args += ["--extra-args", shlex.join(claude_args)]
+        started = re.search(r"ID:\s+(\S+)", aoe(*args).stdout)
+        if not started:
+            raise Refused("aoe did not say which session it started")
+        entry["aoe"] = started.group(1)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        # Claude asks before it starts in a folder it has not seen; the stream works there, so desk says yes.
+        pane = open_sessions().get(session_name(entry) or "", {}).get("pane")
+        if pane:
+            accept_trust(pane, 0.5)
+        try:
+            shown = json.loads(aoe("session", "show", entry["aoe"], "--json").stdout)
+        except (Refused, ValueError):
+            shown = {}
+        if shown.get("agent_session_id"):
+            current(entry)["conversation"] = shown["agent_session_id"]
+            return
+        time.sleep(0.5)
+
+
+def agent_command(
+    agent: str,
+    conversation: str | None,
+    stream: str,
+    resume: bool,
+    worktree: str | None,
+    extra: list[str],
+    prompt: str | None = None,
+    yolo: bool = False,
+) -> list[str]:
+    """The command that starts a stream's agent, or resumes its own conversation by id. Codex and agy resume by
+    id only: their "most recent" pick can be another stream's conversation. `prompt` is a first message."""
+    harnesses = configured_harnesses()
+    if agent not in harnesses:
+        raise Refused(f"agent {agent!r}: choose one of {', '.join(harnesses)}")
+    spec = harnesses[agent]
+    binary = str(spec.get("binary") or agent)
+    cfg_extra = [str(a) for a in (spec.get("extra_args") or [])]
+    yolo_extra = (
+        list(YOLO_ARGS.get("claude" if spec.get("claude_like") else agent, []))
+        if yolo
+        else []
+    )
+    extra_flags = [
+        *cfg_extra,
+        *[a for a in yolo_extra if a not in cfg_extra],
+        *extra,
+    ]
+    first = [prompt] if prompt else []
+    if spec.get("claude_like"):
+        command = [binary]
+        command += (
+            ["--resume", conversation] if resume else ["--session-id", conversation]
+        )
+        command += ["--name", stream]
+        if worktree and not resume:
+            command += ["--worktree", worktree]
+    elif agent == "codex":
+        command = (
+            [binary, "resume", conversation] if resume and conversation else [binary]
+        )
+    elif agent == "agy":
+        command = [binary]
+        command += ["--conversation", conversation] if resume and conversation else []
+        first = ["-i", prompt] if prompt else []
+    elif agent == "opencode":
+        command = [binary, "--continue"] if resume else [binary]
+        first = ["--prompt", prompt] if prompt else []
+    else:
+        command = [binary]
+    return command + extra_flags + first
+
+
+def segment(agent: str, conversation: str | None = None) -> dict:
+    """One stretch of a stream in one harness: its own conversation id (Codex and agy pick theirs, so it is
+    found after they start), when it started and ended, and the handoff file it began from."""
+    return {
+        "agent": agent,
+        "conversation": conversation,
+        "started": int(time.time()),
+        "ended": None,
+        "handoff": None,
+    }
+
+
+def current(entry: dict) -> dict:
+    return entry["history"][-1]
+
+
+def harness_of(entry: dict) -> str:
+    return current(entry)["agent"]
+
+
+def conversation_of(entry: dict) -> str | None:
+    return current(entry).get("conversation")
+
+
+def codex_sessions() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+
+
+def agy_home() -> Path:
+    return Path(
+        os.environ.get("DESK_AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli"
+    )
+
+
+def codex_meta(path: Path) -> dict | None:
+    """A Codex session's first line: its id, folder and start time."""
+    try:
+        with open(path) as rollout:
+            first = json.loads(rollout.readline())
+    except (OSError, ValueError):
+        return None
+    return first.get("payload") if first.get("type") == "session_meta" else None
+
+
+def epoch(stamp: str) -> int:
+    """Seconds since 1970 for a record's UTC time (2026-11-28T02:29:37Z and the like)."""
+    return calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))
+
+
+def find_conversation(entry: dict, registry: dict) -> str | None:
+    """The conversation a Codex or agy segment began: the first one started in the stream's folder since the
+    segment started that no stream has claimed. Sub-agent threads are not conversations of their own."""
+    seg = current(entry)
+    since = seg["started"] - 5
+    claimed = {
+        s.get("conversation") for e in registry.values() for s in e.get("history", [])
+    }
+    found = []
+    if seg["agent"] == "codex":
+        folder = os.path.realpath(entry["dir"])
+        for path in codex_sessions().glob("*/*/*/rollout-*.jsonl"):
+            if path.stat().st_mtime < since:
+                continue
+            meta = codex_meta(path)
+            if (
+                meta
+                and not meta.get("forked_from_id")
+                and os.path.realpath(meta.get("cwd", "")) == folder
+                and meta.get("id") not in claimed
+                and epoch(meta.get("timestamp", "1970-01-01T00:00:00")) >= since
+            ):
+                found.append((epoch(meta["timestamp"]), meta["id"]))
+    elif seg["agent"] == "agy":
+        brain = agy_home() / "brain"
+        for conversation in brain.iterdir() if brain.is_dir() else []:
+            made = conversation.stat().st_ctime
+            if (
+                conversation.is_dir()
+                and made >= since
+                and conversation.name not in claimed
+            ):
+                found.append((made, conversation.name))
+    return min(found)[1] if found else None
+
+
+def remember_conversation(registry: dict, entry: dict, wait: float = 0) -> str | None:
+    """Fill in the current segment's conversation id when the harness picked it, waiting up to `wait` seconds."""
+    deadline = time.monotonic() + wait
+    while conversation_of(entry) is None and harness_of(entry) in ("codex", "agy"):
+        found = find_conversation(entry, registry)
+        if found:
+            current(entry)["conversation"] = found
+            write_json(registry_file(), registry)
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    return conversation_of(entry)
+
+
+def pane_command(command: list[str]) -> str:
+    """The agent runs through the person's own interactive shell, so their wrappers apply; when it exits the pane
+    stays open on a shell with a line saying so."""
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    line = f"{shlex.join(command)}; printf '\\n[desk] the agent exited (status %s)\\n' $?; exec {shlex.quote(shell)} -i"
+    return f"{shlex.quote(shell)} -ic {shlex.quote(line)}"
+
+
+def has_conversation(session_id: str) -> bool:
+    return bool(
+        glob.glob(
+            str(Path.home() / ".claude" / "projects" / "*" / f"{session_id}.jsonl")
+        )
+    )
+
+
+def transcript_of(session_id: str | None) -> str | None:
+    """The file a Claude conversation is written to, when there is one."""
+    found = session_id and glob.glob(
+        str(Path.home() / ".claude" / "projects" / "*" / f"{session_id}.jsonl")
+    )
+    return found[0] if found else None
+
+
+def saved_conversations() -> list[str]:
+    folder = Path.home() / ".claude" / "projects"
+    return [Path(found).stem for found in glob.glob(str(folder / "*" / "*.jsonl"))]
+
+
+def pick_conversation(wanted: str, agents: dict[str, dict], saved: list[str]) -> str:
+    """The one conversation `wanted` names: a whole id, the start of one, or a live session's name."""
+    if wanted in saved:
+        return wanted
+    named = [sid for sid, row in agents.items() if row.get("name") == wanted]
+    started = sorted({sid for sid in [*saved, *agents] if sid.startswith(wanted)})
+    matches = named or started
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise Refused(f"no conversation {wanted!r}")
+    raise Refused(f"{wanted!r} names {len(matches)} conversations: give more of the id")
+
+
+def stored_as(folder: str) -> str:
+    """The name Claude Code files a folder's conversations under."""
+    return re.sub(r"[^A-Za-z0-9]", "-", folder)
+
+
+def conversation_folder(session_id: str) -> str | None:
+    """The folder a saved conversation belongs to; it resumes only from there. A conversation visits other folders
+    as it works, so the one it is filed under is the one that counts."""
+    pattern = str(Path.home() / ".claude" / "projects" / "*" / f"{session_id}.jsonl")
+    for found in glob.glob(pattern):
+        filed_under = Path(found).parent.name
+        with open(found, "rb") as transcript:
+            head = transcript.read(256 * 1024)
+            transcript.seek(0, os.SEEK_END)
+            transcript.seek(max(0, transcript.tell() - 512 * 1024))
+            tail = transcript.read()
+        for line in (head + b"\n" + tail).decode(errors="replace").splitlines():
+            try:
+                folder = json.loads(line).get("cwd")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if folder and stored_as(folder) == filed_under:
+                return folder
+    return None
+
+
+def is_alive(row: dict | None) -> bool:
+    pid = row.get("pid") if row else None
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if Path("/proc").is_dir():
+        return Path(f"/proc/{pid}").exists()
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def agy_status_dir() -> Path:
+    return home() / "agy-status"
+
+
+def agy_waiting_state(entry: dict, session: dict) -> str | None:
+    """Return `needs you: ...` if `desk-agy-hook` recorded an active interactive prompt for this stream."""
+    folder = agy_status_dir()
+    if not folder.is_dir():
+        return None
+    conv = conversation_of(entry)
+    sid = entry.get("id")
+    pane = session.get("pane")
+    for path in folder.glob("*.json"):
+        data = read_json(path)
+        if not isinstance(data, dict):
+            continue
+        state = str(data.get("state") or "")
+        if not state.startswith("needs you"):
+            continue
+        if (
+            (conv and data.get("conversation_id") == conv)
+            or (sid and data.get("stream") == sid)
+            or (pane and data.get("pane") == pane)
+        ):
+            return state
+    return None
+
+
+def busy_on_screen(harness: str, screen: str) -> bool:
+    """Whether Codex or agy is working, read off its screen: neither reports its state as Claude Code does."""
+    if BUSY_ON_SCREEN[harness] in screen:
+        return True
+    foot = "\n".join([line for line in screen.splitlines() if line.strip()][-12:])
+    return harness == "agy" and bool(AGY_WORKING.search(foot))
+
+
+def state_of(
+    entry: dict, open_sessions: dict[str, dict], agents: dict[str, dict]
+) -> tuple[str, str]:
+    """(state, attached) for one registry entry, from what tmux and the agent report."""
+    name = session_name(entry, open_sessions)
+    if name not in open_sessions:
+        return ("parked" if entry.get("parked") else "down", "")
+    attached = "yes" if open_sessions[name]["attached"] else ""
+    # Agent of Empires runs Claude under a shell, so its pane always shows the shell; AoE keeps the agent going.
+    if runner_of(entry) == "tmux" and agent_exited(open_sessions[name]):
+        return ("agent exited", attached)
+    harness = harness_of(entry)
+    if harness == "agy":
+        waiting = agy_waiting_state(entry, open_sessions[name])
+        if waiting:
+            return (waiting, attached)
+    if harness in BUSY_ON_SCREEN:
+        screen = open_sessions[name].get("screen")
+        if screen is None:
+            screen = tmux(
+                "capture-pane", "-p", "-t", open_sessions[name]["pane"], check=False
+            ).stdout
+        return (
+            "busy" if busy_on_screen(harness, screen) else "idle",
+            attached,
+        )
+    seen = agents.get(conversation_of(entry) or "")
+    if not seen:
+        return ("open", attached)
+    waiting = seen.get("waitingFor")
+    if waiting:
+        return (f"needs you: {waiting}", attached)
+    return (seen.get("status") or seen.get("state") or "open", attached)
+
+
+def follow_clears(
+    registry: dict, sessions: dict[str, dict], agents: dict[str, dict]
+) -> list[str]:
+    """Streams whose Claude started another conversation in the stream's own pane (/clear, or /resume of
+    another). Claude Code gives it a new id; until desk follows it the stream has lost its agent (its state
+    reads "open") and the agent shows as a session outside desk, which desk move would stop. Each such stream
+    carries on with the new conversation as a new stretch of its history, and the registry is saved. Returns
+    the streams that moved on."""
+    held = {conversation_of(entry) for entry in registry.values()}
+    strays = [
+        (session_id, seen)
+        for session_id, seen in agents.items()
+        if session_id not in held
+        and seen.get("kind") == "interactive"
+        and is_alive(seen)
+    ]
+    if not strays:
+        return []
+    panes = panes_by_tty()
+    in_pane = {
+        pane_of_pid(seen.get("pid"), panes): session_id for session_id, seen in strays
+    }
+    moved = []
+    for entry in registry.values():
+        name = session_name(entry, sessions)
+        if (
+            runner_of(entry) != "tmux"
+            or harness_of(entry) not in claude_like_harnesses()
+            or name not in sessions
+        ):
+            continue
+        session_id = in_pane.get(sessions[name]["pane"])
+        if not session_id:
+            continue
+        now = int(time.time())
+        began = first_record_at(session_id)
+        # A /resume of an older conversation began long ago: its stretch in this stream begins now.
+        if not began or began < current(entry)["started"] or began > now:
+            began = now
+        current(entry)["ended"] = began
+        seg = segment(harness_of(entry), session_id)
+        seg["started"] = began
+        entry["history"].append(seg)
+        moved.append(entry["id"])
+    if moved:
+        write_json(registry_file(), registry)
+    return moved
+
+
+def first_record_at(session_id: str) -> int | None:
+    """When a Claude conversation began: the time on the first record of its transcript that has one."""
+    transcript = transcript_of(session_id)
+    if not transcript:
+        return None
+    try:
+        with open(transcript, "rb") as file:
+            head = file.read(256 * 1024).decode(errors="replace")
+    except OSError:
+        return None
+    found = re.search(r'"timestamp":\s*"([^"]+)"', head)
+    return epoch(found.group(1)) if found else None
+
+
+def park_when_read(
+    registry: dict, sessions: dict[str, dict], agents: dict[str, dict]
+) -> list[str]:
+    """Park again each paused stream that `desk switch` started reading in another harness, once the new agent
+    has replied and stopped. A stream he wrote to meanwhile is his: it stays open. One whose conversation id is
+    not known yet waits, since a restore could not reopen what it read. Returns the streams parked."""
+    parked, changed = [], False
+    for entry in registry.values():
+        seg = current(entry)
+        if not seg.get("reading") or session_name(entry, sessions) not in sessions:
+            continue
+        if state_of(entry, sessions, agents)[0] != "idle":
+            continue
+        if not remember_conversation(registry, entry):
+            continue
+        said = happened(seg)["said"]
+        if any(
+            who == "user" and not text.startswith(FIRST_PROMPT[:30])
+            for _at, who, text in said
+        ):
+            seg.pop("reading")
+            changed = True
+            continue
+        if not any(who == "agent" for _at, who, _text in said):
+            continue
+        stop_agent(entry)
+        entry["parked"] = True
+        seg.pop("reading")
+        parked.append(entry["id"])
+        changed = True
+    if changed:
+        write_json(registry_file(), registry)
+    return parked
+
+
+# --- tmux and the agents -----------------------------------------------------------------------------------------
+
+
+def tmux(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    base = ["tmux"]
+    if os.environ.get("DESK_TMUX_SOCKET"):
+        base += ["-L", os.environ["DESK_TMUX_SOCKET"]]
+    done = subprocess.run(
+        base + list(args), capture_output=True, text=True, check=False
+    )
+    if check and done.returncode != 0:
+        raise Refused(f"tmux {' '.join(args[:2])}: {done.stderr.strip() or 'failed'}")
+    return done
+
+
+AGENT_MARK = "@desk_agent"
+# On a window fitted to the phone: when (`desk fit`). It goes when the window is handed back to the desk.
+FIT_MARK = "@desk_fit"
+# Ephemeral grouped tmux views created by `desk-ui` (status off, destroy-unattached on).
+VIEW_PREFIX = "_desk_v_"
+
+
+def open_sessions() -> dict[str, dict]:
+    """Each open tmux session: whether a terminal shows it, when a key was last pressed in one, and its
+    agent's pane with what runs in front there. A stream's window may be split (a shell beside the agent),
+    so the agent is the pane marked @desk_agent at start, or, for a stream started before that mark
+    existed, the session's first pane: split panes always get higher ids. Ephemeral `_desk_v_*` views
+    are folded onto their target session group so Desk tracks container presence without listing views."""
+    done = tmux(
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}\t#{session_group}\t#{session_attached}\t#{session_activity}\t#{pane_id}\t"
+        f"#{{{AGENT_MARK}}}\t#{{{FIT_MARK}}}\t#{{pane_current_command}}",
+        check=False,
+    )
+    if done.returncode != 0:
+        return {}
+    sessions: dict[str, dict] = {}
+    views: dict[str, tuple[bool, int | None]] = {}
+    groups: dict[str, str] = {}
+    for line in done.stdout.splitlines():
+        if not line:
+            continue
+        name, group, attached, touched, pane, marked, fitted, command = line.split("\t")
+        is_attached = attached != "0"
+        touched_at = int(touched) if touched.isdigit() else None
+        if name.startswith(VIEW_PREFIX):
+            if group:
+                prev_att, prev_at = views.get(group, (False, None))
+                best_at = (
+                    max(prev_at, touched_at)
+                    if prev_at is not None and touched_at is not None
+                    else (touched_at if touched_at is not None else prev_at)
+                )
+                views[group] = (prev_att or is_attached, best_at)
+            continue
+        if group:
+            groups[name] = group
+        pane_row = {"pane": pane, "marked": marked == "1", "command": command}
+        session = sessions.setdefault(
+            name,
+            {
+                "attached": is_attached,
+                "touched_at": touched_at,
+                "fitted_at": int(fitted) if fitted.isdigit() else None,
+                "panes": [],
+            },
+        )
+        session["panes"].append(pane_row)
+    for name, session in sessions.items():
+        agent = agent_of(session.pop("panes"))
+        session["pane"], session["command"] = agent["pane"], agent["command"]
+        view = views.get(groups.get(name, ""))
+        if view:
+            view_att, view_at = view
+            session["attached"] = session["attached"] or view_att
+            if view_at is not None and (
+                session["touched_at"] is None or view_at > session["touched_at"]
+            ):
+                session["touched_at"] = view_at
+    return sessions
+
+
+def capture_screens(panes: list[str]) -> dict[str, str]:
+    """Capture multiple tmux panes in one batched tmux invocation."""
+    unique = list(dict.fromkeys(panes))
+    if not unique:
+        return {}
+    sentinel = f"__DESK_PANE_{uuid.uuid4().hex}__"
+    args: list[str] = []
+    for i, pane in enumerate(unique):
+        if i:
+            args.append(";")
+        args += [
+            "display-message",
+            "-p",
+            f"{sentinel}{pane}",
+            ";",
+            "capture-pane",
+            "-p",
+            "-t",
+            pane,
+        ]
+    done = tmux(*args, check=False)
+    if done.returncode != 0:
+        return {}
+    screens: dict[str, str] = {}
+    current_pane: str | None = None
+    buf: list[str] = []
+    for line in done.stdout.splitlines():
+        if line.startswith(sentinel):
+            if current_pane is not None:
+                screens[current_pane] = "\n".join(buf)
+            current_pane = line[len(sentinel) :]
+            buf = []
+        elif current_pane is not None:
+            buf.append(line)
+    if current_pane is not None:
+        screens[current_pane] = "\n".join(buf)
+    return screens
+
+
+def agent_of(panes: list[dict]) -> dict:
+    """The agent's pane among a session's panes: the marked one, else the first (lowest id)."""
+    marked = [p for p in panes if p["marked"]]
+    return marked[0] if marked else min(panes, key=lambda p: int(p["pane"].lstrip("%")))
+
+
+# Pseudo-terminals (/dev/pts/N) have device majors 136-143, 256 terminals to a major.
+PTS_MAJORS = range(136, 144)
+
+
+def tty_of(pid: int | None) -> str | None:
+    """The pseudo-terminal a process runs in (e.g. /dev/pts/10 on Linux or /dev/ttys001 on macOS)."""
+    if not pid:
+        return None
+    if Path("/proc").is_dir():
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            device = int(fields[4])
+        except (OSError, IndexError, ValueError):
+            return None
+        major, minor = os.major(device), os.minor(device)
+        if not device or major not in PTS_MAJORS:
+            return None
+        return f"/dev/pts/{(major - PTS_MAJORS.start) * 256 + minor}"
+    done = subprocess.run(
+        ["ps", "-o", "tty=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    tty = done.stdout.strip()
+    if not tty or tty in ("?", "??"):
+        return None
+    return tty if tty.startswith("/dev/") else f"/dev/{tty}"
+
+
+def panes_by_tty() -> dict[str, tuple[str, str]]:
+    """Every pane on the tmux server by its terminal: (pane id, session name)."""
+    listed = tmux(
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_tty}\t#{pane_id}\t#{session_name}",
+        check=False,
+    ).stdout
+    found = {}
+    for line in listed.splitlines():
+        tty, pane, session = (line.split("\t") + ["", ""])[:3]
+        if session.startswith(VIEW_PREFIX):
+            continue
+        found[tty] = (pane, session)
+    return found
+
+
+def pane_of_pid(pid: int | None, panes: dict | None = None) -> str | None:
+    """The tmux pane a process runs in, found from its terminal, in any session on the server; None outside tmux."""
+    tty = tty_of(pid)
+    return (
+        (panes if panes is not None else panes_by_tty()).get(tty, (None, None))[0]
+        if tty
+        else None
+    )
+
+
+def live_claude(wanted: str, agents: dict[str, dict]) -> tuple[str, dict] | None:
+    """A live interactive Claude session that is not a stream, by its session id (or the start of it) or name."""
+    live = {
+        sid: row
+        for sid, row in agents.items()
+        if row.get("kind") == "interactive" and is_alive(row)
+    }
+    if wanted in live:
+        return wanted, live[wanted]
+    named = [(sid, row) for sid, row in live.items() if row.get("name") == wanted]
+    started = [
+        (sid, row)
+        for sid, row in live.items()
+        if len(wanted) >= 6 and sid.startswith(wanted)
+    ]
+    matches = named or started
+    return matches[0] if len(matches) == 1 else None
+
+
+def reach(wanted: str) -> tuple[str, str]:
+    """(name, pane) of a desk stream's agent, or of any live Claude running in a tmux pane. A Claude outside tmux
+    (a bare terminal tab) can be watched but not typed into."""
+    registry = read_json(registry_file())
+    try:
+        entry = lookup(registry, wanted)
+    except Refused as missing:
+        if "several" in str(missing):
+            raise
+        found = live_claude(wanted, claude_agents())
+        if not found:
+            raise Refused(f"no stream or Claude session {wanted!r}") from None
+        session_id, row = found
+        pane = pane_of_pid(row.get("pid"))
+        if not pane:
+            raise Refused(
+                f"{row.get('name') or session_id[:8]} runs outside tmux: Desk can watch it but cannot type into it"
+            ) from None
+        return session_id, pane
+    return entry["id"], agent_pane(entry["id"])
+
+
+def agent_pane(stream: str) -> str:
+    """The pane id of a stream's agent, for sending keys to it or reading its screen. A stream started
+    before panes were marked gets its mark here, so a later split cannot change the answer."""
+    entry = read_json(registry_file()).get(stream)
+    sessions = open_sessions()
+    session = sessions.get(
+        session_name(entry, sessions) if entry else tmux_name(stream)
+    )
+    if not session:
+        raise Refused(f"{stream} is not open")
+    tmux("set-option", "-p", "-t", session["pane"], AGENT_MARK, "1", check=False)
+    return session["pane"]
+
+
+def agent_exited(session: dict) -> bool:
+    """The pane falls back to the person's shell when the agent exits."""
+    return session["command"] == Path(os.environ.get("SHELL") or "/bin/sh").name
+
+
+def claude_binary() -> str | None:
+    found = shutil.which("claude")
+    if found:
+        return found
+    candidates = sorted(
+        glob.glob(
+            str(Path.home() / ".nvm" / "versions" / "node" / "*" / "bin" / "claude")
+        )
+    )
+    return candidates[-1] if candidates else None
+
+
+def claude_agents() -> dict[str, dict]:
+    """Claude Code's own list of live sessions, by conversation id. Empty when it cannot be read."""
+    binary = claude_binary()
+    if not binary:
+        return {}
+    try:
+        done = subprocess.run(
+            [binary, "agents", "--json", "--all"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        listed = json.loads(done.stdout)
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+        return {}
+    rows = listed if isinstance(listed, list) else listed.get("agents", [])
+    return {row["sessionId"]: row for row in rows if row.get("sessionId")}
+
+
+def start(
+    entry: dict,
+    resume: bool,
+    extra: list[str] | None = None,
+    prompt: str | None = None,
+    yolo: bool = False,
+) -> None:
+    if runner_of(entry) == "aoe":
+        if not Path(entry["dir"]).is_dir():
+            raise Refused(f"{entry['dir']} is not a folder")
+        start_aoe(entry, resume, extra or [], prompt)
+        return
+    name = tmux_name(entry["id"])
+    if name in open_sessions():
+        raise Refused(f"{entry['id']} is already open: desk attach {entry['id']}")
+    if not Path(entry["dir"]).is_dir():
+        raise Refused(f"{entry['dir']} is not a folder")
+    command = agent_command(
+        harness_of(entry),
+        conversation_of(entry),
+        entry["id"],
+        resume,
+        entry.get("worktree"),
+        extra or [],
+        prompt,
+        yolo=yolo,
+    )
+    started = tmux(
+        "new-session",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        # the shell's own update question would otherwise sit in front of the agent
+        "-e",
+        "DISABLE_AUTO_UPDATE=true",
+        "-s",
+        name,
+        "-c",
+        entry["dir"],
+        "-x",
+        "200",
+        "-y",
+        "50",
+        pane_command(command),
+    )
+    tmux("set-option", "-p", "-t", started.stdout.strip(), AGENT_MARK, "1", check=False)
+    tmux("source-file", str(REPO / "tmux" / "desk.conf"), check=False)
+
+
+def lookup(registry: dict, wanted: str) -> dict:
+    if wanted in registry:
+        return registry[wanted]
+    matches = [entry for key, entry in registry.items() if key.endswith("/" + wanted)]
+    if len(matches) == 1:
+        return matches[0]
+    raise Refused(
+        f"no stream {wanted!r}"
+        if not matches
+        else f"{wanted!r} names several streams: give project/stream"
+    )
+
+
+def targets(registry: dict, wanted: str) -> list[dict]:
+    """One stream, every stream of a project, or `all`."""
+    if wanted == "all":
+        return list(registry.values())
+    of_project = [entry for entry in registry.values() if entry["project"] == wanted]
+    return of_project or [lookup(registry, wanted)]
+
+
+# --- commands ----------------------------------------------------------------------------------------------------
+
+
+def cmd_project(args: argparse.Namespace) -> None:
+    projects = read_json(config_file())
+    runners = read_json(runners_file())
+    if args.name and args.runner and args.dir is None:
+        if args.name not in projects:
+            raise Refused(
+                f"no project {args.name!r}: desk project {args.name} <folder>"
+            )
+        runners[args.name] = args.runner
+        write_json(runners_file(), runners)
+    elif args.name:
+        if not NAME.match(args.name):
+            raise Refused(
+                f"project name {args.name!r}: use lower-case letters, digits, dot, dash or underscore"
+            )
+        folder = Path(args.dir or ".").expanduser().resolve()
+        if getattr(args, "mkdir", False) and not folder.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+        if not folder.is_dir():
+            raise Refused(f"{folder} is not a folder (pass --mkdir to create it)")
+        projects[args.name] = str(folder)
+        write_json(config_file(), projects)
+        if args.runner:
+            runners[args.name] = args.runner
+            write_json(runners_file(), runners)
+    for name, folder in sorted(projects.items()):
+        runner = runners.get(name)
+        print(
+            f"{name:14} {folder}"
+            + (f"  (runs under {runner})" if runner and runner != "tmux" else "")
+        )
+
+
+def local_slot_holder(registry: dict, sessions: dict[str, dict]) -> str | None:
+    """The stream running on an exclusive local-GPU harness, if any: one GPU slot at a time."""
+    gpu_agents = gpu_slot_harnesses()
+    if not gpu_agents:
+        return None
+    for key, entry in sorted(registry.items()):
+        session = sessions.get(tmux_name(key))
+        if harness_of(entry) in gpu_agents and session and not agent_exited(session):
+            return key
+    return None
+
+
+def answer_keys(plan: list[dict]) -> list[tuple[str, str]]:
+    """The keys that answer Claude Code's question dialog. `plan` has one entry per question, in order:
+    `options` (how many it has), `multi`, `picks` (1-based option numbers) and `text` (his own words, or None).
+    Learned against Claude Code 2.1.322 on 28 Nov 2026, and checked again under its fullscreen renderer: a number picks a single-choice option and moves on; numbers
+    tick boxes and Tab moves on; "Type something" is the number after the options, then the words and Enter; with
+    more than one question or any tick boxes a review screen follows, where 1 submits."""
+    keys: list[tuple[str, str]] = []
+    for step in plan:
+        if step.get("text"):
+            keys += [
+                ("key", str(step["options"] + 1)),
+                ("text", step["text"]),
+                ("key", "Enter"),
+            ]
+        elif step.get("multi"):
+            keys += [("key", str(n)) for n in step["picks"]] + [("key", "Tab")]
+        else:
+            keys.append(("key", str(step["picks"][0])))
+    if len(plan) > 1 or any(step.get("multi") for step in plan):
+        keys += [("review", ""), ("key", "1")]
+    return keys
+
+
+def cmd_answer(args: argparse.Namespace) -> None:
+    """Type an answer into a stream's question dialog, checking the dialog is on screen before each step."""
+    name, target = reach(args.stream)
+    plan = json.loads(args.plan)
+
+    def screen() -> str:
+        return tmux("capture-pane", "-p", "-J", "-t", target, check=False).stdout
+
+    def wait_for(text: str, seconds: float = 5) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if text in screen():
+                return True
+            time.sleep(0.2)
+        return False
+
+    first = (plan[0].get("question") or "")[:24]
+    if not (wait_for("Enter to select", 2) and first in screen()):
+        raise Refused(f"{name} is not showing that question any more")
+    for kind, value in answer_keys(plan):
+        if kind == "review":
+            if not wait_for("Ready to submit"):
+                raise Refused(
+                    "the review screen did not appear; answer it in the terminal"
+                )
+        elif kind == "text":
+            tmux("send-keys", "-t", target, "-l", value)
+        else:
+            tmux("send-keys", "-t", target, value)
+        time.sleep(0.4)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if "Enter to select" not in screen():
+            print(f"answered {name}")
+            return
+        time.sleep(0.2)
+    raise Refused("the dialog is still open; check it in the terminal")
+
+
+def cmd_capture(args: argparse.Namespace) -> None:
+    """What a stream's terminal shows, as plain text: for agents that keep no transcript Desk can read.
+    Under Claude Code's fullscreen renderer this is only the screen, with no scrollback; Watch reads a Claude
+    stream's transcript instead, so that is enough."""
+    name, pane = reach(args.stream)
+    done = tmux(
+        "capture-pane", "-p", "-J", "-S", f"-{args.lines}", "-t", pane, check=False
+    )
+    if done.returncode != 0:
+        raise Refused(f"{name} is not open")
+    lines = [line.rstrip() for line in done.stdout.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    print(re.sub(r"\n{3,}", "\n\n", "\n".join(lines)))
+
+
+# --- Driving a stream from the phone ------------------------------------------------------------------------------
+
+# The keys Desk presses for him, by the name the phone sends and the name tmux knows. Words go through `desk send`.
+KEYS = {
+    "esc": "Escape",
+    "tab": "Tab",
+    "shift-tab": "BTab",
+    "enter": "Enter",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "space": "Space",
+    "backspace": "BSpace",
+    "pageup": "PPage",
+    "pagedown": "NPage",
+    "home": "Home",
+    "end": "End",
+    "ctrl-home": "C-Home",
+    "ctrl-end": "C-End",
+    "ctrl-c": "C-c",
+    "ctrl-d": "C-d",
+    "ctrl-o": "C-o",
+    "ctrl-b": "C-b",
+    "ctrl-r": "C-r",
+    "ctrl-l": "C-l",
+}
+ONE_CHARACTER = re.compile(r"^[a-z0-9]$")
+# A terminal at the desk that pressed a key this recently keeps its window's size.
+DESK_QUIET = 300
+# What a stream's window may be fitted to: a phone, or a browser window at a desk.
+SCREEN_COLS, SCREEN_ROWS = range(20, 401), range(8, 201)
+
+
+def leave_scroll_mode(pane: str) -> None:
+    """A pane left scrolled back at the desk takes every key for itself: leave that mode first."""
+    if (
+        tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}").stdout.strip()
+        == "1"
+    ):
+        tmux("send-keys", "-X", "-t", pane, "cancel", check=False)
+
+
+def cmd_key(args: argparse.Namespace) -> None:
+    """Press keys in a stream's agent, one after another: only the listed keys, a digit or a letter."""
+    unknown = [k for k in args.keys if k not in KEYS and not ONE_CHARACTER.match(k)]
+    if unknown:
+        raise Refused(f"{unknown[0]!r} is not a key Desk presses")
+    name, pane = reach(args.stream)
+    if args.expect:
+        on_screen = tmux("capture-pane", "-p", "-J", "-t", pane, check=False).stdout
+        if args.expect not in on_screen:
+            raise Refused(f"{name} is not showing that any more")
+    leave_scroll_mode(pane)
+    for i, key in enumerate(args.keys):
+        if i:
+            time.sleep(0.05)
+        if key in KEYS:
+            tmux("send-keys", "-t", pane, KEYS[key])
+        else:
+            tmux("send-keys", "-t", pane, "-l", key)
+    print(f"pressed {' '.join(args.keys)} on {name}")
+
+
+PANE_FACTS = (
+    "#{pane_width}\t#{pane_height}\t#{alternate_on}\t#{history_size}\t#{cursor_x}\t#{cursor_y}\t"
+    f"#{{cursor_flag}}\t#{{session_attached}}\t#{{session_activity}}\t#{{{FIT_MARK}}}"
+)
+
+
+def pane_facts(pane: str) -> dict:
+    told = tmux("display-message", "-p", "-t", pane, PANE_FACTS).stdout.rstrip("\n")
+    cols, rows, alt, history, x, y, cursor, attached, touched, fitted = told.split("\t")
+    return {
+        "cols": int(cols),
+        "rows": int(rows),
+        "alt": alt == "1",
+        "history": int(history),
+        "cursor": {"x": int(x), "y": int(y)} if cursor == "1" else None,
+        "attached": attached != "0",
+        "touched_at": int(touched) if touched.isdigit() else None,
+        "fitted_at": int(fitted) if fitted.isdigit() else None,
+    }
+
+
+def desk_busy(facts: dict) -> bool:
+    """A terminal at the desk shows the stream and pressed a key in it within the last five minutes. Keys Desk
+    presses do not count: tmux's clock moves only for a real terminal."""
+    return bool(
+        facts["attached"]
+        and facts["touched_at"]
+        and time.time() - facts["touched_at"] < DESK_QUIET
+    )
+
+
+def cmd_screen(args: argparse.Namespace) -> None:
+    """A stream's screen as it stands, for the phone: its rows with their colours (terminal escape codes), its
+    size, the cursor, and how many older lines tmux keeps above it (`desk history` reads those; an agent drawing
+    full screen keeps none there)."""
+    name, pane = reach(args.stream)
+    facts = pane_facts(pane)
+    text = tmux(
+        "capture-pane", "-p", "-e", "-S", "0", "-E", str(facts["rows"] - 1), "-t", pane
+    ).stdout
+    rows = text.split("\n")[: facts["rows"]]
+    rows += [""] * (facts["rows"] - len(rows))
+    fitted_at = facts.pop("fitted_at")
+    print(
+        json.dumps(
+            facts
+            | {
+                "stream": name,
+                "fitted": fitted_at is not None,
+                "desk_busy": desk_busy(facts),
+                "text": "\n".join(rows),
+            }
+        )
+    )
+
+
+def cmd_history(args: argparse.Namespace) -> None:
+    """Older lines of a stream's terminal, from tmux's history, a page at a time. Lines are counted from the
+    oldest (0), so a page keeps its place while newer lines arrive: `--before` is where the last page began,
+    and without it the page ends at the line just above the screen."""
+    name, pane = reach(args.stream)
+    kept = pane_facts(pane)["history"]
+    to = kept if args.before is None else max(0, min(args.before, kept))
+    start = max(0, to - max(args.lines, 0))
+    text = ""
+    if start < to:
+        # tmux counts history lines back from the screen: the newest is -1.
+        text = tmux(
+            "capture-pane",
+            "-p",
+            "-e",
+            "-S",
+            str(start - kept),
+            "-E",
+            str(to - 1 - kept),
+            "-t",
+            pane,
+        ).stdout
+        text = "\n".join(text.split("\n")[: to - start])
+    print(
+        json.dumps(
+            {"stream": name, "history": kept, "from": start, "to": to, "text": text}
+        )
+    )
+
+
+def give_back(pane: str) -> None:
+    """A window fitted to the phone goes back to the size of the terminal showing it. tmux keeps a size it was
+    given by hand until told otherwise, so: size it to its terminals first, then let tmux size it again."""
+    tmux("resize-window", "-A", "-t", pane, check=False)
+    tmux("set-option", "-w", "-u", "-t", pane, "window-size", check=False)
+    tmux("set-option", "-w", "-u", "-t", pane, FIT_MARK, check=False)
+
+
+def hand_back(sessions: dict[str, dict]) -> None:
+    """Give back every phone-fitted window whose stream a desk terminal has switched to or typed in since. `desk ls`
+    runs this, and Desk reads `desk ls` every few seconds, so a key at the desk brings the desk's size back."""
+    for session in sessions.values():
+        fitted, touched = session.get("fitted_at"), session.get("touched_at")
+        if fitted is not None and touched is not None and touched > fitted:
+            give_back(session["pane"])
+
+
+def cmd_fit(args: argparse.Namespace) -> None:
+    """Fit a stream's window to the phone, so its agent draws for a screen that narrow; or give it back."""
+    name, pane = reach(args.stream)
+    if args.restore:
+        give_back(pane)
+        print(f"{name} is back to the desk's size")
+        return
+    if args.cols not in SCREEN_COLS or args.rows not in SCREEN_ROWS:
+        raise Refused(f"{args.cols}x{args.rows} is not a screen's size")
+    if not args.force and desk_busy(pane_facts(pane)):
+        raise Refused(f"a desk terminal is using {name}: its size is left alone")
+    tmux("resize-window", "-t", pane, "-x", str(args.cols), "-y", str(args.rows))
+    tmux("set-option", "-w", "-t", pane, FIT_MARK, str(int(time.time())))
+    print(f"fitted {name} to {args.cols}x{args.rows}")
+
+
+def cmd_new(args: argparse.Namespace) -> None:
+    projects = read_json(config_file())
+    if args.project not in projects:
+        raise Refused(
+            f"no project {args.project!r}: desk project {args.project} <folder>"
+        )
+    key = stream_id(args.project, args.stream)
+    registry = read_json(registry_file())
+    runner = args.runner or read_json(runners_file()).get(args.project) or "tmux"
+    if runner == "aoe" and (args.agent != "claude" or args.worktree):
+        raise Refused(
+            "the Agent of Empires runner runs Claude, without desk's --worktree (AoE makes its own worktrees)"
+        )
+    if args.agent in gpu_slot_harnesses():
+        holder = local_slot_holder(registry, open_sessions())
+        if holder:
+            raise Refused(
+                f"the local GPU slot is exclusive and {holder} is using it: desk park {holder} first"
+            )
+    if key in registry:
+        raise Refused(
+            f"{key} exists: desk attach {key}, or desk restore {key} if it is down"
+        )
+    root = Path(projects[args.project])
+    folder = Path(args.dir).expanduser().resolve() if args.dir else root
+    existing_worktree = root / ".claude" / "worktrees" / args.stream
+    if not args.dir and existing_worktree.is_dir():
+        folder = existing_worktree
+        print(f"using the existing worktree {folder}")
+    elif not args.dir and not args.worktree:
+        near = near_miss(args.stream, worktrees_of(root))
+        if near:
+            raise Refused(
+                f"there is a worktree named {near!r}: did you mean that? "
+                f"To start {args.stream!r} in the project folder anyway, add --dir {root}"
+            )
+    entry = {
+        "id": key,
+        "project": args.project,
+        "stream": args.stream,
+        "dir": str(folder),
+        "history": [
+            segment(
+                args.agent,
+                str(uuid.uuid4())
+                if args.agent in claude_like_harnesses() and runner == "tmux"
+                else None,
+            )
+        ],
+        "runner": runner,
+        "created": int(time.time()),
+        "parked": False,
+        "worktree": args.stream if args.worktree else None,
+    }
+    sharing = [
+        row.get("name") or sid[:8]
+        for sid, row in claude_agents().items()
+        if row.get("cwd") == str(folder) and is_alive(row)
+    ]
+    if sharing:
+        print(
+            f"note: {len(sharing)} session(s) already work in this folder: {', '.join(sharing)}"
+        )
+    start(entry, resume=False, extra=args.extra, yolo=getattr(args, "yolo", False))
+    registry[key] = entry
+    write_json(registry_file(), registry)
+    print(f"{key} is running ({args.agent}). Open it with: desk attach {key}")
+
+
+def adoptable(project: str, stream: str) -> tuple[str, dict, dict]:
+    """(stream id, projects, registry) for a new stream of that name, or the reason there cannot be one."""
+    projects = read_json(config_file())
+    if project not in projects:
+        raise Refused(f"no project {project!r}: desk project {project} <folder>")
+    key = stream_id(project, stream)
+    registry = read_json(registry_file())
+    if key in registry:
+        raise Refused(f"{key} exists")
+    return key, projects, registry
+
+
+def adopt(
+    key: str, session_id: str, folder: str | None, projects: dict, registry: dict
+) -> None:
+    """Open a saved Claude conversation as the stream `key`, in the folder it was held in."""
+    if not has_conversation(session_id):
+        raise Refused(f"no saved conversation {session_id}")
+    project, stream = key.split("/", 1)
+    entry = {
+        "id": key,
+        "project": project,
+        "stream": stream,
+        "dir": str(
+            Path(folder).expanduser().resolve()
+            if folder
+            else Path(conversation_folder(session_id) or projects[project])
+        ),
+        "history": [segment("claude", session_id)],
+        "created": int(time.time()),
+        "parked": False,
+        "worktree": None,
+    }
+    start(entry, resume=True)
+    registry[key] = entry
+    write_json(registry_file(), registry)
+
+
+def cmd_adopt(args: argparse.Namespace) -> None:
+    key, projects, registry = adoptable(args.project, args.stream)
+    agents = claude_agents()
+    session_id = pick_conversation(args.session_id, agents, saved_conversations())
+    live = agents.get(session_id)
+    if is_alive(live):
+        raise Refused(
+            f"{live.get('name') or session_id} is still open in a terminal: exit it there first, then adopt, "
+            f"or desk move {args.session_id} {args.project} {args.stream}"
+        )
+    adopt(key, session_id, args.dir, projects, registry)
+    print(f"{key} is running with its conversation. Open it with: desk attach {key}")
+
+
+def cmd_move(args: argparse.Namespace) -> None:
+    """Move a Claude that runs outside desk, in a terminal tab, into desk: it is stopped where it runs, as
+    closing its tab would, and its conversation is opened again as a stream, which Desk can type into. Everything
+    that could refuse is checked before it is stopped."""
+    session_id, row = outside_desk(args.session)
+    name = row.get("name") or session_id[:8]
+    stream = args.stream or stream_name_from(
+        title_of(transcript_of(session_id)), session_id
+    )
+    key, projects, registry = adoptable(args.project, stream)
+    if not has_conversation(session_id):
+        raise Refused(f"no saved conversation {session_id}")
+    if row.get("status") == "busy" and not args.now:
+        raise Refused(
+            f"{name} is working: wait for it, or desk move {args.session} {args.project} {stream} --now"
+        )
+    os.kill(row["pid"], signal.SIGTERM)
+    deadline = time.monotonic() + 10
+    while still_running(row["pid"]) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if still_running(row["pid"]):
+        raise Refused(f"{name} did not stop: close it in its terminal, then desk adopt")
+    adopt(key, session_id, None, projects, registry)
+    print(
+        f"{key} is running with its conversation, moved from its terminal. Open it with: desk attach {key}"
+    )
+
+
+def project_of(folder: str, projects: dict[str, str]) -> str:
+    """The project whose folder holds this one, the deepest when several do. "other" when none does."""
+    holding = [
+        name
+        for name, root in projects.items()
+        if folder == root or folder.startswith(root.rstrip("/") + "/")
+    ]
+    return max(holding, key=lambda name: len(projects[name]), default="other")
+
+
+def unlisted(
+    registry: dict, agents: dict[str, dict], projects: dict[str, str]
+) -> list[dict]:
+    """Live interactive Claude sessions that are not desk streams, in the shape `ls --json` prints."""
+    mine = {
+        s.get("conversation") for entry in registry.values() for s in entry["history"]
+    }
+    panes = panes_by_tty()
+    rows = []
+    # A demo or test Desk can keep to Claude sessions under one folder (claude agents lists the whole machine).
+    under = os.environ.get("DESK_TABS_UNDER")
+    for session_id, seen in agents.items():
+        if (
+            session_id in mine
+            or seen.get("kind") != "interactive"
+            or not is_alive(seen)
+            or (under and not (seen.get("cwd") or "").startswith(under))
+        ):
+            continue
+        waiting = seen.get("waitingFor")
+        folder = seen.get("cwd", "")
+        rows.append(
+            {
+                "id": session_id,
+                "project": project_of(folder, projects),
+                "name": seen.get("name") or session_id[:8],
+                "agent": "claude",
+                "state": f"needs you: {waiting}"
+                if waiting
+                else seen.get("status") or "open",
+                "attached": "",
+                "dir": folder,
+                "in_desk": False,
+                "touched_at": None,
+                "session_id": session_id,
+                "pid": seen.get("pid"),
+                "transcript": transcript_of(session_id),
+                # Where Desk can type to it; None for a Claude outside tmux, which it can only watch.
+                "pane": pane_of_pid(seen.get("pid"), panes),
+            }
+        )
+    return sorted(rows, key=lambda row: (row["project"], row["name"]))
+
+
+def title_of(transcript: str | None) -> str | None:
+    """The title Claude gave a conversation, read from the end of its transcript."""
+    if not transcript:
+        return None
+    try:
+        with open(transcript, "rb") as file:
+            file.seek(0, os.SEEK_END)
+            file.seek(max(0, file.tell() - 256 * 1024))
+            tail = file.read().decode(errors="replace")
+    except OSError:
+        return None
+    titles = re.findall(
+        r'"type":\s*"ai-title",\s*"aiTitle":\s*("(?:[^"\\]|\\.)*")', tail
+    )
+    return json.loads(titles[-1]) if titles else None
+
+
+def stream_name_from(title: str | None, session_id: str) -> str:
+    """A stream name he can keep or change: the title in lower case with dashes, cut at a word."""
+    words = re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")
+    while len(words) > 32 and "-" in words:
+        words = words.rsplit("-", 1)[0]
+    return words[:32] or f"session-{session_id[:8]}"
+
+
+def cmd_tabs(_: argparse.Namespace) -> None:
+    registry = read_json(registry_file())
+    rows = unlisted(registry, claude_agents(), read_json(config_file()))
+    if not rows:
+        print("every live Claude session is a desk stream")
+        return
+    print(
+        f"{len(rows)} session(s) run in terminal tabs, not in desk. To move one: wait until it is idle, "
+        "then run its line: it stops Claude in its tab and opens the conversation as a stream. Change the "
+        "last word to rename it."
+    )
+    for row in rows:
+        title = title_of(row["transcript"])
+        project = row["project"] if row["project"] != "other" else "<project>"
+        name = stream_name_from(title, row["id"])
+        print(f"\n{row['project']}  {title or row['name']}  ({row['state']})")
+        print(
+            f"  desk move {row['id'][:8]} {project} {name} && desk attach {project}/{name}"
+        )
+
+
+def numbers(registry: dict) -> dict[str, int]:
+    """Each stream's number, to go to it by (Ctrl+Space then the number, in Desk): 1 for the stream made first.
+    A stream keeps its number while the ones made before it are still there."""
+    made = sorted(registry, key=lambda key: (registry[key].get("created") or 0, key))
+    return {key: n for n, key in enumerate(made, 1)}
+
+
+def claude_session(entry: dict) -> str | None:
+    """The Claude session id Desk's hooks and transcripts know a stream by, while it runs in Claude."""
+    return conversation_of(entry) if harness_of(entry) in claude_like_harnesses() else None
+
+
+def cmd_ls(args: argparse.Namespace) -> None:
+    registry = read_json(registry_file())
+    if not registry and not args.json:
+        print("no streams yet: desk new <project> <stream>")
+        return
+    sessions, agents = open_sessions(), claude_agents()
+    hand_back(sessions)
+    follow_clears(registry, sessions, agents)
+    if park_when_read(registry, sessions, agents):
+        sessions = open_sessions()
+    screen_panes = []
+    for entry in registry.values():
+        name = session_name(entry, sessions)
+        if name in sessions and harness_of(entry) in BUSY_ON_SCREEN:
+            screen_panes.append((name, sessions[name]["pane"]))
+    if screen_panes:
+        captured = capture_screens([pane for _name, pane in screen_panes])
+        for name, pane in screen_panes:
+            if pane in captured:
+                sessions[name]["screen"] = captured[pane]
+    rows = []
+    for key in sorted(registry):
+        entry = registry[key]
+        state, attached = state_of(entry, sessions, agents)
+        rows.append((key, harness_of(entry), state, attached, entry["dir"]))
+    if args.json:
+        number = numbers(registry)
+        listed = [
+            dict(zip(("id", "agent", "state", "attached", "dir"), row))
+            | {
+                "project": registry[row[0]]["project"],
+                "name": registry[row[0]]["stream"],
+                "number": number[row[0]],
+                "in_desk": True,
+                "touched_at": sessions.get(tmux_name(row[0]), {}).get("touched_at")
+                if row[3]
+                else None,
+                "session_id": claude_session(registry[row[0]]),
+                "pid": agents.get(claude_session(registry[row[0]]), {}).get("pid"),
+                "transcript": transcript_of(claude_session(registry[row[0]])),
+                "limit": limit_hit(registry[row[0]])
+                if row[2] in ("idle", "open")
+                else None,
+                "runner": runner_of(registry[row[0]]),
+            }
+            for row in rows
+        ]
+        if args.all:
+            listed += unlisted(registry, agents, read_json(config_file()))
+        print(json.dumps(listed, indent=2))
+        return
+    widths = [
+        max(
+            len(str(row[i]))
+            for row in rows + [("STREAM", "AGENT", "STATE", "OPEN", "")]
+        )
+        for i in range(4)
+    ]
+    for row in [("STREAM", "AGENT", "STATE", "OPEN", "FOLDER")] + rows:
+        print(
+            "  ".join(str(cell).ljust(widths[i]) for i, cell in enumerate(row[:4]))
+            + "  "
+            + row[4]
+        )
+
+
+# The stream list, with Desk's mark beside each stream (the format is in tmux/desk.conf).
+STREAM_LIST = ["choose-tree", "-Zs", "-O", "name", "-F", "#{E:@desk-list}"]
+# What Desk marks a stream's session with, most pressing first.
+MARKS = ("needs you", "idle")
+
+
+def next_stream(marked: list[tuple[str, str]], current: str) -> str | None:
+    """The session to go to from `current`: the first that needs him, else the first that is idle."""
+    for wanted in MARKS:
+        for mark, name in marked:
+            if mark == wanted and name != current:
+                return name
+    return None
+
+
+def cmd_mark(args: argparse.Namespace) -> None:
+    """Desk marks each stream's session with what it needs from him; tmux/desk.conf shows the marks."""
+    sessions = open_sessions()
+    registry = read_json(registry_file())
+    others = None
+    for pair in args.marks:
+        stream, _, given = pair.partition("=")
+        mark, _, note = given.partition("|")
+        name = (
+            session_name(registry[stream], sessions)
+            if stream in registry
+            else tmux_name(stream)
+        )
+        if name not in sessions:
+            # A Claude that is not a stream: mark the tmux session its pane is in, if it runs in one.
+            others = others if others is not None else (claude_agents(), panes_by_tty())
+            found = live_claude(stream, others[0])
+            name = found and others[1].get(tty_of(found[1].get("pid")), (None, None))[1]
+            if not name:
+                continue
+        target = "=" + name + ":"
+        if mark:
+            tmux("set-option", "-t", target, "@desk", mark, check=False)
+        else:
+            tmux("set-option", "-u", "-t", target, "@desk", check=False)
+        # A note goes with the mark, e.g. "finished|3 min ago".
+        if note:
+            tmux("set-option", "-t", target, "@desk_note", note, check=False)
+        else:
+            tmux("set-option", "-u", "-t", target, "@desk_note", check=False)
+    # Status lines redraw on a timer; show the change now.
+    clients = tmux("list-clients", "-F", "#{client_name}", check=False).stdout
+    for client in clients.splitlines():
+        tmux("refresh-client", "-S", "-t", client, check=False)
+
+
+# --- What happened in a segment, from each harness's own record --------------------------------------------------
+
+
+def record_of(seg: dict) -> Path | None:
+    """The file a segment's conversation is kept in by its harness."""
+    conversation = seg.get("conversation")
+    if not conversation:
+        return None
+    if seg["agent"] in claude_like_harnesses():
+        found = transcript_of(conversation)
+        return Path(found) if found else None
+    if seg["agent"] == "codex":
+        found = sorted(codex_sessions().glob(f"*/*/*/rollout-*-{conversation}.jsonl"))
+        return found[0] if found else None
+    if seg["agent"] == "agy":
+        path = (
+            agy_home()
+            / "brain"
+            / conversation
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        return path if path.exists() else None
+    return None
+
+
+def within(stamp: str | None, seg: dict) -> bool:
+    """Whether a record's time falls in the segment (a resumed conversation also holds earlier stretches)."""
+    if not stamp:
+        return True
+    at = epoch(stamp)
+    return at >= seg["started"] - 5 and (
+        seg.get("ended") is None or at <= seg["ended"] + 5
+    )
+
+
+def happened(seg: dict) -> dict:
+    """`{title, said: [(time, who, text)], commands, files, question, record}` for one segment; who is "user"
+    or "agent". Empty lists when the record cannot be read."""
+    found = {
+        "title": None,
+        "said": [],
+        "commands": [],
+        "files": [],
+        "question": None,
+        "record": record_of(seg),
+    }
+    if not found["record"]:
+        return found
+    read = {"codex": read_codex, "agy": read_agy}.get(seg["agent"], read_claude)
+    read(found["record"], seg, found)
+    if seg["agent"] == "agy":
+        found["title"] = agy_title(seg["conversation"])
+    return found
+
+
+def lines_of(path: Path):
+    with open(path, errors="replace") as record:
+        for line in record:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
+
+
+def read_claude(path: Path, seg: dict, found: dict) -> None:
+    asked: dict[str, object] = {}
+    for row in lines_of(path):
+        if row.get("type") == "ai-title":
+            found["title"] = row.get("aiTitle")
+            continue
+        if row.get("isSidechain") or not within(row.get("timestamp"), seg):
+            continue
+        content = (row.get("message") or {}).get("content")
+        at = row.get("timestamp")
+        if row.get("type") == "user" and not row.get("isMeta"):
+            blocks = (
+                content
+                if isinstance(content, list)
+                else [{"type": "text", "text": content}]
+            )
+            for block in blocks:
+                if block.get("type") == "tool_result":
+                    asked.pop(block.get("tool_use_id"), None)
+            text = "\n".join(
+                b.get("text") or "" for b in blocks if b.get("type") == "text"
+            ).strip()
+            if text and not text.startswith("<"):
+                found["said"].append((at, "user", text))
+        elif row.get("type") == "assistant" and isinstance(content, list):
+            for block in content:
+                if block.get("type") == "text" and block.get("text", "").strip():
+                    found["said"].append((at, "agent", block["text"].strip()))
+                elif block.get("type") == "tool_use":
+                    tool, given = block.get("name"), block.get("input") or {}
+                    if tool == "Bash" and given.get("command"):
+                        found["commands"].append(given["command"])
+                    elif tool in ("Edit", "Write", "NotebookEdit") and given.get(
+                        "file_path"
+                    ):
+                        found["files"].append(given["file_path"])
+                    elif tool == "AskUserQuestion":
+                        asked[block.get("id")] = given.get("questions")
+    found["question"] = next(reversed(asked.values()), None) if asked else None
+
+
+CODEX_COMMAND = re.compile(r'exec_command\(\{cmd:"((?:[^"\\]|\\.)*)"')
+PATCHED_FILE = re.compile(r"\*\*\* (?:Add|Update|Delete) File: (.+)")
+
+
+def read_codex(path: Path, seg: dict, found: dict) -> None:
+    for row in lines_of(path):
+        if not within(row.get("timestamp"), seg):
+            continue
+        item, at = row.get("payload") or {}, row.get("timestamp")
+        if row.get("type") != "response_item":
+            continue
+        if item.get("type") == "message" and item.get("role") in ("user", "assistant"):
+            text = "\n".join(
+                c.get("text") or "" for c in item.get("content") or []
+            ).strip()
+            if text and not text.startswith("<"):
+                found["said"].append(
+                    (at, "user" if item["role"] == "user" else "agent", text)
+                )
+        elif item.get("type") in ("custom_tool_call", "function_call"):
+            given = item.get("input") or item.get("arguments") or ""
+            for command in CODEX_COMMAND.findall(given):
+                found["commands"].append(json.loads(f'"{command}"'))
+            if item.get("name") in ("shell", "exec_command", "local_shell"):
+                try:
+                    command = json.loads(given).get("cmd") or json.loads(given).get(
+                        "command"
+                    )
+                except (ValueError, AttributeError):
+                    command = None
+                if command:
+                    found["commands"].append(
+                        command if isinstance(command, str) else shlex.join(command)
+                    )
+            found["files"] += PATCHED_FILE.findall(given)
+
+
+AGY_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def read_agy(path: Path, seg: dict, found: dict) -> None:
+    for row in lines_of(path):
+        if not within(row.get("created_at"), seg):
+            continue
+        at, content = row.get("created_at"), row.get("content") or ""
+        if row.get("type") == "USER_INPUT":
+            request = AGY_REQUEST.search(content)
+            text = (request.group(1) if request else content).strip()
+            if text:
+                found["said"].append((at, "user", text))
+        elif row.get("type") == "PLANNER_RESPONSE":
+            if content.strip():
+                found["said"].append((at, "agent", content.strip()))
+            for call in row.get("tool_calls") or []:
+                given = call.get("args") or {}
+                if call.get("name") == "ask_question" and isinstance(
+                    given.get("questions"), list
+                ):
+                    found["question"] = given["questions"]
+                if given.get("CommandLine"):
+                    found["commands"].append(given["CommandLine"])
+                found["files"] += [
+                    value
+                    for key, value in given.items()
+                    if isinstance(value, str)
+                    and ("File" in key or key.endswith("Path"))
+                    and "/" in value
+                ]
+
+
+def tail_rows(path: Path, size: int = 65536) -> list[dict]:
+    """The last whole records of a JSONL file, oldest first."""
+    try:
+        with open(path, "rb") as record:
+            record.seek(0, os.SEEK_END)
+            start = max(0, record.tell() - size)
+            record.seek(start)
+            data = record.read().decode(errors="replace").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in data[1:] if start else data:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def limit_hit(entry: dict) -> str | None:
+    """The harness's own words when the stream's last turn stopped in the last six hours because its plan ran out,
+    else None. Claude
+    records a rate_limit error; Codex ends the turn with usage_limit_exceeded. agy records nothing of the kind,
+    so Desk reads its plan's usage instead."""
+    seg = current(entry)
+    path = record_of(seg) if seg["agent"] in (*claude_like_harnesses(), "codex") else None
+    for row in reversed(tail_rows(path) if path else []):
+        # An old stop is not news: the plan has likely reset since (a stream restored days later).
+        if row.get("timestamp") and epoch(row["timestamp"]) < time.time() - 6 * 3600:
+            return None
+        if seg["agent"] == "codex":
+            event = row.get("payload") or {}
+            if row.get("type") == "event_msg" and event.get("type") in (
+                "task_complete",
+                "turn_aborted",
+                "task_started",
+            ):
+                error = event.get("error") or {}
+                return (
+                    error.get("message")
+                    if error.get("codex_error_info") == "usage_limit_exceeded"
+                    else None
+                )
+        elif row.get("type") == "assistant" and not row.get("isSidechain"):
+            if row.get("isApiErrorMessage") and row.get("error") != "rate_limit":
+                # Another API error in the record: the screen may still say the plan ran out.
+                return limit_on_screen(entry)
+            if row.get("error") != "rate_limit":
+                return None
+            content = (row.get("message") or {}).get("content") or []
+            return (
+                " ".join(
+                    b.get("text", "") for b in content if isinstance(b, dict)
+                ).strip()
+                or "rate limit"
+            )
+        elif (
+            row.get("type") == "user"
+            and not row.get("isMeta")
+            and isinstance((row.get("message") or {}).get("content"), str)
+        ):
+            return None
+    return None
+
+
+LIMIT_ON_SCREEN = re.compile(
+    r"(You've hit your [^\n]*limit[^\n]*|You've reached your [^\n]*limit[^\n]*)"
+)
+
+
+def limit_on_screen(entry: dict) -> str | None:
+    """What the agent's screen says when its plan ran out, e.g. "You've hit your session limit · resets 2:40pm"."""
+    pane = open_sessions().get(session_name(entry) or "", {}).get("pane")
+    if not pane:
+        return None
+    found = LIMIT_ON_SCREEN.search(
+        tmux("capture-pane", "-p", "-t", pane, check=False).stdout
+    )
+    return found.group(1).strip() if found else None
+
+
+def agy_title(conversation: str) -> str | None:
+    try:
+        db = sqlite3.connect(
+            f"file:{agy_home() / 'conversation_summaries.db'}?mode=ro", uri=True
+        )
+        row = db.execute(
+            "select title from conversation_summaries where conversation_id = ?",
+            (conversation,),
+        ).fetchone()
+        db.close()
+    except sqlite3.Error:
+        return None
+    return row[0] if row and row[0] else None
+
+
+def ask_desk(path: str, body: dict, timeout: float = 5) -> dict | None:
+    """Tell Desk on this machine something; its JSON reply ({} when it sends none), or None when it does not answer."""
+    request = urllib.request.Request(
+        os.environ.get("DESK_URL", "http://127.0.0.1:4475") + path,
+        method="POST",
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as reply:
+            text = reply.read()
+    except OSError:
+        return None
+    try:
+        return json.loads(text) if text else {}
+    except ValueError:
+        return {}
+
+
+def tell_desk(path: str, body: dict) -> bool:
+    """Tell Desk on this machine that something changed. False when it does not answer."""
+    return ask_desk(path, body) is not None
+
+
+# --- The handoff file a new harness starts from ------------------------------------------------------------------
+
+
+def handoff_segments(entry: dict, to: str) -> list[dict]:
+    """The segments the new harness has not seen: those since it last ran this stream, or all of them."""
+    history = entry["history"]
+    last = max((i for i, seg in enumerate(history) if seg["agent"] == to), default=-1)
+    return history[last + 1 :]
+
+
+def git(folder: str, *args: str) -> str:
+    try:
+        done = subprocess.run(
+            ["git", "-C", folder, *args],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return done.stdout.rstrip() if done.returncode == 0 else ""
+
+
+def when(stamp: str | None) -> str:
+    return time.strftime("%-d %b %H:%M", time.localtime(epoch(stamp))) if stamp else "?"
+
+
+def stretch(seg: dict) -> str:
+    started = time.strftime("%-d %b %H:%M", time.localtime(seg["started"]))
+    ended = (
+        time.strftime("%-d %b %H:%M", time.localtime(seg["ended"]))
+        if seg.get("ended")
+        else "now"
+    )
+    return f"{seg['agent']}, {started} to {ended}"
+
+
+def digest(entry: dict, seen: list[tuple[dict, dict]]) -> str:
+    """What happened, built from the records with no model: everything the new agent needs to carry on."""
+    said = [line for _seg, found in seen for line in found["said"]]
+    # Desk's own first message to a new harness is not his.
+    mine = [
+        line
+        for line in said
+        if line[1] == "user" and not line[2].startswith(FIRST_PROMPT[:30])
+    ]
+    replies = [line for line in said if line[1] == "agent"][-5:]
+    files = list(dict.fromkeys(f for _seg, found in seen for f in found["files"]))[-40:]
+    commands = [c for _seg, found in seen for c in found["commands"]][-30:]
+    title = next(
+        (found["title"] for _seg, found in reversed(seen) if found["title"]), None
+    )
+    question = seen[-1][1]["question"] if seen else None
+    folder = entry["dir"]
+    since = seen[0][0]["started"] if seen else int(time.time())
+    out = ["## What happened (built by Desk from the records, no model)", ""]
+    out += [f"Stream: {entry['id']}, in {folder}", f"Title: {title or 'none recorded'}"]
+    out += [
+        f"Covers: {'; '.join(stretch(seg) for seg, _found in seen) or 'nothing yet'}",
+        "",
+    ]
+    owner = owner_name()
+    out += [f"### {owner}'s messages, word for word", ""]
+    out += [f"[{when(at)}] {text}\n" for at, _who, text in mine] or ["(none)", ""]
+    out += ["### The agent's last replies", ""]
+    out += [f"[{when(at)}] {text}\n" for at, _who, text in replies] or ["(none)", ""]
+    out += (
+        ["### Files changed", ""]
+        + ([f"- {f}" for f in files] or ["(none recorded)"])
+        + [""]
+    )
+    out += (
+        ["### Recent commands", ""]
+        + ([f"- `{c.strip()}`" for c in commands] or ["(none recorded)"])
+        + [""]
+    )
+    if question:
+        out += [
+            "### Open question (asked, not answered)",
+            "",
+            json.dumps(question, indent=2),
+            "",
+        ]
+    branch = git(folder, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch:
+        status = git(folder, "status", "--short").splitlines()
+        out += ["### Git", "", f"Branch: {branch}", ""]
+        out += ["Status:", "```", "\n".join(status[:60]) or "clean", "```", ""]
+        out += [
+            "Changes not committed (diff stat):",
+            "```",
+            git(folder, "diff", "--stat", "HEAD") or "none",
+            "```",
+            "",
+        ]
+        log = git(folder, "log", f"--since=@{since}", "--oneline", "-50")
+        out += ["Commits since this stretch began:", "```", log or "none", "```", ""]
+    plans = sorted(Path(folder).glob(".planning/**/*.md"))
+    if plans:
+        out += ["### Planning files", ""] + [f"- {p}" for p in plans] + [""]
+        for plan in [p for p in plans if p.name == "task_plan.md"][:3]:
+            step = re.search(
+                r"## Next Step\n(.*?)(?:\n## |\Z)",
+                plan.read_text(errors="replace"),
+                re.DOTALL,
+            )
+            if step:
+                out += [f"Next step in {plan}:", step.group(1).strip(), ""]
+    return "\n".join(out)
+
+
+def write_handoff(entry: dict, to: str, note: str | None) -> Path:
+    """The handoff file: user note, optional summary (when Desk server is reachable), what Desk knows of the
+    stream, the digest, and where the full transcripts are. Kept outside the repo."""
+    seen = [(seg, happened(seg)) for seg in handoff_segments(entry, to)]
+    body = digest(entry, seen)
+    reply = ask_desk(
+        "/hooks/handoff", {"stream": entry["id"], "digest": body}, timeout=150
+    )
+    if reply is None:
+        summary = "No summary: Desk could not be reached. The digest below is complete."
+        known = "Desk could not be reached, so its directives, errands and questions for this stream are not listed."
+    else:
+        summary = reply.get("summary") or (
+            f"No summary: {reply.get('error') or 'DeepSeek gave none'}. The digest below is complete."
+        )
+        known = reply.get("desk") or "Desk has nothing pending for this stream."
+    source = harness_of(entry)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = (
+        home()
+        / "handoffs"
+        / entry["project"]
+        / entry["stream"]
+        / f"{stamp}-{source}-to-{to}.md"
+    )
+    records = [
+        f"- {stretch(seg)}: {found['record'] or 'no record found'}"
+        for seg, found in seen
+    ]
+    text = [
+        f"# Handoff: {entry['id']}, from {source} to {to}",
+        "",
+        f"Written {time.strftime('%-d %b %Y %H:%M')} by `desk switch`.",
+        "",
+    ]
+    if note:
+        text += [f"## {owner_name()}'s note", "", note, ""]
+    text += [
+        "## Summary (DeepSeek)",
+        "",
+        summary,
+        "",
+        "## What Desk knows of this stream",
+        "",
+        known,
+        "",
+    ]
+    text += [body, "", "## Full transcripts (open them as needed)", "", *records, ""]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(text))
+    return path
+
+
+# The new agent's first message. No apostrophes: the claude wrapper loses them on the way to sg.
+FIRST_PROMPT = (
+    "You are taking over the desk stream {stream} from {source}. Read the handoff file {path} first. "
+    "Open the transcripts it lists when you need more detail, then check git status and the recent commits. "
+    "Carry on from the next steps, and do not redo work that is already finished."
+)
+# The first message when the stream was parked: the new agent only reads, says where the work stands, and waits.
+# It opens as FIRST_PROMPT does, so the digest leaves it out of his messages too. No apostrophes either.
+READ_PROMPT = (
+    "You are taking over the desk stream {stream} from {source}. The user has paused this stream, so do not carry "
+    "on with the work yet. Read the handoff file {path} first, open the transcripts it lists when you need more "
+    "detail, then check git status and the recent commits. Change nothing: no edits, no new files, no builds or "
+    "tests, no commits or pushes. Then reply in a few lines with where the work stands, the next step you would "
+    "take, and anything you are unsure of, and stop there. Wait for the user to tell you when to go on."
+)
+# Each harness's read-only mode, so that reading turn cannot change the work even if the agent tried (agy's plan
+# mode holds under --dangerously-skip-permissions). A restore starts it without these, in its normal mode.
+READ_ONLY = {
+    "claude": ["--permission-mode", "plan"],
+    "codex": ["--sandbox", "read-only", "--ask-for-approval", "never"],
+    "agy": ["--mode", "plan"],
+}
+# What each harness asks the first time it runs in a folder, and its "yes" option; a switch answers yes, since the
+# stream already works there. Codex and agy select yes first; Claude selects "No, exit" first.
+TRUST_QUESTIONS = (
+    "Trust this folder?",
+    "Do you trust the contents of this project?",
+    "Do you trust the files in this folder?",
+    "Is this a project you created or one you trust?",
+)
+TRUST_YES = ("Yes, I trust this folder", "Trust and continue")
+TRUST_NO = ("No, exit", "Back to Agent Command Center")
+NO_HOOKS = (
+    "Codex and agy have no Claude hooks: this stream's questions are not held in Desk, and directives do not "
+    "arrive at a pause. Desk follows it from its screen."
+)
+
+
+def accept_trust(pane: str, seconds: float) -> bool:
+    """Answer the new harness's folder trust question yes if it shows one within `seconds`: move the cursor to the
+    yes option, then press Enter."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        screen = tmux("capture-pane", "-p", "-t", pane, check=False).stdout
+        if any(question in screen for question in TRUST_QUESTIONS):
+            for _move in range(4):
+                options = [
+                    line.strip()
+                    for line in screen.splitlines()
+                    if any(o in line for o in TRUST_YES + TRUST_NO)
+                ]
+                chosen = next((line for line in options if line[:1] in "❯›>"), "")
+                if any(yes in chosen for yes in TRUST_YES):
+                    tmux("send-keys", "-t", pane, "Enter")
+                    return True
+                tmux("send-keys", "-t", pane, "Down")
+                time.sleep(0.3)
+                screen = tmux("capture-pane", "-p", "-t", pane, check=False).stdout
+            return False
+        time.sleep(0.5)
+    return False
+
+
+def cmd_switch(args: argparse.Namespace) -> None:
+    """Carry a stream on in another harness: write the handoff, park the old agent, and start the new one in the
+    same tmux session and folder, told to read the handoff. Going back to a harness the stream used before
+    resumes that harness's own conversation. A parked stream stays paused unless --carry-on: the new agent reads
+    in its read-only mode, replies, and is parked again (park_when_read)."""
+    registry = read_json(registry_file())
+    entry = lookup(registry, args.stream)
+    source, to = harness_of(entry), args.to
+    wait = bool(entry.get("parked")) if args.wait is None else args.wait
+    if to == source:
+        raise Refused(f"{entry['id']} already runs in {to}")
+    if source not in SWITCHABLE:
+        raise Refused(
+            f"{entry['id']} runs in {source}; streams switch between {', '.join(SWITCHABLE)}"
+        )
+    if runner_of(entry) == "aoe":
+        raise Refused(
+            f"{entry['id']} runs under Agent of Empires: switching harness is for desk's own runner"
+        )
+    sessions = open_sessions()
+    session = sessions.get(tmux_name(entry["id"]))
+    if session:
+        state, _attached = state_of(entry, sessions, claude_agents())
+        if (state == "busy" or state.startswith("needs you")) and not args.now:
+            raise Refused(
+                f"{entry['id']} is in the middle of a turn ({state}): wait for it, or add --now to interrupt it"
+            )
+        if args.now:
+            tmux("send-keys", "-t", session["pane"], "Escape")
+            time.sleep(2)
+    remember_conversation(registry, entry)
+    path = write_handoff(entry, to, args.note)
+    tmux("kill-session", "-t", "=" + tmux_name(entry["id"]), check=False)
+    current(entry)["ended"] = int(time.time())
+    before = next(
+        (seg for seg in reversed(entry["history"]) if seg["agent"] == to), None
+    )
+    conversation = before and before.get("conversation")
+    if not conversation and to in claude_like_harnesses():
+        conversation = str(uuid.uuid4())
+    seg = segment(to, conversation)
+    seg["handoff"] = str(path)
+    if wait:
+        seg["reading"] = True
+    entry["history"].append(seg)
+    entry["parked"] = False
+    write_json(registry_file(), registry)
+    resume = bool(before and conversation) and (
+        to not in claude_like_harnesses() or has_conversation(conversation)
+    )
+    start(
+        entry,
+        resume=resume,
+        extra=READ_ONLY[to] if wait else None,
+        prompt=(READ_PROMPT if wait else FIRST_PROMPT).format(
+            stream=entry["id"], source=source, path=path
+        ),
+    )
+    pane = open_sessions().get(tmux_name(entry["id"]), {}).get("pane")
+    trusted = bool(pane) and accept_trust(pane, 8)
+    found = remember_conversation(registry, entry, wait=30)
+    said = [
+        f"{entry['id']} now runs in {to}"
+        + (
+            f", back in its own {to} conversation"
+            if resume
+            else ", in a new conversation"
+        )
+        + f". Handoff: {path}"
+    ]
+    if trusted:
+        said.append(f"{to} asked whether to trust {entry['dir']}; desk said yes.")
+    if wait:
+        said.append(
+            "It was paused, so it only reads the handoff, in its read-only mode, and says where the work stands; "
+            f"desk parks it again once it has replied. desk restore {entry['id']} carries on in its normal mode."
+        )
+    if to in ("codex", "agy"):
+        if not found:
+            said.append(
+                f"Its {to} conversation id was not found yet; desk looks again on the next restore."
+            )
+        said.append(NO_HOOKS)
+    print("\n".join(said))
+
+
+def cmd_seen(args: argparse.Namespace) -> None:
+    """He switched to a stream in tmux: tell Desk, so its just-finished mark goes. tmux runs this from its
+    client-session-changed and client-attached hooks (tmux/desk.conf). Quiet when Desk is not running."""
+    target_session = args.session
+    if target_session.startswith(VIEW_PREFIX):
+        grouped = tmux(
+            "display-message", "-p", "-t", "=" + target_session, "#{session_group}", check=False
+        ).stdout.strip()
+        if grouped:
+            target_session = grouped
+    session = open_sessions().get(target_session)
+    if session and session["fitted_at"] is not None:
+        give_back(session["pane"])
+    registry = read_json(registry_file())
+    stream = next(
+        (key for key, e in registry.items() if session_name(e) == target_session), None
+    )
+    if stream:
+        tell_desk("/hooks/seen", {"stream": stream})
+        return
+    panes = panes_by_tty()
+    for session_id, row in claude_agents().items():
+        if (
+            row.get("kind") == "interactive"
+            and panes.get(tty_of(row.get("pid")), (None, None))[1] == target_session
+        ):
+            tell_desk("/hooks/seen", {"stream": session_id})
+
+
+def cmd_rename(args: argparse.Namespace) -> None:
+    """Rename a stream: its tmux session live (the same agent keeps running in the same pane), its entry, and
+    Desk's rows for it. A stream stays in its project, because it works in that project's folder."""
+    registry = read_json(registry_file())
+    if args.prompt:
+        rename_prompt(registry, args.stream, args.client)
+        return
+    entry = lookup(registry, args.stream)
+    old = entry["id"]
+    if not args.name:
+        raise Refused("give the new name: desk rename <stream> <new-name>")
+    if "/" in args.name:
+        raise Refused(
+            "a stream stays in its project, whose folder it works in: give only the new stream name"
+        )
+    new = stream_id(entry["project"], args.name)
+    if new == old:
+        raise Refused(f"{old} already has that name")
+    if new in registry:
+        raise Refused(f"{new} exists: choose another name")
+    sessions = open_sessions()
+    if tmux_name(new) in sessions:
+        raise Refused(
+            f"a tmux session named {tmux_name(new)} is open: choose another name"
+        )
+    running = session_name(entry, sessions) in sessions
+    # An Agent of Empires session keeps the name AoE gave it; only the stream's entry moves.
+    if running and runner_of(entry) == "tmux":
+        tmux("rename-session", "-t", "=" + tmux_name(old), tmux_name(new))
+    del registry[old]
+    entry.update(id=new, stream=args.name)
+    registry[new] = entry
+    write_json(registry_file(), registry)
+    said = [
+        f"{old} is now {new}"
+        + (", with the same agent still running." if running else ".")
+    ]
+    if running and harness_of(entry) in claude_like_harnesses():
+        said.append(
+            "Claude keeps its own label for the conversation until the stream next restarts."
+        )
+    if not tell_desk("/hooks/renamed", {"from": old, "to": new}):
+        said.append(
+            f"Desk did not answer, so its questions and items for {old} keep the old name."
+        )
+    if args.client and running:
+        # tmux 3.2a refuses `display-message -c`; the renamed session reaches the terminal showing it.
+        tmux(
+            "display-message",
+            "-d",
+            "6000",
+            "-t",
+            "=" + tmux_name(new) + ":",
+            " ".join(said),
+            check=False,
+        )
+    else:
+        print("\n".join(said))
+
+
+def rename_prompt(registry: dict, session: str, client: str | None) -> None:
+    """Ctrl+Space $: ask for a stream's new name and rename it with desk; a session that is not a stream is
+    renamed by tmux as before."""
+    entry = next((e for e in registry.values() if session_name(e) == session), None)
+    target = ["-t", client] if client else []
+    if entry is None:
+        tmux(
+            "command-prompt",
+            *target,
+            "-I",
+            session,
+            "-p",
+            "Rename session:",
+            f"rename-session -t '={session}' -- '%%'",
+        )
+        return
+    shown = f" --client '{client}'" if client else ""
+    tmux(
+        "command-prompt",
+        *target,
+        "-I",
+        entry["stream"],
+        "-p",
+        f"Rename {entry['id']} to:",
+        f"run-shell -b \"desk rename{shown} '{entry['id']}' '%%'\"",
+    )
+
+
+def cmd_next(args: argparse.Namespace) -> None:
+    listed = tmux(
+        "list-sessions", "-F", "#{@desk}\t#{session_name}", check=False
+    ).stdout
+    marked = [
+        tuple(line.split("\t", 1)) for line in listed.splitlines() if "\t" in line
+    ]
+    name = next_stream(marked, args.current)
+    if not name:
+        # tmux 3.2a refuses `display-message -c`; a session target reaches the terminal showing it.
+        tmux(
+            "display-message",
+            "-t",
+            "=" + args.current + ":",
+            "nothing needs you",
+            check=False,
+        )
+        return
+    tmux("switch-client", "-c", args.client, "-t", "=" + name)
+
+
+def cmd_attach(args: argparse.Namespace) -> None:
+    inside = bool(os.environ.get("TMUX"))
+    base = ["tmux"] + (
+        ["-L", os.environ["DESK_TMUX_SOCKET"]]
+        if os.environ.get("DESK_TMUX_SOCKET")
+        else []
+    )
+    if not args.stream:
+        if not open_sessions():
+            raise Refused(
+                "nothing is open: desk restore, or desk new <project> <stream>"
+            )
+        os.execvp(
+            "tmux",
+            base + (STREAM_LIST if inside else ["attach-session", ";", *STREAM_LIST]),
+        )
+    entry = lookup(read_json(registry_file()), args.stream)
+    name = session_name(entry)
+    if name not in open_sessions():
+        raise Refused(f"{entry['id']} is not open: desk restore {entry['id']}")
+    os.execvp(
+        "tmux",
+        base
+        + (
+            ["switch-client", "-t", "=" + name]
+            if inside
+            else ["attach-session", "-t", "=" + name]
+        ),
+    )
+
+
+def type_into(pane: str, text: str, interrupt: bool) -> None:
+    if interrupt:
+        # Stop the agent's current turn first, as Esc does at the keyboard.
+        tmux("send-keys", "-t", pane, "Escape")
+        time.sleep(0.5)
+    tmux("set-buffer", "-b", "desk-send", "--", text)
+    tmux("paste-buffer", "-p", "-d", "-b", "desk-send", "-t", pane)
+    tmux("send-keys", "-t", pane, "Enter")
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    registry = read_json(registry_file())
+    sessions = open_sessions()
+    text = " ".join(args.text)
+    try:
+        chosen = targets(registry, args.target)
+    except Refused:
+        name, pane = reach(args.target)
+        type_into(pane, text, args.interrupt)
+        print(f"sent to {name}")
+        return
+    sent = 0
+    for entry in chosen:
+        name = session_name(entry, sessions)
+        if name not in sessions:
+            print(f"skipped {entry['id']}: not open")
+            continue
+        if runner_of(entry) == "tmux" and agent_exited(sessions[name]):
+            print(f"skipped {entry['id']}: its agent has exited")
+            continue
+        type_into(agent_pane(entry["id"]), text, args.interrupt)
+        print(f"sent to {entry['id']}")
+        sent += 1
+    if not sent:
+        raise Refused("nothing was sent")
+
+
+def cmd_park(args: argparse.Namespace) -> None:
+    registry = read_json(registry_file())
+    entry = lookup(registry, args.stream)
+    stop_agent(entry)
+    entry["parked"] = True
+    current(entry).pop("reading", None)
+    write_json(registry_file(), registry)
+    print(
+        f"{entry['id']} is parked; its conversation is kept. Reopen with: desk restore {entry['id']}"
+    )
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    registry = read_json(registry_file())
+    sessions = open_sessions()
+    chosen = [lookup(registry, wanted) for wanted in args.streams] or [
+        e for e in registry.values() if not e.get("parked")
+    ]
+    for entry in chosen:
+        if session_name(entry, sessions) in sessions:
+            print(f"{entry['id']} is already open")
+            continue
+        conversation = remember_conversation(registry, entry)
+        resume = (
+            bool(entry.get("aoe"))
+            if runner_of(entry) == "aoe"
+            else bool(conversation)
+            and (harness_of(entry) not in claude_like_harnesses() or has_conversation(conversation))
+        )
+        try:
+            start(entry, resume=resume)
+        except Refused as why:
+            print(f"{entry['id']} not restored: {why}")
+            continue
+        entry["parked"] = False
+        # Restored, it is his again: a switch's wait to park it after reading is over.
+        current(entry).pop("reading", None)
+        print(
+            f"{entry['id']} restored"
+            + ("" if resume else " (it had no conversation yet, so it starts fresh)")
+        )
+    write_json(registry_file(), registry)
+
+
+def clear_agy_status(entry: dict) -> None:
+    """Remove any active `desk-agy-hook` waiting file for this stream."""
+    folder = agy_status_dir()
+    if not folder.is_dir():
+        return
+    conv = conversation_of(entry)
+    sid = entry.get("id")
+    for path in folder.glob("*.json"):
+        data = read_json(path)
+        if not isinstance(data, dict):
+            continue
+        if (conv and data.get("conversation_id") == conv) or (
+            sid and data.get("stream") == sid
+        ):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def stop_agent(entry: dict) -> None:
+    """Stop a stream's agent by closing what runs it. Its conversation stays where the agent keeps it."""
+    clear_agy_status(entry)
+    if runner_of(entry) == "aoe":
+        aoe("session", "stop", entry["aoe"])
+    else:
+        tmux("kill-session", "-t", "=" + tmux_name(entry["id"]), check=False)
+
+
+def cmd_rm(args: argparse.Namespace) -> None:
+    """Forget a stream. An open one is refused unless `--park` stops its agent first. tmux names a stream by
+    its session (Ctrl+Space X runs this), which spells dots differently, so that name is taken too."""
+    registry = read_json(registry_file())
+    try:
+        entry = lookup(registry, args.stream)
+    except Refused:
+        entry = next(
+            (e for e in registry.values() if session_name(e) == args.stream), None
+        )
+        if not entry:
+            raise
+    if session_name(entry) in open_sessions():
+        if not args.park:
+            raise Refused(
+                f"{entry['id']} is open: desk park {entry['id']} first, or desk rm {entry['id']} --park"
+            )
+        stop_agent(entry)
+    del registry[entry["id"]]
+    write_json(registry_file(), registry)
+    print(f"{entry['id']} removed from desk; its conversation and files are untouched")
+
+
+def outside_desk(wanted: str) -> tuple[str, dict]:
+    """(session id, its row) of a live Claude that runs outside desk, by its id, the start of it, or its name.
+    One that is a desk stream's own agent is refused: a stream is parked, removed or switched as a stream."""
+    registry = read_json(registry_file())
+    agents = claude_agents()
+    # A stream's own Claude that started another conversation there is still that stream.
+    follow_clears(registry, open_sessions(), agents)
+    try:
+        entry = lookup(registry, wanted)
+    except Refused:
+        entry = None
+    found = None if entry else live_claude(wanted, agents)
+    if found:
+        entry = next(
+            (e for e in registry.values() if claude_session(e) == found[0]), None
+        )
+    if entry:
+        raise Refused(f"{entry['id']} is a desk stream: desk rm {entry['id']} --park")
+    if not found:
+        raise Refused(f"no Claude session {wanted!r} is running outside desk")
+    return found
+
+
+def still_running(pid: int) -> bool:
+    """False once a process has exited, even while its parent has yet to collect it."""
+    if Path("/proc").is_dir():
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return False
+        return state != "Z"
+    done = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    stat = done.stdout.strip()
+    return bool(stat) and not stat.startswith("Z")
+
+
+def cmd_end(args: argparse.Namespace) -> None:
+    """Stop a Claude that runs outside desk, in a terminal tab: Desk lists it while it lives and cannot type
+    into it. It is asked to stop as closing its tab would; its conversation stays on disk."""
+    session_id, row = outside_desk(args.session)
+    name = row.get("name") or session_id[:8]
+    if row.get("status") == "busy" and not args.now:
+        raise Refused(
+            f"{name} is working: wait for it, or desk end {args.session} --now"
+        )
+    os.kill(row["pid"], signal.SIGTERM)
+    deadline = time.monotonic() + 5
+    while still_running(row["pid"]) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    print(f"ended {name}; its conversation is kept: claude --resume {session_id}")
+
+
+def cmd_ui(args: argparse.Namespace) -> None:
+    """Launch the native Rust harness container (`bin/desk-ui`)."""
+    binary = os.environ.get("DESK_UI_BIN") or str(REPO / "bin" / "desk-ui")
+    if not (Path(binary).is_file() and os.access(binary, os.X_OK)):
+        raise Refused(
+            f"harness container binary not built yet ({binary}): run {REPO / 'scripts' / 'build-ui.sh'}"
+        )
+    argv = [binary, "--mode", args.mode]
+    if getattr(args, "popup", False):
+        argv.append("--popup")
+    if getattr(args, "client", None):
+        argv += ["--client", args.client]
+    if getattr(args, "current", None):
+        argv += ["--current", args.current]
+    if getattr(args, "new", False):
+        argv.append("--new")
+    os.execvp(binary, argv)
+
+
+def shell_requests_dir() -> Path:
+    return home() / "shell-requests"
+
+
+def shell_request_path(stream: str) -> Path:
+    return shell_requests_dir() / (stream.replace("/", "%2F") + ".json")
+
+
+def detect_current_stream(registry: dict) -> str | None:
+    """Resolve the current Desk stream from DESK_STREAM, TMUX_PANE session name, or exact cwd match."""
+    env_stream = os.environ.get("DESK_STREAM", "").strip()
+    if env_stream and env_stream in registry:
+        return env_stream
+
+    pane = os.environ.get("TMUX_PANE", "").strip()
+    if pane:
+        out = subprocess.run(
+            [
+                "tmux",
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{session_name}\t#{session_group}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        sess, _, group = out.partition("\t")
+        if sess.startswith(VIEW_PREFIX) and group:
+            sess = group
+        if sess:
+            for key, entry in registry.items():
+                if session_name(entry, {sess: {}}) == sess:
+                    return key
+
+    cwd = str(Path.cwd().resolve())
+    matches = [
+        key
+        for key, entry in registry.items()
+        if entry.get("dir") and str(Path(entry["dir"]).resolve()) == cwd
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise Refused(
+            f"multiple streams share {cwd} ({', '.join(sorted(matches))}): pass `desk shell <project/stream>`"
+        )
+    return None
+
+
+def wake_ui_instances() -> int:
+    """Ping every live desk-ui Unix datagram wake socket so pending shell requests open immediately."""
+    woken = 0
+    for sock_path in sorted(home().glob("ui-wake-*.sock")):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            sock.setblocking(False)
+            sock.sendto(b"1", str(sock_path))
+            woken += 1
+        except (ConnectionRefusedError, FileNotFoundError):
+            try:
+                sock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        finally:
+            sock.close()
+    return woken
+
+
+def cmd_shell(args: argparse.Namespace) -> None:
+    """Ask Desk's TUI (`desk-ui`) to open a stream's companion terminal (what Alt+t opens) for the user to run
+    sudo or interactive commands. Stages `--cmd` without ever executing it."""
+    req_dir = shell_requests_dir()
+
+    if args.list:
+        items = []
+        if req_dir.is_dir():
+            for path in sorted(req_dir.glob("*.json")):
+                try:
+                    items.append(json.loads(path.read_text()))
+                except (OSError, ValueError):
+                    continue
+        if args.json:
+            print(json.dumps(items, indent=2))
+            return
+        if not items:
+            print("no pending companion shell requests")
+            return
+        for item in items:
+            note = f" — {item['note']}" if item.get("note") else ""
+            cmd = f" | $ {item['cmd']}" if item.get("cmd") else ""
+            print(f"{item.get('stream', '?')}  ({item.get('cwd', '')}){note}{cmd}")
+        return
+
+    registry = read_json(registry_file())
+
+    if args.clear:
+        if args.stream == "all":
+            removed = 0
+            if req_dir.is_dir():
+                for path in req_dir.glob("*.json"):
+                    path.unlink(missing_ok=True)
+                    removed += 1
+            wake_ui_instances()
+            print(f"cleared {removed} companion shell request(s)")
+            return
+        target = (
+            lookup(registry, args.stream)["id"]
+            if args.stream
+            else detect_current_stream(registry)
+        )
+        if not target:
+            raise Refused(
+                "could not detect current stream: pass `desk shell <project/stream> --clear`"
+            )
+        shell_request_path(target).unlink(missing_ok=True)
+        wake_ui_instances()
+        print(f"cleared companion shell request for {target}")
+        return
+
+    cmd = args.cmd or ""
+    if "\n" in cmd or "\r" in cmd:
+        raise Refused(
+            "--cmd must be a single line (join steps with &&); desk shell stages the command without executing it"
+        )
+    cmd = cmd.strip()
+
+    if args.stream:
+        entry = lookup(registry, args.stream)
+        target = entry["id"]
+    else:
+        target = detect_current_stream(registry)
+        if not target:
+            raise Refused(
+                "could not detect current stream: pass `desk shell <project/stream>`"
+            )
+        entry = registry[target]
+
+    if args.cwd:
+        folder = Path(args.cwd).expanduser().resolve()
+        if not folder.is_dir():
+            raise Refused(f"{folder} is not a folder")
+        cwd = str(folder)
+    else:
+        cwd = entry["dir"]
+
+    payload = {
+        "id": uuid.uuid4().hex[:12],
+        "stream": target,
+        "cwd": cwd,
+        "cmd": cmd,
+        "note": (args.note or "").strip(),
+        "focus": not args.no_focus,
+        "created_at": int(time.time()),
+    }
+    write_json(shell_request_path(target), payload)
+    woken = wake_ui_instances()
+
+    if args.json:
+        print(json.dumps(payload | {"woken_ui": woken}, indent=2))
+        return
+    suffix = f" (staged: {cmd})" if cmd else ""
+    if woken > 0:
+        print(f"opened companion shell in desk TUI for {target}{suffix}")
+    else:
+        print(
+            f"queued companion shell for {target} (opens automatically when desk TUI is active){suffix}"
+        )
+
+
+def _parse_iso_utc(text: str | None) -> datetime.datetime | None:
+    if not text:
+        return None
+    raw = text.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    return dt.astimezone(datetime.UTC)
+
+
+def _format_iso_utc(dt: datetime.datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return dt.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _window_length_secs(plan_id: str, window_name: str, resets_at: datetime.datetime | None) -> int | None:
+    name = window_name.lower()
+    if name in ("5-hour", "five hour", "five-hour"):
+        return 5 * 3600
+    if name in ("7-day", "weekly", "week"):
+        return 7 * 86_400
+    m = re.match(r"^(\d+)-(hour|day)$", name)
+    if m:
+        qty = int(m.group(1))
+        return qty * (3600 if m.group(2) == "hour" else 86_400)
+    if plan_id == "openrouter" or name == "this month":
+        if resets_at is not None:
+            prev = (resets_at - datetime.timedelta(days=1)).replace(
+                day=1, hour=0, minute=0, second=0, microsecond=0
+            )
+            return max(int((resets_at - prev).total_seconds()), 86_400)
+        return 30 * 86_400
+    return None
+
+
+def _compute_pace(
+    used: float | None,
+    resets_at: datetime.datetime | None,
+    length: int | None,
+    history: list[tuple[datetime.datetime, float]],
+    now: datetime.datetime,
+) -> dict | None:
+    """Mirror Desk.Usage.Pace: burn rate, projected use at reset, pace word, and out_at."""
+    if used is None or resets_at is None or not length or length <= 0:
+        return None
+    if resets_at <= now:
+        return None
+    started = resets_at - datetime.timedelta(seconds=length)
+    elapsed = max((now - started).total_seconds(), 1.0)
+    left = max((resets_at - now).total_seconds(), 0.0)
+    if length <= 86_400:
+        lookback = 3600
+    elif length <= 14 * 86_400:
+        lookback = 6 * 3600
+    else:
+        lookback = 3 * 86_400
+
+    rate = used / elapsed
+    cutoff = now - datetime.timedelta(seconds=lookback)
+    if history:
+        earlier = [pt for pt in history if pt[0] <= cutoff]
+        anchor = earlier[-1] if earlier else history[0]
+        span = (now - anchor[0]).total_seconds()
+        if span >= 300 and (earlier or span >= lookback / 2):
+            delta = float(used) - float(anchor[1])
+            rate = max(delta / span, 0.0)
+
+    projected = float(used) + rate * left
+    frac = elapsed / length
+    if float(used) >= 100:
+        word = "Limit reached"
+    elif frac < 0.10 or len(history) < 3:
+        word = "Too early to tell"
+    elif projected >= 100:
+        word = "Runs out early"
+    elif projected >= 90:
+        word = "Tight"
+    elif projected >= 60:
+        word = "On pace"
+    else:
+        word = "Room to spare"
+
+    out_at = None
+    if projected >= 100 and float(used) < 100 and rate > 0:
+        out_at = _format_iso_utc(now + datetime.timedelta(seconds=round((100.0 - float(used)) / rate)))
+
+    return {
+        "word": word,
+        "out_at": out_at,
+        "projected": round(projected, 1),
+        "burn_h": round(rate * 3600, 2),
+        "burn_d": round(rate * 86_400, 1),
+    }
+
+
+def _ago_label(dt: datetime.datetime | None, now: datetime.datetime) -> str | None:
+    if dt is None:
+        return None
+    secs = max(int((now - dt).total_seconds()), 0)
+    if secs < 60:
+        return "read just now"
+    if secs < 3600:
+        return f"read {secs // 60}m ago"
+    if secs < 86_400:
+        return f"read {secs // 3600}h ago"
+    return f"read {dt.astimezone().strftime('%b %-d')}"
+
+
+def _until_label(dt: datetime.datetime | None, now: datetime.datetime) -> str:
+    if dt is None:
+        return "—"
+    if dt <= now:
+        return "reset"
+    secs = int((dt - now).total_seconds())
+    local_str = dt.astimezone().strftime("%a %-d %b %H:%M")
+    if secs < 3600:
+        rel = f"in {max(secs // 60, 1)}m"
+    elif secs < 86_400:
+        rel = f"in {secs // 3600}h {(secs % 3600) // 60}m"
+    else:
+        rel = f"in {secs // 86_400}d {(secs % 86_400) // 3600}h"
+    return f"{local_str} ({rel})"
+
+
+def _read_codex_latest_rate_limits() -> tuple[datetime.datetime | None, list[dict]]:
+    base = Path(os.environ.get("DESK_CODEX_SESSIONS") or (Path.home() / ".codex" / "sessions")).expanduser()
+    if not base.is_dir():
+        return None, []
+    newest: Path | None = None
+    newest_mtime = -1.0
+    for path in base.glob("**/rollout-*.jsonl"):
+        try:
+            mt = path.stat().st_mtime
+        except OSError:
+            continue
+        if mt > newest_mtime:
+            newest_mtime = mt
+            newest = path
+    if not newest:
+        return None, []
+    try:
+        size = newest.stat().st_size
+        with newest.open("rb") as fh:
+            if size > 512_000:
+                fh.seek(size - 512_000)
+            chunk = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return None, []
+    for line in reversed(chunk.splitlines()):
+        if '"rate_limits"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        payload = row.get("payload") or {}
+        limits = payload.get("rate_limits")
+        read_at = _parse_iso_utc(row.get("timestamp"))
+        if not isinstance(limits, dict) or read_at is None:
+            continue
+        windows = []
+        for slot in (limits.get("primary"), limits.get("secondary")):
+            if not isinstance(slot, dict):
+                continue
+            used = slot.get("used_percent")
+            minutes = slot.get("window_minutes")
+            resets = slot.get("resets_at")
+            if not isinstance(used, (int, float)) or not isinstance(minutes, int):
+                continue
+            if minutes == 300:
+                wname = "5-hour"
+            elif minutes == 10_080:
+                wname = "7-day"
+            elif minutes % 1440 == 0:
+                wname = f"{minutes // 1440}-day"
+            else:
+                wname = f"{minutes // 60}-hour"
+            resets_dt = (
+                datetime.datetime.fromtimestamp(resets, tz=datetime.UTC)
+                if isinstance(resets, (int, float)) and resets > 0
+                else None
+            )
+            windows.append(
+                {
+                    "name": wname,
+                    "used": round(used),
+                    "resets_at": resets_dt,
+                    "length": minutes * 60,
+                }
+            )
+        if windows:
+            return read_at, windows
+    return None, []
+
+
+def _parse_agy_usage_output(out: str, now: datetime.datetime) -> list[dict]:
+    """Parse both tab-separated and multi-space aligned `agy -p /usage --output-format text` lines."""
+    local_tz = datetime.datetime.now().astimezone().tzinfo
+    windows = []
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not line or "Gemini" not in line or "%" not in line:
+            continue
+        parts = [p.strip() for p in line.split("\t")] if "\t" in line else re.split(r"\s{2,}", line)
+        if len(parts) < 4:
+            continue
+        group, wraw, pct_str, resets_raw = parts[0], parts[1], parts[2], parts[3]
+        if "Gemini" not in group:
+            continue
+        m_pct = re.match(r"^(\d+)%$", pct_str)
+        if not m_pct:
+            continue
+        left = int(m_pct.group(1))
+        wname = (
+            wraw.replace("Remaining", "")
+            .replace("Limit", "")
+            .strip()
+            .lower()
+            .replace("five hour", "5-hour")
+        )
+        resets_dt = _parse_iso_utc(resets_raw)
+        if resets_dt is None:
+            m_dt = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})", resets_raw)
+            if m_dt:
+                try:
+                    naive = datetime.datetime.strptime(
+                        f"{m_dt.group(1)} {m_dt.group(2)}", "%Y-%m-%d %H:%M"
+                    )
+                    resets_dt = naive.replace(tzinfo=local_tz).astimezone(datetime.UTC)
+                except ValueError:
+                    resets_dt = None
+        length = 5 * 3600 if wname == "5-hour" else 7 * 86_400
+        windows.append(
+            {
+                "name": wname,
+                "used": max(0, min(100, 100 - left)),
+                "resets_at": resets_dt,
+                "length": length,
+                "read_at": now,
+            }
+        )
+    return windows
+
+
+def _probe_live_gemini(now: datetime.datetime) -> list[dict]:
+    agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+    if not Path(agy_bin).is_file():
+        return []
+    try:
+        done = subprocess.run(
+            [agy_bin, "-p", "/usage", "--output-format", "text"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            cwd="/tmp",
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if done.returncode != 0:
+        return []
+    return _parse_agy_usage_output(done.stdout, now)
+
+
+def _probe_live_claude(now: datetime.datetime) -> dict[str, tuple[datetime.datetime, list[dict]]]:
+    binary = claude_binary()
+    if not binary:
+        return {}
+    req_lines = "\n".join(
+        json.dumps({"type": "control_request", "request_id": rid, "request": {"subtype": sub}})
+        for rid, sub in (("init", "initialize"), ("usage", "get_usage"))
+    ) + "\n"
+    args = [
+        binary,
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+    ]
+    try:
+        done = subprocess.run(
+            args,
+            input=req_lines,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            cwd="/tmp",
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    limits = None
+    for line in done.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        resp = row.get("response") or {}
+        if (
+            row.get("type") == "control_response"
+            and resp.get("request_id") == "usage"
+            and resp.get("subtype") == "success"
+        ):
+            inner = (resp.get("response") or {}).get("rate_limits")
+            if isinstance(inner, dict):
+                limits = inner
+                break
+    if not limits:
+        return {}
+    found: dict[str, tuple[datetime.datetime, list[dict]]] = {}
+    main_wins = []
+    for key, wname, length in (("five_hour", "5-hour", 5 * 3600), ("seven_day", "7-day", 7 * 86_400)):
+        slot = limits.get(key)
+        if isinstance(slot, dict) and isinstance(slot.get("utilization"), (int, float)):
+            main_wins.append(
+                {
+                    "name": wname,
+                    "used": round(slot["utilization"]),
+                    "resets_at": _parse_iso_utc(slot.get("resets_at")),
+                    "length": length,
+                }
+            )
+    if main_wins:
+        found["claude"] = (now, main_wins)
+    for scoped in limits.get("limits") or []:
+        if not isinstance(scoped, dict) or scoped.get("kind") != "weekly_scoped":
+            continue
+        pct = scoped.get("percent")
+        model = ((scoped.get("scope") or {}).get("model") or {}).get("display_name")
+        if isinstance(pct, (int, float)) and isinstance(model, str):
+            found[model.lower()] = (
+                now,
+                [
+                    {
+                        "name": "7-day",
+                        "used": round(pct),
+                        "resets_at": _parse_iso_utc(scoped.get("resets_at")),
+                        "length": 7 * 86_400,
+                    }
+                ],
+            )
+    return found
+
+
+def _read_db_usage_readings() -> dict[str, dict[str, list[tuple[datetime.datetime, float, datetime.datetime | None]]]]:
+    """Read usage_readings from local desk.db in read-only mode, grouped by plan -> window -> [(read_at, used, resets_at)]."""
+    db_path = home() / "desk.db"
+    if not db_path.is_file():
+        return {}
+    grouped: dict[str, dict[str, list[tuple[datetime.datetime, float, datetime.datetime | None]]]] = {}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute(
+                "SELECT plan, window, used, resets_at, read_at FROM usage_readings ORDER BY read_at ASC"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    for plan, window, used, resets_at, read_at in rows:
+        rdt = _parse_iso_utc(read_at)
+        if rdt is None or used is None:
+            continue
+        grouped.setdefault(str(plan), {}).setdefault(str(window), []).append(
+            (rdt, float(used), _parse_iso_utc(resets_at))
+        )
+    return grouped
+
+
+def _harness_fleet_summary() -> tuple[dict[str, dict], str | None]:
+    """Per-harness stream counts (live, working, parked, stopped) and local GPU slot holder."""
+    registry = read_json(registry_file())
+    sessions = open_sessions()
+    counts = {
+        a: {"live": 0, "working": 0, "parked": 0, "stopped": 0}
+        for a in configured_harnesses()
+    }
+    shell_name = Path(os.environ.get("SHELL", "/bin/sh")).name
+    for entry in registry.values():
+        agent = harness_of(entry)
+        bucket = counts.setdefault(agent, {"live": 0, "working": 0, "parked": 0, "stopped": 0})
+        sname = session_name(entry, sessions)
+        fact = sessions.get(sname) if sname else None
+        if fact is None:
+            if entry.get("parked"):
+                bucket["parked"] += 1
+            else:
+                bucket["stopped"] += 1
+        elif runner_of(entry) == "tmux" and fact.get("command") == shell_name:
+            bucket["stopped"] += 1
+        else:
+            bucket["live"] += 1
+            mark = fact.get("mark", "")
+            if mark in ("working", "busy"):
+                bucket["working"] += 1
+    return counts, local_slot_holder(registry, sessions)
+
+
+def _try_phoenix_usage() -> dict | None:
+    url_base = os.environ.get("DESK_URL")
+    if url_base is None:
+        if os.environ.get("DESK_HOME"):
+            return None
+        url_base = "http://127.0.0.1:4475"
+    url_base = url_base.strip().rstrip("/")
+    if not url_base:
+        return None
+    try:
+        with urllib.request.urlopen(f"{url_base}/api/cockpit/snapshot", timeout=0.35) as resp:
+            if resp.status != 200:
+                return None
+            snap = json.loads(resp.read().decode("utf-8"))
+            usage = snap.get("usage")
+            if isinstance(usage, dict) and usage.get("plans"):
+                return usage
+    except (OSError, ValueError, TimeoutError):
+        return None
+    return None
+
+
+def collect_usage(refresh: bool = False) -> dict:
+    """Collect clean per-harness consumption across Claude, Gemini (agy), Codex, OpenCode, OpenRouter, and configured custom harnesses."""
+    now = datetime.datetime.now(datetime.UTC)
+    fleet_counts, gpu_holder = _harness_fleet_summary()
+
+    if not refresh:
+        live = _try_phoenix_usage()
+        if live is not None:
+            return _attach_harness_summary(live, fleet_counts, gpu_holder, "phoenix", now)
+
+    db_data = _read_db_usage_readings()
+    live_claude: dict[str, tuple[datetime.datetime, list[dict]]] = {}
+    live_gemini: list[dict] = []
+    if refresh:
+        live_gemini = _probe_live_gemini(now)
+        live_claude = _probe_live_claude(now)
+
+    codex_read_at, codex_wins = _read_codex_latest_rate_limits()
+
+    plan_defs: list[tuple[str, str]] = [
+        ("claude", "Claude"),
+        ("gemini", "Gemini (agy)"),
+        ("codex", "Codex"),
+        ("openrouter", "OpenRouter"),
+    ]
+    known_ids = {p[0] for p in plan_defs}
+    # Dynamically include any scoped model plans present in live Claude or desk.db readings.
+    extra_plans = sorted((set(live_claude) | set(db_data)) - known_ids)
+    for idx, extra_plan in enumerate(extra_plans):
+        plan_defs.insert(1 + idx, (extra_plan, f"Claude {extra_plan.title()}"))
+
+    plans: list[dict] = []
+    for plan_id, display_name in plan_defs:
+        plan_db = db_data.get(plan_id, {})
+        windows_out: list[dict] = []
+        latest_read: datetime.datetime | None = None
+
+        if plan_id in live_claude:
+            latest_read, raw_wins = live_claude[plan_id]
+            for w in raw_wins:
+                hist = [
+                    (rdt, val)
+                    for rdt, val, res in plan_db.get(w["name"], [])
+                    if res == w["resets_at"]
+                ]
+                if latest_read and w["used"] is not None:
+                    hist.append((latest_read, float(w["used"])))
+                is_reset = bool(w["resets_at"] and w["resets_at"] <= now)
+                windows_out.append(
+                    {
+                        "name": w["name"],
+                        "used": w["used"],
+                        "resets_at": _format_iso_utc(w["resets_at"]),
+                        "reset": is_reset,
+                        "detail": None,
+                        "pace": None
+                        if is_reset
+                        else _compute_pace(w["used"], w["resets_at"], w["length"], hist, now),
+                    }
+                )
+        elif plan_id == "gemini" and live_gemini:
+            latest_read = now
+            for w in live_gemini:
+                hist = [
+                    (rdt, val)
+                    for rdt, val, res in plan_db.get(w["name"], [])
+                    if res and w["resets_at"] and abs((res - w["resets_at"]).total_seconds()) < 120
+                ]
+                hist.append((now, float(w["used"])))
+                is_reset = bool(w["resets_at"] and w["resets_at"] <= now)
+                windows_out.append(
+                    {
+                        "name": w["name"],
+                        "used": w["used"],
+                        "resets_at": _format_iso_utc(w["resets_at"]),
+                        "reset": is_reset,
+                        "detail": None,
+                        "pace": None
+                        if is_reset
+                        else _compute_pace(w["used"], w["resets_at"], w["length"], hist, now),
+                    }
+                )
+        elif plan_id == "codex" and codex_wins:
+            db_latest = max(
+                (pts[-1][0] for pts in plan_db.values() if pts), default=None
+            )
+            if db_latest is None or (codex_read_at and codex_read_at >= db_latest):
+                latest_read = codex_read_at
+                for w in codex_wins:
+                    hist = [
+                        (rdt, val)
+                        for rdt, val, res in plan_db.get(w["name"], [])
+                        if res == w["resets_at"]
+                    ]
+                    if codex_read_at:
+                        hist.append((codex_read_at, float(w["used"])))
+                    is_reset = bool(w["resets_at"] and w["resets_at"] <= now)
+                    windows_out.append(
+                        {
+                            "name": w["name"],
+                            "used": w["used"],
+                            "resets_at": _format_iso_utc(w["resets_at"]),
+                            "reset": is_reset,
+                            "detail": None,
+                            "pace": None
+                            if is_reset
+                            else _compute_pace(w["used"], w["resets_at"], w["length"], hist, now),
+                        }
+                    )
+
+        if not windows_out and plan_db:
+            for wname in sorted(plan_db):
+                pts = plan_db[wname]
+                if not pts:
+                    continue
+                rdt, used_val, resets_dt = pts[-1]
+                if latest_read is None or rdt > latest_read:
+                    latest_read = rdt
+                same_window = [(t, v) for t, v, r in pts if r == resets_dt]
+                length = _window_length_secs(plan_id, wname, resets_dt)
+                is_reset = bool(resets_dt and resets_dt <= now)
+                used_int = round(used_val)
+                windows_out.append(
+                    {
+                        "name": wname,
+                        "used": used_int,
+                        "resets_at": _format_iso_utc(resets_dt),
+                        "reset": is_reset,
+                        "detail": None,
+                        "pace": None
+                        if is_reset
+                        else _compute_pace(used_int, resets_dt, length, same_window, now),
+                    }
+                )
+
+        # Keep dynamically discovered scoped plans only when they have readings.
+        if plan_id not in ("claude", "gemini", "codex", "openrouter") and not windows_out:
+            continue
+
+        plans.append(
+            {
+                "id": plan_id,
+                "name": display_name,
+                "read": _ago_label(latest_read, now),
+                "windows": windows_out,
+            }
+        )
+
+    alerts = _build_usage_alerts(plans, now)
+    base = {"plans": plans, "alerts": alerts}
+    return _attach_harness_summary(
+        base, fleet_counts, gpu_holder, "live" if refresh else "local", now
+    )
+
+
+def _build_usage_alerts(plans: list[dict], now: datetime.datetime) -> list[dict]:
+    def room_hint(except_id: str) -> str:
+        with_room = []
+        for p in plans:
+            pid = p["id"]
+            if pid not in ("claude", "codex", "gemini") or pid == except_id:
+                continue
+            active_used = [
+                w["used"]
+                for w in p.get("windows", [])
+                if not w.get("reset") and isinstance(w.get("used"), (int, float))
+            ]
+            peak = max(active_used, default=0) if p.get("windows") else None
+            if peak is not None and peak < 75:
+                with_room.append(f"{p['name']} ({peak}%)")
+        if not with_room:
+            return " No other plan has much room."
+        return f" Room left: {', '.join(with_room)}."
+
+    alerts: list[dict] = []
+    for p in plans:
+        pid = p["id"]
+        if pid == "openrouter":
+            continue
+        for w in p.get("windows", []):
+            if w.get("reset"):
+                continue
+            used = w.get("used")
+            resets_dt = _parse_iso_utc(w.get("resets_at"))
+            until = int(resets_dt.timestamp()) if resets_dt else int(now.timestamp()) + 7 * 86_400
+            if isinstance(used, (int, float)) and used >= 90:
+                alerts.append(
+                    {
+                        "key": f"used:{pid}:{w['name']}:{until}",
+                        "text": f"{p['name']} {w['name']} at {int(used)}% (resets {_until_label(resets_dt, now)}).{room_hint(pid)}",
+                        "until": until,
+                    }
+                )
+            elif (w.get("pace") or {}).get("word") == "Runs out early":
+                out_dt = _parse_iso_utc(w["pace"].get("out_at"))
+                out_str = out_dt.astimezone().strftime("%a %H:%M") if out_dt else "early"
+                alerts.append(
+                    {
+                        "key": f"early:{pid}:{w['name']}:{until}",
+                        "text": f"{p['name']} {w['name']} runs out early (~{out_str}).{room_hint(pid)}",
+                        "until": until,
+                    }
+                )
+    return alerts
+
+
+def _attach_harness_summary(
+    usage: dict,
+    fleet_counts: dict[str, dict],
+    gpu_holder: str | None,
+    source: str,
+    now: datetime.datetime,
+) -> dict:
+    plan_by_id = {p["id"]: p for p in usage.get("plans", [])}
+    harnesses = configured_harnesses()
+    gpu_agents = gpu_slot_harnesses()
+    ordered_defs: list[tuple[str, str, str | None]] = [
+        ("claude", "Claude", "claude"),
+        ("agy", "Gemini (agy)", "gemini"),
+        ("codex", "Codex", "codex"),
+        ("opencode", "OpenCode", None),
+    ]
+    seen_agents = {a for a, _, _ in ordered_defs}
+    for name, spec in harnesses.items():
+        if name not in seen_agents:
+            label = str(
+                spec.get("label")
+                or (f"{name.title()} (local GPU)" if name in gpu_agents else name.title())
+            )
+            ordered_defs.append((name, label, None))
+            seen_agents.add(name)
+    for name in sorted(fleet_counts):
+        if name not in seen_agents:
+            ordered_defs.append((name, name.title(), None))
+
+    harness_rows = []
+    for agent, label, plan_id in ordered_defs:
+        fc = fleet_counts.get(agent, {"live": 0, "working": 0, "parked": 0, "stopped": 0})
+        peak = None
+        if plan_id and plan_id in plan_by_id:
+            active_used = [
+                w["used"]
+                for w in plan_by_id[plan_id].get("windows", [])
+                if not w.get("reset") and isinstance(w.get("used"), (int, float))
+            ]
+            if active_used:
+                peak = int(max(active_used))
+            elif plan_by_id[plan_id].get("windows"):
+                peak = 0
+        is_gpu = agent in gpu_agents
+        harness_rows.append(
+            {
+                "id": agent,
+                "name": label,
+                "plan_id": plan_id,
+                "peak_used": peak,
+                "streams_live": fc["live"],
+                "streams_working": fc["working"],
+                "streams_parked": fc["parked"],
+                "streams_stopped": fc["stopped"],
+                "exclusive_slot": "gpu" if is_gpu else None,
+                "gpu_holder": gpu_holder if is_gpu else None,
+            }
+        )
+    return {
+        "plans": usage.get("plans", []),
+        "alerts": usage.get("alerts", []),
+        "harnesses": harness_rows,
+        "gpu_holder": gpu_holder,
+        "source": source,
+        "generated_at": _format_iso_utc(now),
+    }
+
+
+def _bar(pct: int | None, width: int = 10) -> str:
+    if pct is None:
+        return "─" * width
+    clamped = max(0, min(100, int(pct)))
+    filled = round(clamped / 100 * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def cmd_usage(args: argparse.Namespace) -> None:
+    """Show clean consumption per harness: plan quotas, reset times, pace, GPU slot, and active stream counts."""
+    data = collect_usage(refresh=args.refresh)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+
+    now = datetime.datetime.now(datetime.UTC)
+    harness_by_plan = {
+        h["plan_id"]: h for h in data.get("harnesses", []) if h.get("plan_id")
+    }
+
+    def stream_cell(h: dict | None) -> str:
+        if not h:
+            return "—"
+        live = h["streams_live"]
+        work = h["streams_working"]
+        parked = h["streams_parked"]
+        parts = [f"{live} live" + (f" ({work} run)" if work else "")]
+        if parked:
+            parts.append(f"{parked} parked")
+        return ", ".join(parts)
+
+    rows: list[tuple[str, str, str, str, str, str, str]] = []
+    for plan in data.get("plans", []):
+        h = harness_by_plan.get(plan["id"])
+        sc = stream_cell(h) if plan["id"] != "openrouter" else "(Desk key)"
+        wins = plan.get("windows") or []
+        if not wins:
+            rows.append((plan["name"], "—", "—", _bar(None), "no reading", "—", sc))
+            continue
+        for idx, w in enumerate(wins):
+            is_reset = w.get("reset", False)
+            used = 0 if is_reset else w.get("used")
+            pct_str = f"{used:>3}%" if isinstance(used, (int, float)) else "  —"
+            resets_dt = _parse_iso_utc(w.get("resets_at"))
+            resets_str = "reset" if is_reset else _until_label(resets_dt, now)
+            pace = (w.get("pace") or {}).get("word") or ("Ready" if is_reset else "—")
+            if w.get("detail"):
+                pace = w["detail"]
+            rows.append(
+                (
+                    plan["name"] if idx == 0 else "",
+                    w["name"],
+                    pct_str,
+                    _bar(used),
+                    resets_str,
+                    pace,
+                    sc if idx == 0 else "",
+                )
+            )
+
+    for h in data.get("harnesses", []):
+        if h.get("exclusive_slot") == "gpu":
+            slot = f"busy ({h['gpu_holder']})" if h.get("gpu_holder") else "free"
+            rows.append(
+                (
+                    h["name"],
+                    "local GPU",
+                    "  —",
+                    f"{slot:<10}",
+                    "—",
+                    "1-slot lock",
+                    stream_cell(h),
+                )
+            )
+        elif not h.get("plan_id"):
+            rows.append(
+                (h["name"], "—", "  —", _bar(None), "—", "no plan meter", stream_cell(h))
+            )
+
+    headers = ("HARNESS", "WINDOW", "USED", "METER", "RESETS", "PACE / STATUS", "STREAMS")
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))
+    ]
+    print("  ".join(headers[i].ljust(widths[i]) for i in range(len(headers))))
+    print("─" * (sum(widths) + 2 * (len(headers) - 1)))
+    for r in rows:
+        print("  ".join(r[i].ljust(widths[i]) for i in range(len(headers))))
+
+    if data.get("alerts"):
+        print()
+        for al in data["alerts"]:
+            print(f"! {al['text']}")
+
+
+AGY_HOOK_NAME = "agent-desk"
+SKILL_MANAGED_MARKER = ".desk-managed"
+MANAGED_BINS = ("desk", "desk-ui", "desk-mcp", "desk-stop", "desk-ask", "desk-agy-hook")
+
+
+def install_manifest_file() -> Path:
+    return config_file().with_name("install-manifest.json")
+
+
+def agy_hooks_file() -> Path:
+    override = os.environ.get("DESK_AGY_HOOKS_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".gemini" / "config" / "hooks.json"
+
+
+def agy_hook_command_path() -> str:
+    hook_bin = REPO / "bin" / "desk-agy-hook"
+    if hook_bin.is_file():
+        return str(hook_bin)
+    return shutil.which("desk-agy-hook") or str(hook_bin)
+
+
+def agy_hook_spec(command_path: str) -> dict:
+    return {
+        "PreToolUse": [
+            {
+                "matcher": "ask_question",
+                "hooks": [
+                    {"type": "command", "command": command_path, "timeout": 5},
+                ],
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "ask_question",
+                "hooks": [
+                    {"type": "command", "command": command_path, "timeout": 5},
+                ],
+            }
+        ],
+        "Stop": [
+            {"type": "command", "command": command_path, "timeout": 5},
+        ],
+    }
+
+
+def install_agy_hooks(hooks_path: Path, command_path: str) -> tuple[str, dict | None]:
+    """Surgically merge only the `agent-desk` key into `agy`'s `hooks.json` without touching other hooks."""
+    existed = hooks_path.exists()
+    data: dict = {}
+    if existed:
+        try:
+            raw = hooks_path.read_text().strip()
+            parsed = json.loads(raw) if raw else {}
+        except (OSError, ValueError) as exc:
+            return (
+                f"skipped {hooks_path} (could not parse existing JSON: {exc})",
+                None,
+            )
+        if not isinstance(parsed, dict):
+            return (
+                f"skipped {hooks_path} (existing file is not a JSON object)",
+                None,
+            )
+        data = parsed
+
+    already_had = AGY_HOOK_NAME in data
+    data[AGY_HOOK_NAME] = agy_hook_spec(command_path)
+    write_json(hooks_path, data)
+    action = "updated" if already_had else ("merged into" if existed else "created")
+    meta = {
+        "path": str(hooks_path),
+        "hook_name": AGY_HOOK_NAME,
+        "created_file": not existed,
+    }
+    return (f"{action} {hooks_path} (key '{AGY_HOOK_NAME}')", meta)
+
+
+def remove_agy_hooks(
+    hooks_path: Path, hook_name: str, dry_run: bool = False
+) -> str | None:
+    """Remove only `hook_name` from `agy`'s `hooks.json`; delete file only if empty afterward."""
+    if not hooks_path.is_file():
+        return None
+    try:
+        raw = hooks_path.read_text().strip()
+        parsed = json.loads(raw) if raw else {}
+    except (OSError, ValueError) as exc:
+        return f"skipped {hooks_path} (unreadable/invalid JSON: {exc})"
+    if not isinstance(parsed, dict) or hook_name not in parsed:
+        return None
+    remaining = {k: v for k, v in parsed.items() if k != hook_name}
+    prefix = "[dry-run] would " if dry_run else ""
+    if not remaining:
+        if not dry_run:
+            hooks_path.unlink(missing_ok=True)
+        return f"{prefix}remove {hooks_path} (no other hooks remained)"
+    if not dry_run:
+        write_json(hooks_path, remaining)
+    return f"{prefix}remove '{hook_name}' from {hooks_path} (kept {len(remaining)} existing hook(s))"
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    """First-time setup: check dependencies, create config, wire agy hooks, and install the bundled agent skill."""
+    tmux_v = subprocess.run(
+        ["tmux", "-V"], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    ui_bin = os.environ.get("DESK_UI_BIN") or str(REPO / "bin" / "desk-ui")
+    ui_ok = Path(ui_bin).is_file() and os.access(ui_bin, os.X_OK)
+
+    print("agent-desk init\n")
+    print(f"  tmux:     {tmux_v or 'MISSING (install tmux first)'}")
+    build_hint = f"MISSING (run {REPO / 'scripts' / 'build-ui.sh'})"
+    print(f"  desk-ui:  {ui_bin if ui_ok else build_hint}")
+
+    detected: list[str] = []
+    detected_names: set[str] = set()
+    for name, spec in configured_harnesses().items():
+        binary = str(spec.get("binary") or name)
+        found = shutil.which(binary) or (
+            str(Path.home() / ".local" / "bin" / binary)
+            if (Path.home() / ".local" / "bin" / binary).is_file()
+            else None
+        )
+        if found:
+            detected.append(f"{name} ({found})")
+            detected_names.add(name)
+    print(f"  agents:   {', '.join(detected) if detected else 'none detected on PATH yet'}")
+
+    manifest_path = install_manifest_file()
+    manifest = read_json(manifest_path)
+    if not isinstance(manifest, dict):
+        manifest = {}
+    manifest["version"] = 1
+
+    cfg_path = user_config_file()
+    if not cfg_path.exists():
+        write_json(
+            cfg_path,
+            {
+                "owner": "User",
+                "project_colors": {},
+                "harnesses": {},
+            },
+        )
+        manifest["created_config"] = True
+        print(f"  config:   created {cfg_path}")
+    else:
+        print(f"  config:   kept existing {cfg_path}")
+
+    proj_path = config_file()
+    if not proj_path.exists():
+        write_json(proj_path, {})
+        manifest["created_projects"] = True
+        print(f"  projects: created {proj_path}")
+    else:
+        print(f"  projects: kept existing {proj_path} ({len(read_json(proj_path))} registered)")
+
+    if args.project:
+        pname, pdir = args.project
+        ns = argparse.Namespace(name=pname, dir=pdir, mkdir=True, runner=None)
+        cmd_project(ns)
+
+    hooks_path = agy_hooks_file()
+    should_wire_agy = not args.no_agy_hooks and (
+        args.agy_hooks
+        or "agy" in detected_names
+        or hooks_path.parent.is_dir()
+        or bool(os.environ.get("DESK_AGY_HOOKS_FILE"))
+    )
+    if should_wire_agy:
+        msg, meta = install_agy_hooks(hooks_path, agy_hook_command_path())
+        print(f"  agy hook: {msg}")
+        if meta is not None:
+            prev_agy = manifest.get("agy_hooks") if isinstance(manifest.get("agy_hooks"), dict) else {}
+            if prev_agy.get("path") == meta["path"] and "created_file" in prev_agy:
+                meta["created_file"] = prev_agy["created_file"]
+            manifest["agy_hooks"] = meta
+    elif args.no_agy_hooks:
+        print("  agy hook: skipped (--no-agy-hooks)")
+
+    bundled_skill = REPO / "skills" / "desk"
+    if not args.no_skill and bundled_skill.is_dir():
+        dest_root = (
+            Path(os.environ["DESK_SKILL_DIR"]).expanduser()
+            if os.environ.get("DESK_SKILL_DIR")
+            else Path.home() / ".agents" / "skills" / "desk"
+        )
+        dest_root.parent.mkdir(parents=True, exist_ok=True)
+        prev_skill = manifest.get("skill") if isinstance(manifest.get("skill"), dict) else {}
+        installed_by_desk = bool(prev_skill.get("installed_by_desk")) or (
+            dest_root / SKILL_MANAGED_MARKER
+        ).is_file()
+        if not dest_root.exists() or args.force:
+            shutil.copytree(bundled_skill, dest_root, dirs_exist_ok=True)
+            (dest_root / SKILL_MANAGED_MARKER).write_text("agent-desk\n")
+            installed_by_desk = True
+            print(f"  skill:    installed to {dest_root}")
+        else:
+            print(f"  skill:    kept existing {dest_root} (pass --force to overwrite)")
+
+        skill_meta: dict = {
+            "dir": str(dest_root),
+            "installed_by_desk": installed_by_desk,
+        }
+        if not os.environ.get("DESK_SKILL_DIR"):
+            claude_link = Path.home() / ".claude" / "skills" / "desk"
+            created_link = bool(prev_skill.get("created_claude_symlink"))
+            if not claude_link.exists() and not claude_link.is_symlink():
+                claude_link.parent.mkdir(parents=True, exist_ok=True)
+                claude_link.symlink_to(dest_root)
+                created_link = True
+                print(f"  symlink:  linked {claude_link} -> {dest_root}")
+            skill_meta["claude_symlink"] = str(claude_link)
+            skill_meta["created_claude_symlink"] = created_link
+        manifest["skill"] = skill_meta
+
+    write_json(manifest_path, manifest)
+
+    print("\nNext steps:")
+    if not read_json(proj_path):
+        print("  1. Register a project:  desk project my-app ~/path/to/my-app")
+        print("  2. Launch the TUI:      desk")
+    else:
+        print("  Launch the TUI:         desk")
+    print("\nUninstall cleanly later:  desk uninstall [--dry-run] [--purge]")
+
+
+def _is_path_under(target: Path, root: Path) -> bool:
+    try:
+        target.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def cmd_uninstall(args: argparse.Namespace) -> None:
+    """Surgically remove configs, hooks, skills, and symlinks installed by Desk without touching unrelated files."""
+    dry_run = bool(args.dry_run)
+    prefix = "[dry-run] would " if dry_run else ""
+    manifest_path = install_manifest_file()
+    manifest = read_json(manifest_path)
+    if not isinstance(manifest, dict):
+        manifest = {}
+
+    print("agent-desk uninstall" + (" (dry-run)" if dry_run else "") + "\n")
+    actions = 0
+
+    # 1) Antigravity (agy) hooks: remove ONLY the `agent-desk` key from hooks.json.
+    agy_meta = manifest.get("agy_hooks") if isinstance(manifest.get("agy_hooks"), dict) else {}
+    hooks_path = Path(agy_meta["path"]) if agy_meta.get("path") else agy_hooks_file()
+    hook_name = str(agy_meta.get("hook_name") or AGY_HOOK_NAME)
+    agy_msg = remove_agy_hooks(hooks_path, hook_name, dry_run=dry_run)
+    if agy_msg:
+        print(f"  agy hook: {agy_msg}")
+        actions += 1
+
+    # 2) Bundled Desk agent skill: remove ONLY what Desk installed/linked.
+    skill_meta = manifest.get("skill") if isinstance(manifest.get("skill"), dict) else {}
+    skill_dir = (
+        Path(skill_meta["dir"])
+        if skill_meta.get("dir")
+        else (
+            Path(os.environ["DESK_SKILL_DIR"]).expanduser()
+            if os.environ.get("DESK_SKILL_DIR")
+            else Path.home() / ".agents" / "skills" / "desk"
+        )
+    )
+    claude_link = (
+        Path(skill_meta["claude_symlink"])
+        if skill_meta.get("claude_symlink")
+        else (None if os.environ.get("DESK_SKILL_DIR") else Path.home() / ".claude" / "skills" / "desk")
+    )
+    if claude_link is not None and claude_link.is_symlink():
+        try:
+            points_to_desk_skill = claude_link.resolve() == skill_dir.resolve()
+        except OSError:
+            points_to_desk_skill = False
+        if skill_meta.get("created_claude_symlink") or (
+            points_to_desk_skill and (skill_dir / SKILL_MANAGED_MARKER).is_file()
+        ):
+            if not dry_run:
+                claude_link.unlink(missing_ok=True)
+            print(f"  symlink:  {prefix}remove {claude_link}")
+            actions += 1
+        else:
+            print(f"  symlink:  kept {claude_link} (not created by desk)")
+
+    if skill_dir.exists():
+        managed_skill = bool(skill_meta.get("installed_by_desk")) or (
+            skill_dir / SKILL_MANAGED_MARKER
+        ).is_file()
+        if managed_skill:
+            if not dry_run:
+                shutil.rmtree(skill_dir)
+            print(f"  skill:    {prefix}remove {skill_dir}")
+            actions += 1
+        else:
+            print(f"  skill:    kept {skill_dir} (pre-existing / not managed by desk)")
+
+    # 3) CLI symlinks in ~/.local/bin (only symlinks pointing into this Desk install or AGENT_DESK_HOME).
+    if not args.keep_bins:
+        bin_dir = Path(
+            os.environ.get("AGENT_DESK_BIN_DIR") or Path.home() / ".local" / "bin"
+        ).expanduser()
+        install_root = Path(
+            os.environ.get("AGENT_DESK_HOME") or Path.home() / ".local" / "share" / "agent-desk"
+        ).expanduser()
+        removed_bins: list[str] = []
+        for name in MANAGED_BINS:
+            link = bin_dir / name
+            if not link.is_symlink():
+                continue
+            target = Path(os.readlink(link))
+            if not target.is_absolute():
+                target = link.parent / target
+            if _is_path_under(target, REPO) or _is_path_under(target, install_root):
+                if not dry_run:
+                    link.unlink(missing_ok=True)
+                removed_bins.append(name)
+        if removed_bins:
+            print(
+                f"  binaries: {prefix}unlink {', '.join(removed_bins)} from {bin_dir}"
+            )
+            actions += 1
+
+    # 4) Transient agy-status files & manifest.
+    status_dir = agy_status_dir()
+    if status_dir.is_dir():
+        if not dry_run:
+            shutil.rmtree(status_dir, ignore_errors=True)
+        print(f"  status:   {prefix}remove {status_dir}")
+        actions += 1
+
+    if manifest_path.is_file():
+        if not dry_run:
+            manifest_path.unlink(missing_ok=True)
+        print(f"  manifest: {prefix}remove {manifest_path}")
+        actions += 1
+
+    # 5) Optional --purge for Desk's own config/state/install directories.
+    if args.purge:
+        for label, path in (
+            ("config", user_config_file()),
+            ("projects", config_file()),
+        ):
+            if path.is_file():
+                if not dry_run:
+                    path.unlink(missing_ok=True)
+                print(f"  {label:<8}  {prefix}remove {path}")
+                actions += 1
+        cfg_dir = config_file().parent
+        if cfg_dir.is_dir() and cfg_dir != home():
+            try:
+                if not any(cfg_dir.iterdir()):
+                    if not dry_run:
+                        cfg_dir.rmdir()
+                    print(f"  dir:      {prefix}remove empty {cfg_dir}")
+            except OSError:
+                pass
+        state_dir = home()
+        if state_dir.is_dir():
+            if not dry_run:
+                shutil.rmtree(state_dir, ignore_errors=True)
+            print(f"  state:    {prefix}remove {state_dir}")
+            actions += 1
+        install_root = Path(
+            os.environ.get("AGENT_DESK_HOME") or Path.home() / ".local" / "share" / "agent-desk"
+        ).expanduser()
+        if install_root.is_dir() and install_root.resolve() != REPO.resolve():
+            if not dry_run:
+                shutil.rmtree(install_root, ignore_errors=True)
+            print(f"  install:  {prefix}remove {install_root}")
+            actions += 1
+    else:
+        kept = [str(p) for p in (user_config_file(), config_file(), home()) if p.exists()]
+        if kept:
+            print(
+                "\n  Preserved user data (pass --purge to also remove):\n    - "
+                + "\n    - ".join(kept)
+            )
+
+    if actions == 0:
+        print("  Nothing desk-managed found to remove.")
+    elif dry_run:
+        print("\nDry run complete — no files were modified.")
+    else:
+        print("\nUninstall complete. Unrelated configs and running tmux sessions were left untouched.")
+
+
+def cmd_doctor(_: argparse.Namespace) -> None:
+    version = subprocess.run(
+        ["tmux", "-V"], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    print(f"tmux: {version or 'not found'}")
+    print(f"claude: {claude_binary() or 'not found'}")
+    print(f"projects: {config_file()} ({len(read_json(config_file()))})")
+    print(f"streams: {registry_file()} ({len(read_json(registry_file()))})")
+    print(f"tmux settings: {REPO / 'tmux' / 'desk.conf'}")
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(
+        prog="desk",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = top.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("project", help="list projects, or name a project's folder")
+    p.add_argument("name", nargs="?")
+    p.add_argument(
+        "dir",
+        nargs="?",
+        help="its folder (default: here, unless only --runner is given)",
+    )
+    p.add_argument(
+        "--mkdir",
+        action="store_true",
+        help="create the folder if it does not exist yet",
+    )
+    p.add_argument("--runner", choices=RUNNERS, help="what runs its streams by default")
+    p.set_defaults(run=cmd_project)
+
+    p = sub.add_parser("new", help="start a stream: its agent in its own tmux session")
+    p.add_argument("project")
+    p.add_argument("stream")
+    p.add_argument("--agent", choices=list(configured_harnesses()), default="claude")
+    p.add_argument(
+        "--runner",
+        choices=RUNNERS,
+        help="what runs it (default: the project's, else tmux)",
+    )
+    p.add_argument(
+        "--dir",
+        help="folder to work in (default: the project's, or the stream's existing worktree)",
+    )
+    p.add_argument(
+        "--worktree",
+        action="store_true",
+        help="have Claude Code make a git worktree named after the stream",
+    )
+    p.add_argument(
+        "--yolo",
+        action="store_true",
+        help="pass the harness's non-interactive/bypass-permissions flag (opt-in)",
+    )
+    p.add_argument("extra", nargs="*", help="after --, passed to the agent as it is")
+    p.set_defaults(run=cmd_new)
+
+    p = sub.add_parser("adopt", help="bring a saved Claude conversation in as a stream")
+    p.add_argument("session_id")
+    p.add_argument("project")
+    p.add_argument("stream")
+    p.add_argument("--dir")
+    p.set_defaults(run=cmd_adopt)
+
+    p = sub.add_parser(
+        "move",
+        help="move a Claude running in a terminal tab into desk, as a stream on the same conversation",
+    )
+    p.add_argument("session", help="its session id, the start of it, or its name")
+    p.add_argument("project")
+    p.add_argument(
+        "stream", nargs="?", help="the stream's name (default: from its title)"
+    )
+    p.add_argument("--now", action="store_true", help="even if it is working")
+    p.set_defaults(run=cmd_move)
+
+    p = sub.add_parser("ls", help="every stream and its state")
+    p.add_argument("--json", action="store_true")
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help="with --json: also live Claude sessions that are not streams yet",
+    )
+    p.set_defaults(run=cmd_ls)
+
+    p = sub.add_parser(
+        "attach", help="open a stream's terminal (no name: choose from a list)"
+    )
+    p.add_argument("stream", nargs="?")
+    p.set_defaults(run=cmd_attach)
+
+    p = sub.add_parser(
+        "mark",
+        help="Desk tells tmux what each stream needs: <stream>=<mark>[|note], empty to clear",
+    )
+    p.add_argument("marks", nargs="*")
+    p.set_defaults(run=cmd_mark)
+
+    p = sub.add_parser(
+        "next",
+        help="switch a terminal to the stream that needs him (tmux key Ctrl+Space a)",
+    )
+    p.add_argument("--client", required=True)
+    p.add_argument("--current", required=True)
+    p.set_defaults(run=cmd_next)
+
+    p = sub.add_parser(
+        "send", help="type a message into a stream, a project's streams, or all"
+    )
+    p.add_argument("target")
+    p.add_argument("text", nargs="+")
+    p.add_argument(
+        "--interrupt", action="store_true", help="stop the agent's current turn first"
+    )
+    p.set_defaults(run=cmd_send)
+
+    p = sub.add_parser("park", help="stop a stream's agent and keep its conversation")
+    p.add_argument("stream")
+    p.set_defaults(run=cmd_park)
+
+    p = sub.add_parser(
+        "restore",
+        help="reopen streams that are down (after a reboot), resuming each conversation",
+    )
+    p.add_argument("streams", nargs="*")
+    p.set_defaults(run=cmd_restore)
+
+    p = sub.add_parser(
+        "rm", help="forget a stream: a parked one, or an open one with --park"
+    )
+    p.add_argument("stream")
+    p.add_argument("--park", action="store_true", help="stop its agent first")
+    p.set_defaults(run=cmd_rm)
+
+    p = sub.add_parser(
+        "end", help="stop a Claude that runs outside desk, in a terminal tab"
+    )
+    p.add_argument("session", help="its session id, the start of it, or its name")
+    p.add_argument("--now", action="store_true", help="even if it is working")
+    p.set_defaults(run=cmd_end)
+
+    p = sub.add_parser(
+        "answer", help="type an answer into a stream's question dialog (Desk uses this)"
+    )
+    p.add_argument("stream")
+    p.add_argument(
+        "plan",
+        help="JSON: one entry per question (options, multi, picks, text, question)",
+    )
+    p.set_defaults(run=cmd_answer)
+
+    p = sub.add_parser(
+        "switch",
+        help="carry a stream on in another harness, with a handoff file it reads first",
+    )
+    p.add_argument("stream")
+    p.add_argument("--to", required=True, choices=SWITCHABLE)
+    p.add_argument("--note", help="a word for the new agent, put in the handoff file")
+    p.add_argument(
+        "--now", action="store_true", help="interrupt the agent if it is mid-turn"
+    )
+    then = p.add_mutually_exclusive_group()
+    then.add_argument(
+        "--wait",
+        dest="wait",
+        action="store_const",
+        const=True,
+        help="read the handoff only, reply, and be parked again (the default for a parked stream)",
+    )
+    then.add_argument(
+        "--carry-on",
+        dest="wait",
+        action="store_const",
+        const=False,
+        help="carry on with the work after reading (the default for an open stream)",
+    )
+    p.set_defaults(run=cmd_switch, wait=None)
+
+    p = sub.add_parser(
+        "rename",
+        help="rename a stream, live if it is open; Desk's questions and items follow it",
+    )
+    p.add_argument("stream")
+    p.add_argument(
+        "name", nargs="?", help="the new stream name (it stays in its project)"
+    )
+    p.add_argument(
+        "--prompt", action="store_true", help="ask in tmux (Ctrl+Space $ runs this)"
+    )
+    p.add_argument("--client", help="the tmux terminal to ask in and to answer on")
+    p.set_defaults(run=cmd_rename)
+
+    p = sub.add_parser("seen", help="tell Desk he looked at a stream (tmux runs this)")
+    p.add_argument("session")
+    p.set_defaults(run=cmd_seen)
+
+    p = sub.add_parser("capture", help="what a stream's terminal shows, as plain text")
+    p.add_argument("stream")
+    p.add_argument("--lines", type=int, default=200)
+    p.set_defaults(run=cmd_capture)
+
+    p = sub.add_parser(
+        "key", help="press keys in a stream's agent (Desk's phone screen uses this)"
+    )
+    p.add_argument("stream")
+    p.add_argument("keys", nargs="+", help=f"{', '.join(KEYS)}, a digit or a letter")
+    p.add_argument("--expect", help="press only while this text is on the screen")
+    p.set_defaults(run=cmd_key)
+
+    p = sub.add_parser(
+        "screen", help="a stream's screen as it stands, with colours and size, as JSON"
+    )
+    p.add_argument("stream")
+    p.set_defaults(run=cmd_screen)
+
+    p = sub.add_parser(
+        "history", help="older lines of a stream's terminal, a page at a time, as JSON"
+    )
+    p.add_argument("stream")
+    p.add_argument("--before", type=int, help="where the last page began (its `from`)")
+    p.add_argument("--lines", type=int, default=300)
+    p.set_defaults(run=cmd_history)
+
+    p = sub.add_parser(
+        "fit", help="fit a stream's window to the phone, or give it back to the desk"
+    )
+    p.add_argument("stream")
+    p.add_argument("--cols", type=int, default=56)
+    p.add_argument("--rows", type=int, default=48)
+    p.add_argument(
+        "--force", action="store_true", help="even while a desk terminal is using it"
+    )
+    p.add_argument(
+        "--restore", action="store_true", help="back to the desk terminal's size"
+    )
+    p.set_defaults(run=cmd_fit)
+
+    p = sub.add_parser(
+        "tabs",
+        help="live Claude sessions that are not streams yet, with the line that moves each",
+    )
+    p.set_defaults(run=cmd_tabs)
+
+    for subcmd, mode, desc in (
+        ("ui", "focus", "open the Desk CLI harness container (default when running `desk`)"),
+        ("wall", "wall", "open the harness container directly in Mission Control Wall view"),
+        ("split", "split", "open the harness container in multi-harness split view"),
+    ):
+        p = sub.add_parser(subcmd, help=desc)
+        p.add_argument("--popup", action="store_true", help="running inside a tmux popup overlay")
+        p.add_argument("--client", help="tmux client that opened the popup")
+        p.add_argument("--current", help="tmux session that was active when opened")
+        p.add_argument("--new", action="store_true", help="open directly into the New Stream modal")
+        p.set_defaults(run=cmd_ui, mode=mode)
+
+    p = sub.add_parser(
+        "shell",
+        help="open a stream's companion terminal in Desk TUI for the user (e.g. for sudo/interactive commands)",
+    )
+    p.add_argument(
+        "stream",
+        nargs="?",
+        help="target stream (default: auto-detect current stream from tmux/folder)",
+    )
+    p.add_argument(
+        "--cmd",
+        help="single-line command to stage in the terminal banner/prompt (never auto-executed)",
+    )
+    p.add_argument(
+        "--note",
+        help="short reason shown in the companion shell header",
+    )
+    p.add_argument(
+        "--cwd",
+        help="folder to open the shell in (default: the stream's folder/worktree)",
+    )
+    p.add_argument(
+        "--no-focus",
+        action="store_true",
+        help="open the shell drawer without stealing keyboard focus",
+    )
+    p.add_argument(
+        "--clear",
+        action="store_true",
+        help="dismiss a pending companion shell request (use `all` to clear every stream)",
+    )
+    p.add_argument(
+        "--list",
+        action="store_true",
+        help="list pending companion shell requests",
+    )
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_shell)
+
+    p = sub.add_parser(
+        "usage",
+        help="consumption per harness (Claude, Gemini/agy, Codex, OpenCode, OpenRouter, custom GPU harnesses)",
+    )
+    p.add_argument("--json", action="store_true")
+    p.add_argument(
+        "--refresh",
+        action="store_true",
+        help="actively probe live harness usage instead of reading cached local state",
+    )
+    p.set_defaults(run=cmd_usage)
+
+    p = sub.add_parser(
+        "init",
+        help="first-time setup: check dependencies, create config, wire agy hooks, and install the bundled agent skill",
+    )
+    p.add_argument(
+        "--no-skill",
+        action="store_true",
+        help="skip installing the bundled Desk agent skill",
+    )
+    p.add_argument(
+        "--no-agy-hooks",
+        action="store_true",
+        help="skip wiring Antigravity (agy) question/stop hooks in ~/.gemini/config/hooks.json",
+    )
+    p.add_argument(
+        "--agy-hooks",
+        action="store_true",
+        help="wire Antigravity (agy) hooks even if agy is not yet on PATH",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing installed Desk agent skill",
+    )
+    p.add_argument(
+        "--project",
+        nargs=2,
+        metavar=("NAME", "DIR"),
+        help="also register an initial project (creates folder if missing)",
+    )
+    p.set_defaults(run=cmd_init)
+
+    p = sub.add_parser(
+        "uninstall",
+        help="cleanly remove hooks, skills, and symlinks added by desk without touching unrelated configs",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview what would be removed without changing any files",
+    )
+    p.add_argument(
+        "--purge",
+        action="store_true",
+        help="also delete ~/.config/desk, ~/.local/state/desk, and ~/.local/share/agent-desk",
+    )
+    p.add_argument(
+        "--keep-bins",
+        action="store_true",
+        help="keep ~/.local/bin/desk* symlinks (remove only hooks and skill integrations)",
+    )
+    p.set_defaults(run=cmd_uninstall)
+
+    p = sub.add_parser("doctor", help="what desk can see on this machine")
+    p.set_defaults(run=cmd_doctor)
+    return top
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        argv = ["ui"]
+    # `desk new p s --runner aoe -- <agent args>`: what follows -- goes to the agent as it is, wherever the options
+    # sit (argparse fills the optional list too early when an option comes after the stream name).
+    passed: list[str] = []
+    if argv[:1] == ["new"] and "--" in argv:
+        cut = argv.index("--")
+        argv, passed = argv[:cut], argv[cut + 1 :]
+    args = parser().parse_args(argv)
+    if passed:
+        args.extra = [*args.extra, *passed]
+    try:
+        args.run(args)
+    except Refused as why:
+        print(f"desk: {why}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

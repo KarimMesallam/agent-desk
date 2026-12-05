@@ -1,0 +1,647 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::UnixDatagram;
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use crossbeam_channel::Sender;
+use serde::Deserialize;
+
+use crate::actions::desk_bin;
+use crate::model::{
+    AlarmState, CockpitSnapshot, HeldRequest, ProjectInfo, ShellRequest, StreamInfo, UsageState,
+    derive_state_label,
+};
+use crate::tmux::{TmuxClient, TmuxSessionFact, tmux_name};
+
+#[derive(Debug, Clone)]
+pub enum SyncEvent {
+    Snapshot(CockpitSnapshot),
+    ProjectsChanged(Vec<ProjectInfo>),
+    ShellRequests(Vec<ShellRequest>),
+    StreamChanged(StreamInfo),
+    StreamGone(String),
+    RequestChanged(HeldRequest),
+    UsageChanged(UsageState),
+    AlarmChanged(AlarmState),
+    DirectivesChanged(usize),
+    TmuxSessions(HashMap<String, TmuxSessionFact>),
+    DeskConnected(bool),
+}
+
+pub fn desk_url() -> String {
+    std::env::var("DESK_URL").unwrap_or_else(|_| "http://127.0.0.1:4475".to_string())
+}
+
+pub fn desk_home() -> PathBuf {
+    if let Ok(h) = std::env::var("DESK_HOME")
+        && !h.is_empty()
+    {
+        return PathBuf::from(h);
+    }
+    home_dir().join(".local").join("state").join("desk")
+}
+
+pub fn projects_file() -> PathBuf {
+    if std::env::var("DESK_HOME").ok().is_some_and(|s| !s.is_empty()) {
+        return desk_home().join("projects.json");
+    }
+    home_dir().join(".config").join("desk").join("projects.json")
+}
+
+pub fn shell_requests_dir() -> PathBuf {
+    desk_home().join("shell-requests")
+}
+
+pub fn shell_request_path(stream_id: &str) -> PathBuf {
+    shell_requests_dir().join(format!("{}.json", stream_id.replace('/', "%2F")))
+}
+
+pub fn wake_socket_path() -> PathBuf {
+    desk_home().join(format!("ui-wake-{}.sock", std::process::id()))
+}
+
+pub fn read_local_projects() -> Vec<ProjectInfo> {
+    let projects_map: HashMap<String, String> = std::fs::read_to_string(projects_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut projects: Vec<ProjectInfo> = projects_map
+        .into_iter()
+        .map(|(name, dir)| ProjectInfo { name, dir })
+        .collect();
+    projects.sort_by(|a, b| a.name.cmp(&b.name));
+    projects
+}
+
+pub fn read_shell_requests() -> Vec<ShellRequest> {
+    let dir = shell_requests_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(req) = serde_json::from_str::<ShellRequest>(&raw)
+            && !req.stream.is_empty()
+        {
+            out.push(req);
+        }
+    }
+    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.stream.cmp(&b.stream)));
+    out
+}
+
+pub fn remove_shell_request_file(stream_id: &str) {
+    let _ = std::fs::remove_file(shell_request_path(stream_id));
+}
+
+pub fn read_local_usage(refresh: bool) -> Result<UsageState, String> {
+    let bin = desk_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.args(["usage", "--json"]);
+    if refresh {
+        cmd.arg("--refresh");
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run desk usage: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("desk usage exited {}", out.status)
+        } else {
+            err
+        });
+    }
+    serde_json::from_slice::<UsageState>(&out.stdout)
+        .map_err(|e| format!("invalid desk usage JSON: {e}"))
+}
+
+pub struct WakeSocketGuard(pub PathBuf);
+
+impl Drop for WakeSocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+#[derive(Deserialize)]
+struct RegistrySegment {
+    agent: String,
+    #[serde(default)]
+    conversation: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AgyStatusFile {
+    #[serde(default)]
+    conversation_id: String,
+    #[serde(default)]
+    stream: String,
+    #[serde(default)]
+    pane: Option<String>,
+    #[serde(default)]
+    state: String,
+}
+
+fn read_agy_waiting_statuses() -> Vec<AgyStatusFile> {
+    let dir = desk_home().join("agy-status");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(st) = serde_json::from_str::<AgyStatusFile>(&raw)
+            && st.state.starts_with("needs you")
+        {
+            out.push(st);
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct RegistryEntry {
+    id: String,
+    project: String,
+    stream: String,
+    dir: String,
+    #[serde(default)]
+    history: Vec<RegistrySegment>,
+    #[serde(default)]
+    runner: Option<String>,
+    #[serde(default)]
+    created: i64,
+    #[serde(default)]
+    parked: bool,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    aoe: Option<String>,
+}
+
+/// Fast (< 8 ms) local snapshot straight from `streams.json`, `projects.json`, and `tmux list-panes`.
+/// Used both at frame 0 (instant startup!) and as automatic standalone fallback if Phoenix Desk is down.
+pub fn read_local_snapshot(tmux: &TmuxClient) -> (CockpitSnapshot, HashMap<String, TmuxSessionFact>) {
+    let sessions = tmux.list_sessions();
+    let projects = read_local_projects();
+    let agy_waiting = read_agy_waiting_statuses();
+
+    let reg_map: HashMap<String, RegistryEntry> =
+        std::fs::read_to_string(desk_home().join("streams.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+    let mut ordered_keys: Vec<(&String, &RegistryEntry)> = reg_map.iter().collect();
+    ordered_keys.sort_by(|a, b| a.1.created.cmp(&b.1.created).then(a.0.cmp(b.0)));
+    let numbers: HashMap<&str, usize> = ordered_keys
+        .iter()
+        .enumerate()
+        .map(|(i, (k, _))| (k.as_str(), i + 1))
+        .collect();
+
+    let shell_name = std::env::var("SHELL")
+        .ok()
+        .and_then(|p| PathBuf::from(p).file_name().map(|s| s.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "sh".to_string());
+
+    let mut streams = Vec::with_capacity(reg_map.len());
+    for entry in reg_map.values() {
+        let runner = entry.runner.as_deref().unwrap_or("tmux");
+        let agent = entry
+            .history
+            .last()
+            .map(|h| h.agent.clone())
+            .unwrap_or_else(|| "claude".to_string());
+        let conversation = entry
+            .history
+            .last()
+            .and_then(|h| h.conversation.as_deref());
+        let sess_name = resolve_session_name(entry, &sessions);
+        let fact = sess_name.as_deref().and_then(|n| sessions.get(n));
+
+        let (state, attached, touched_at, pane, finished_epoch) = match fact {
+            None => (
+                if entry.parked { "parked" } else { "down" }.to_string(),
+                false,
+                None,
+                None,
+                None,
+            ),
+            Some(f) => {
+                let agy_wait = if agent == "agy" {
+                    agy_waiting
+                        .iter()
+                        .find(|w| {
+                            conversation.is_some_and(|c| !c.is_empty() && w.conversation_id == c)
+                                || w.stream == entry.id
+                                || w.pane.as_deref() == Some(f.pane_id.as_str())
+                        })
+                        .map(|w| w.state.clone())
+                } else {
+                    None
+                };
+                let st = if runner == "tmux" && f.command == shell_name {
+                    "agent exited".to_string()
+                } else if let Some(waiting) = agy_wait {
+                    waiting
+                } else if !f.desk_mark.is_empty() {
+                    match f.desk_mark.as_str() {
+                        "needs you" => "needs you".to_string(),
+                        "working" => "busy".to_string(),
+                        "finished" | "idle" => "idle".to_string(),
+                        other => other.to_string(),
+                    }
+                } else {
+                    "idle".to_string()
+                };
+                let fin_ep = if f.desk_mark == "finished" && st == "idle" {
+                    let mins = parse_desk_note_mins(&f.desk_note).unwrap_or(0);
+                    Some(crate::model::unix_now() - mins * 60)
+                } else {
+                    None
+                };
+                (st, f.attached, f.touched_at, Some(f.pane_id.clone()), fin_ep)
+            }
+        };
+
+        let label = derive_state_label(&state).to_string();
+        streams.push(StreamInfo {
+            id: entry.id.clone(),
+            project: entry.project.clone(),
+            name: entry.stream.clone(),
+            number: numbers.get(entry.id.as_str()).copied(),
+            agent,
+            state,
+            state_label: label,
+            in_desk: true,
+            attached,
+            touched_at,
+            finished_at: None,
+            dir: Some(entry.dir.clone()),
+            title: None,
+            doing: None,
+            limit: None,
+            runner: Some(runner.to_string()),
+            pane,
+            steerable: true,
+            recent: Vec::new(),
+            tmux_session: sess_name,
+            worktree: entry.worktree.clone(),
+            busy_since: None,
+            finished_epoch,
+        });
+    }
+
+    (
+        CockpitSnapshot {
+            streams,
+            projects,
+            ..Default::default()
+        },
+        sessions,
+    )
+}
+
+fn parse_desk_note_mins(note: &str) -> Option<i64> {
+    let first = note.split_whitespace().next()?;
+    first.parse::<i64>().ok().filter(|&m| m >= 0)
+}
+
+fn resolve_session_name(
+    entry: &RegistryEntry,
+    sessions: &HashMap<String, TmuxSessionFact>,
+) -> Option<String> {
+    if entry.runner.as_deref() == Some("aoe") {
+        let aoe_id = entry.aoe.as_deref()?;
+        let tail = format!("_{}", &aoe_id[..aoe_id.len().min(8)]);
+        return sessions
+            .keys()
+            .find(|n| n.starts_with("aoe_") && n.ends_with(&tail))
+            .cloned();
+    }
+    Some(tmux_name(&entry.id))
+}
+
+/// Spawn the background Desk SSE + local tmux sync thread.
+pub fn spawn_sync_thread(tmux: TmuxClient, tx: Sender<SyncEvent>) {
+    // 1) Lightweight tmux metadata heartbeat (every 2 s) so session attachments, marks, and aoe
+    // session names stay accurate even when running standalone.
+    let tmux_poll = tmux.clone();
+    let tx_tmux = tx.clone();
+    let _ = thread::Builder::new()
+        .name("tmux-meta".into())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(2));
+            let sessions = tmux_poll.list_sessions();
+            if tx_tmux.send(SyncEvent::TmuxSessions(sessions)).is_err() {
+                break;
+            }
+        });
+
+    // 1b) Instant wakeup socket + 1s fallback watcher for agent `desk shell` requests,
+    // `desk-agy-hook` status wakes (byte '2'), and live `projects.json` edits.
+    let tx_watch = tx.clone();
+    let tmux_watch = tmux.clone();
+    let _ = thread::Builder::new()
+        .name("ui-watch".into())
+        .spawn(move || {
+            let sock_path = wake_socket_path();
+            if let Some(parent) = sock_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::remove_file(&sock_path);
+            let sock = UnixDatagram::bind(&sock_path).ok();
+            if let Some(ref s) = sock {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            }
+
+            let mut last_projects_mtime: Option<SystemTime> =
+                std::fs::metadata(projects_file()).ok().and_then(|m| m.modified().ok());
+            let mut last_reqs = read_shell_requests();
+            if !last_reqs.is_empty() && tx_watch.send(SyncEvent::ShellRequests(last_reqs.clone())).is_err() {
+                return;
+            }
+
+            let mut buf = [0u8; 64];
+            loop {
+                let woke_status = if let Some(ref s) = sock {
+                    match s.recv(&mut buf) {
+                        Ok(n) if n > 0 => buf[0] == b'2',
+                        _ => false,
+                    }
+                } else {
+                    thread::sleep(Duration::from_secs(1));
+                    false
+                };
+
+                if woke_status {
+                    let (snap, sessions) = read_local_snapshot(&tmux_watch);
+                    if tx_watch.send(SyncEvent::TmuxSessions(sessions)).is_err()
+                        || tx_watch.send(SyncEvent::Snapshot(snap)).is_err()
+                    {
+                        break;
+                    }
+                }
+
+                let cur_reqs = read_shell_requests();
+                if cur_reqs != last_reqs {
+                    last_reqs = cur_reqs.clone();
+                    if tx_watch.send(SyncEvent::ShellRequests(cur_reqs)).is_err() {
+                        break;
+                    }
+                }
+
+                let cur_mtime = std::fs::metadata(projects_file())
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                if cur_mtime != last_projects_mtime {
+                    last_projects_mtime = cur_mtime;
+                    let projs = read_local_projects();
+                    if tx_watch.send(SyncEvent::ProjectsChanged(projs)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+    // 1c) Lightweight local per-harness consumption poller (immediate on startup, then every 30 s)
+    // so Top Bar, Inspector, and Alt+u Usage modal stay populated even in standalone (`local`) mode.
+    let tx_usage = tx.clone();
+    let _ = thread::Builder::new()
+        .name("usage-poll".into())
+        .spawn(move || loop {
+            if let Ok(usage) = read_local_usage(false)
+                && tx_usage.send(SyncEvent::UsageChanged(usage)).is_err()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_secs(30));
+        });
+
+    // 2) Desk HTTP snapshot + real-time SSE subscriber (with automatic standalone fallback).
+    let _ = thread::Builder::new()
+        .name("desk-sse".into())
+        .spawn(move || {
+            let base = desk_url();
+            let agent = ureq::Agent::new_with_config(
+                ureq::config::Config::builder()
+                    .timeout_connect(Some(Duration::from_secs(2)))
+                    .build(),
+            );
+            let snap_agent = ureq::Agent::new_with_config(
+                ureq::config::Config::builder()
+                    .timeout_global(Some(Duration::from_secs(4)))
+                    .build(),
+            );
+
+            let mut consecutive_http_fails = 0u32;
+            loop {
+                let try_http = consecutive_http_fails == 0 || consecutive_http_fails.is_multiple_of(5);
+                let http_res = if try_http {
+                    fetch_snapshot(&snap_agent, &base)
+                } else {
+                    Err("backoff".into())
+                };
+                match http_res {
+                    Ok(mut snap) => {
+                        consecutive_http_fails = 0;
+                        enrich_tmux_names(&mut snap, &tmux);
+                        let _ = tx.send(SyncEvent::DeskConnected(true));
+                        if tx.send(SyncEvent::Snapshot(snap)).is_err() {
+                            break;
+                        }
+                        // Block on SSE stream until disconnect or channel drop.
+                        if !consume_sse(&agent, &base, &tx) {
+                            break;
+                        }
+                        let _ = tx.send(SyncEvent::DeskConnected(false));
+                    }
+                    Err(_) => {
+                        consecutive_http_fails = consecutive_http_fails.saturating_add(1);
+                        let _ = tx.send(SyncEvent::DeskConnected(false));
+                        let (snap, sessions) = read_local_snapshot(&tmux);
+                        if tx.send(SyncEvent::TmuxSessions(sessions)).is_err() {
+                            break;
+                        }
+                        if tx.send(SyncEvent::Snapshot(snap)).is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_secs(2));
+                    }
+                }
+            }
+        });
+}
+
+fn enrich_tmux_names(snap: &mut CockpitSnapshot, tmux: &TmuxClient) {
+    let sessions = tmux.list_sessions();
+    let reg_map: HashMap<String, RegistryEntry> =
+        std::fs::read_to_string(desk_home().join("streams.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+    for s in &mut snap.streams {
+        if let Some(e) = reg_map.get(&s.id) {
+            s.worktree = e.worktree.clone();
+            s.tmux_session = resolve_session_name(e, &sessions);
+        } else if s.in_desk {
+            s.tmux_session = Some(tmux_name(&s.id));
+        }
+    }
+}
+
+fn fetch_snapshot(agent: &ureq::Agent, base: &str) -> Result<CockpitSnapshot, String> {
+    let url = format!("{base}/api/cockpit/snapshot");
+    let mut resp = agent.get(&url).call().map_err(|e| e.to_string())?;
+    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+/// Returns `true` to reconnect, `false` if receiver closed (shutting down).
+fn consume_sse(agent: &ureq::Agent, base: &str, tx: &Sender<SyncEvent>) -> bool {
+    let url = format!("{base}/api/cockpit/events");
+    let Ok(resp) = agent.get(&url).call() else {
+        thread::sleep(Duration::from_secs(2));
+        return true;
+    };
+    let reader = BufReader::new(resp.into_body().into_reader());
+    let mut event_name = String::new();
+    let mut data_buf = String::new();
+
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.is_empty() {
+            if !event_name.is_empty() && !data_buf.is_empty() {
+                let keep_going = dispatch_sse(&event_name, &data_buf, tx);
+                event_name.clear();
+                data_buf.clear();
+                if !keep_going {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue; // keepalive comment
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            event_name = ev.trim().to_string();
+        } else if let Some(d) = line.strip_prefix("data:") {
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(d.trim());
+        }
+    }
+    thread::sleep(Duration::from_millis(750));
+    true
+}
+
+fn dispatch_sse(event: &str, data: &str, tx: &Sender<SyncEvent>) -> bool {
+    let ev = match event {
+        "stream_changed" => serde_json::from_str::<StreamInfo>(data).ok().map(SyncEvent::StreamChanged),
+        "stream_gone" => serde_json::from_str::<serde_json::Value>(data)
+            .ok()
+            .and_then(|v| v.get("id")?.as_str().map(str::to_string))
+            .map(SyncEvent::StreamGone),
+        "request_changed" => serde_json::from_str::<HeldRequest>(data)
+            .ok()
+            .map(SyncEvent::RequestChanged),
+        "usage_changed" => serde_json::from_str::<UsageState>(data)
+            .ok()
+            .map(SyncEvent::UsageChanged),
+        "alarm_changed" => serde_json::from_str::<AlarmState>(data)
+            .ok()
+            .map(SyncEvent::AlarmChanged),
+        "directives_changed" => serde_json::from_str::<serde_json::Value>(data)
+            .ok()
+            .and_then(|v| v.get("open")?.as_u64())
+            .map(|n| SyncEvent::DirectivesChanged(n as usize)),
+        _ => None,
+    };
+    if let Some(e) = ev {
+        return tx.send(e).is_ok();
+    }
+    true
+}
+
+pub fn post_answer(req_id: &str, answers: &HashMap<String, String>) -> Result<(), String> {
+    let url = format!("{}/api/cockpit/answer/{req_id}", desk_url());
+    let payload = serde_json::json!({ "answers": answers });
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .build(),
+    );
+    let mut resp = agent
+        .post(&url)
+        .header("content-type", "application/json")
+        .send(payload.to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    if status < 300 {
+        Ok(())
+    } else {
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Err(msg)
+    }
+}
+
+pub fn post_directive(text: &str, streams: &[String], mode: &str, to: &str) -> Result<(), String> {
+    let url = format!("{}/api/cockpit/directive", desk_url());
+    let payload = serde_json::json!({
+        "text": text,
+        "streams": streams,
+        "mode": mode,
+        "to": to,
+    });
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .build(),
+    );
+    let mut resp = agent
+        .post(&url)
+        .header("content-type", "application/json")
+        .send(payload.to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    if status < 300 {
+        Ok(())
+    } else {
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Err(msg)
+    }
+}

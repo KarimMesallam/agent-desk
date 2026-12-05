@@ -1,0 +1,11 @@
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+*.partial
+logs/
+**/logs/
+container/target/
+bin/desk-ui

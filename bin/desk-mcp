@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Desk's tool server for agents (MCP over stdio): file an errand for the user, say work is ready to land,
+or open a companion terminal in Desk TUI.
+
+Claude Code starts one of these per session. It knows which session it serves from the processes above it,
+and passes each filing to Desk on this machine.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DESK = os.environ.get("DESK_URL", "http://127.0.0.1:4475")
+
+INSTRUCTIONS = """Desk is where the user sees what needs them across all their projects.
+- When you are blocked on something only the user can do outside this conversation (a password, a login, a DNS \
+record, a payment, a word with another person), call `errand` once, then carry on with whatever does not \
+depend on it. Do not also write it to a file.
+- When a piece of work is finished, verified, and waits only for the user to land it (merge, deploy, publish), \
+call `ready`.
+- For a choice between options, ask with your normal question tool, not these.
+- When you finish a directive that came with a Desk id, call `done` with that id.
+- When the user has to run something, put each command in `commands`, one runnable command per item, exactly as they would paste it: no prose, no "then:", no placeholders to edit. Say in `where` where to run them (for example "On your computer" or "On the remote server"). Prefer one command they can paste locally, such as ssh -t host 'sudo mkdir -p /opt/app && sudo chown user:user /opt/app', over "log in, then run".
+- When the user needs to run a local sudo or interactive command right now for this stream, call `open_terminal` with a single-line `cmd` and short `note` (opens the Desk TUI companion shell and stages the command for review; never auto-executes)."""
+
+TEXT = {"type": "string"}
+TOOLS = [
+    {
+        "name": "errand",
+        "description": "File something only the user can do, outside this conversation. Returns at once; do not wait for them.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": TEXT
+                | {"description": "What the user should do, as a short instruction."},
+                "why": TEXT
+                | {"description": "What it unblocks, in one or two plain sentences."},
+                "minutes": {
+                    "type": "integer",
+                    "description": "Roughly how long it takes.",
+                },
+                "steps": TEXT
+                | {
+                    "description": "Steps that are not commands (pages to open, things to check), if any."
+                },
+                "where": TEXT
+                | {
+                    "description": "Where to run the commands, e.g. 'On your computer' or 'On the remote server'."
+                },
+                "commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Commands to run, in order, one runnable command per item, nothing else in them.",
+                },
+            },
+            "required": ["title", "why"],
+        },
+    },
+    {
+        "name": "ready",
+        "description": "Say that finished, verified work waits only for the user to land it. Returns at once.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": TEXT | {"description": "What is ready, in a few words."},
+                "why": TEXT
+                | {"description": "What it changes and how it was verified."},
+                "steps": TEXT
+                | {
+                    "description": "How to land it when it is not commands: the branch, the pull request, or the page."
+                },
+                "where": TEXT
+                | {
+                    "description": "Where to run the commands, e.g. 'On your computer' or 'On the remote server'."
+                },
+                "commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Commands to run, in order, one runnable command per item, nothing else in them.",
+                },
+            },
+            "required": ["title", "why"],
+        },
+    },
+]
+LANES = {"errand": "do", "ready": "land"}
+TOOLS.append(
+    {
+        "name": "done",
+        "description": "Tell Desk that a directive is done. Pass the id the directive came with.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": TEXT
+                | {
+                    "description": "The directive's Desk id, as given in the directive."
+                },
+                "note": TEXT
+                | {"description": "What was done, in one plain sentence (optional)."},
+            },
+            "required": ["id"],
+        },
+    }
+)
+TOOLS.append(
+    {
+        "name": "open_terminal",
+        "description": "Open the current stream's companion terminal in Desk TUI for the user (e.g. to run sudo or interactive commands). Stages `cmd` without executing it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cmd": TEXT
+                | {
+                    "description": "Single-line command to stage in the terminal banner/prompt for the user to review and run (optional; join steps with &&)."
+                },
+                "note": TEXT
+                | {
+                    "description": "Short reason shown in the companion shell header (e.g. 'Restart nginx after config change')."
+                },
+                "cwd": TEXT
+                | {
+                    "description": "Folder to open the shell in (optional; defaults to this stream's folder/worktree)."
+                },
+                "stream": TEXT
+                | {
+                    "description": "Target stream id (optional; auto-detected from current tmux session/folder)."
+                },
+            },
+            "required": ["note"],
+        },
+    }
+)
+
+
+def _parent_pid(pid: int) -> int | None:
+    if Path("/proc").is_dir():
+        try:
+            with open(f"/proc/{pid}/stat") as stat:
+                return int(stat.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        ).stdout.strip()
+        return int(out) if out else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def ancestors(pid: int, limit: int = 6) -> list[int]:
+    """This process's parents, nearest first: one of them is the agent's own process."""
+    found = []
+    while pid > 1 and len(found) < limit:
+        ppid = _parent_pid(pid)
+        if not ppid or ppid <= 1:
+            break
+        pid = ppid
+        found.append(pid)
+    return found
+
+
+def file_with_desk(tool: str, given: dict) -> dict:
+    body = {
+        key: given[key]
+        for key in ("title", "why", "minutes", "steps", "where", "commands")
+        if given.get(key)
+    }
+    body |= {"lane": LANES[tool], "pids": ancestors(os.getpid())}
+    request = urllib.request.Request(
+        DESK + "/hooks/claude/errand",
+        method="POST",
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5):
+            pass
+    except OSError:
+        return said(
+            "Desk could not be reached. Write this where the project usually keeps such notes.",
+            True,
+        )
+    return said(
+        "Filed with Desk. The user will see it there; carry on with work that does not depend on it."
+    )
+
+
+def report_done(given: dict) -> dict:
+    body = {
+        "id": given.get("id"),
+        "note": given.get("note"),
+        "pids": ancestors(os.getpid()),
+    }
+    request = urllib.request.Request(
+        DESK + "/hooks/claude/done",
+        method="POST",
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5):
+            pass
+    except urllib.error.HTTPError as refused:
+        try:
+            why = json.loads(refused.read()).get("error")
+        except ValueError:
+            why = None
+        return said(why or "Desk did not accept that.", True)
+    except OSError:
+        return said(
+            "Desk could not be reached; say in your reply that the directive is done.",
+            True,
+        )
+    return said("Desk has it: that directive is marked done.")
+
+
+def open_terminal(given: dict) -> dict:
+    raw_bin = os.environ.get("DESK_BIN", "").strip()
+    if raw_bin:
+        p = Path(raw_bin)
+        desk_bin = str(p / "desk") if p.is_dir() else str(p)
+    else:
+        desk_bin = str(Path(__file__).resolve().with_name("desk"))
+    argv = [desk_bin, "shell"]
+    if given.get("stream"):
+        argv.append(str(given["stream"]))
+    if given.get("note"):
+        argv += ["--note", str(given["note"])]
+    if given.get("cmd"):
+        argv += ["--cmd", str(given["cmd"])]
+    if given.get("cwd"):
+        argv += ["--cwd", str(given["cwd"])]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False)
+    except OSError as exc:
+        return said(f"Could not run desk shell: {exc}", True)
+    out = (done.stdout or "").strip()
+    err = (done.stderr or "").strip()
+    if done.returncode != 0:
+        return said(err or out or "desk shell failed.", True)
+    return said(out or "Companion terminal requested in Desk TUI.")
+
+
+def said(text: str, failed: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": failed}
+
+
+def answer(message: dict) -> dict | None:
+    """The reply to one message, or None when it wants none."""
+    method, params = message.get("method"), message.get("params") or {}
+    if "id" not in message:
+        return None
+    if method == "initialize":
+        result = {
+            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "desk", "version": "1"},
+            "instructions": INSTRUCTIONS,
+        }
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+    elif method == "tools/call" and params.get("name") == "done":
+        given = params.get("arguments") or {}
+        result = (
+            report_done(given)
+            if given.get("id")
+            else said("Pass the directive's `id`.", True)
+        )
+    elif method == "tools/call" and params.get("name") == "open_terminal":
+        given = params.get("arguments") or {}
+        result = (
+            open_terminal(given)
+            if given.get("note")
+            else said("Pass a short `note` explaining why the terminal is needed.", True)
+        )
+    elif method == "tools/call" and params.get("name") in LANES:
+        given = params.get("arguments") or {}
+        if not given.get("title") or not given.get("why"):
+            result = said("Both `title` and `why` are needed.", True)
+        else:
+            result = file_with_desk(params["name"], given)
+    elif method == "ping":
+        result = {}
+    else:
+        error = {"code": -32601, "message": f"unknown method {method}"}
+        return {"jsonrpc": "2.0", "id": message["id"], "error": error}
+    return {"jsonrpc": "2.0", "id": message["id"], "result": result}
+
+
+def main() -> int:
+    for line in sys.stdin:
+        try:
+            reply = answer(json.loads(line))
+        except ValueError:
+            continue
+        if reply is not None:
+            print(json.dumps(reply), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

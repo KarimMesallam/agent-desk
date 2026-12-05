@@ -1,0 +1,286 @@
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _load(name: str, filename: str):
+    path = REPO / "bin" / filename
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+desk = _load("desk_for_agy_tests", "desk")
+hook = _load("desk_agy_hook", "desk-agy-hook")
+
+
+class AgyHookLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        desk.write_json(
+            self.state / "streams.json",
+            {
+                "webapp/auth": {
+                    "id": "webapp/auth",
+                    "project": "webapp",
+                    "stream": "auth",
+                    "dir": str(self.root),
+                    "history": [{"agent": "agy", "conversation": "conv-agy-1"}],
+                }
+            },
+        )
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "DESK_HOME": str(self.state),
+                "DESK_STREAM": "webapp/auth",
+                "TMUX_PANE": "%42",
+            },
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def test_pre_post_and_stop_drive_needs_you_state_and_wake_socket(self):
+        sock_path = self.state / "ui-wake-12345.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        srv.bind(str(sock_path))
+        srv.settimeout(1.0)
+        self.addCleanup(srv.close)
+
+        tmux_calls: list[tuple[str, ...]] = []
+
+        def fake_tmux(*args: str):
+            tmux_calls.append(args)
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+
+        entry = desk.read_json(self.state / "streams.json")["webapp/auth"]
+        open_sess = {
+            "webapp/auth": {
+                "attached": False,
+                "command": "agy",
+                "pane": "%42",
+                "screen": "esc to cancel\n",
+            }
+        }
+
+        with mock.patch.object(hook, "tmux_run", side_effect=fake_tmux):
+            # 1) PreToolUse(ask_question): sets needs you: question, marks tmux, wakes UI, returns allow.
+            res = hook.handle_event(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-agy-1",
+                    "toolCall": {
+                        "id": "t1",
+                        "name": "ask_question",
+                        "args": {
+                            "questions": [
+                                {
+                                    "question": "Pick deployment target?",
+                                    "options": ["Staging", "Production"],
+                                }
+                            ]
+                        },
+                    },
+                }
+            )
+            self.assertEqual(res, {"decision": "allow"})
+            self.assertEqual(srv.recv(8), b"2")
+            self.assertIn(
+                ("set-option", "-t", "=webapp/auth:", "@desk", "needs you"),
+                tmux_calls,
+            )
+            # Even with "esc to cancel" on screen, state_of reports `needs you: question`!
+            self.assertEqual(
+                desk.state_of(entry, open_sess, {}),
+                ("needs you: question", ""),
+            )
+
+            # 2) PostToolUse(ask_question): clears waiting status and marks working.
+            res2 = hook.handle_event(
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "conv-agy-1",
+                    "toolCall": {"id": "t1", "name": "ask_question", "args": {}},
+                }
+            )
+            self.assertEqual(res2, {})
+            self.assertEqual(srv.recv(8), b"2")
+            self.assertEqual(desk.state_of(entry, open_sess, {}), ("busy", ""))
+
+            # 3) Stop with queued directive returns continue + reason; continuationActive stops cleanly.
+            with mock.patch.object(hook, "fetch_directive", return_value="Run pytest too"):
+                res3 = hook.handle_event(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "conv-agy-1",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "fullyIdle": True,
+                        "continuationActive": False,
+                    }
+                )
+                self.assertEqual(
+                    res3, {"decision": "continue", "reason": "Run pytest too"}
+                )
+                self.assertIn(
+                    ("set-option", "-t", "=webapp/auth:", "@desk", "finished"),
+                    tmux_calls,
+                )
+
+                res4 = hook.handle_event(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "conv-agy-1",
+                        "terminationReason": "NO_TOOL_CALL",
+                        "fullyIdle": False,
+                        "continuationActive": True,
+                    }
+                )
+                self.assertEqual(res4, {"decision": "stop"})
+                self.assertIn(
+                    ("set-option", "-t", "=webapp/auth:", "@desk", "working"),
+                    tmux_calls,
+                )
+
+    def test_malformed_stdin_fails_open_cleanly(self):
+        out = io.StringIO()
+        with (
+            mock.patch.object(sys_mod := __import__("sys"), "stdin", io.StringIO("{not json")),
+            contextlib.redirect_stdout(out),
+        ):
+            _ = sys_mod
+            rc = hook.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue()), {})
+
+
+class InitAndUninstallSafety(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.state = self.root / "state"
+        self.bin_dir = self.home / ".local" / "bin"
+        self.bin_dir.mkdir(parents=True)
+        self.hooks_file = self.home / ".gemini" / "config" / "hooks.json"
+
+    def _run_desk(self, argv: list[str]) -> tuple[int, str]:
+        out = io.StringIO()
+        env = {
+            "HOME": str(self.home),
+            "DESK_HOME": str(self.state),
+            "DESK_AGY_HOOKS_FILE": str(self.hooks_file),
+            "AGENT_DESK_BIN_DIR": str(self.bin_dir),
+            "AGENT_DESK_HOME": str(self.home / ".local" / "share" / "agent-desk"),
+        }
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            rc = desk.main(argv)
+        return rc, out.getvalue()
+
+    def test_init_and_uninstall_preserve_existing_user_hooks_skills_and_unrelated_bins(self):
+        # Pre-existing user hook in ~/.gemini/config/hooks.json.
+        self.hooks_file.parent.mkdir(parents=True, exist_ok=True)
+        user_hook = {
+            "my-linter": {
+                "PostToolUse": [
+                    {
+                        "matcher": "edit_file",
+                        "hooks": [{"type": "command", "command": "./lint.sh"}],
+                    }
+                ]
+            }
+        }
+        self.hooks_file.write_text(json.dumps(user_hook))
+
+        # Pre-existing custom user skill (NOT installed by Desk).
+        custom_skill = self.home / ".agents" / "skills" / "desk"
+        custom_skill.mkdir(parents=True)
+        (custom_skill / "SKILL.md").write_text("# My custom skill\n")
+
+        # Symlink both a Desk binary and an unrelated tool in ~/.local/bin.
+        (self.bin_dir / "desk").symlink_to(REPO / "bin" / "desk")
+        (self.bin_dir / "desk-agy-hook").symlink_to(REPO / "bin" / "desk-agy-hook")
+        other_target = self.root / "other-tool"
+        other_target.write_text("#!/bin/sh\n")
+        (self.bin_dir / "other-tool").symlink_to(other_target)
+
+        # 1) desk init merges ONLY "agent-desk" into hooks.json and preserves custom skill.
+        rc, _ = self._run_desk(["init", "--agy-hooks"])
+        self.assertEqual(rc, 0)
+        merged = json.loads(self.hooks_file.read_text())
+        self.assertIn("my-linter", merged)
+        self.assertIn("agent-desk", merged)
+        self.assertEqual(merged["my-linter"], user_hook["my-linter"])
+        self.assertEqual(
+            (custom_skill / "SKILL.md").read_text(), "# My custom skill\n"
+        )
+
+        # 2) --dry-run changes NOTHING.
+        rc, dry_out = self._run_desk(["uninstall", "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("[dry-run]", dry_out)
+        self.assertIn("agent-desk", json.loads(self.hooks_file.read_text()))
+        self.assertTrue((self.bin_dir / "desk").is_symlink())
+
+        # 3) desk uninstall removes ONLY Desk's hook key & Desk's bin symlinks; preserves everything else!
+        rc, _ = self._run_desk(["uninstall"])
+        self.assertEqual(rc, 0)
+        after = json.loads(self.hooks_file.read_text())
+        self.assertEqual(after, user_hook)
+        self.assertTrue((custom_skill / "SKILL.md").is_file())
+        self.assertFalse((self.bin_dir / "desk").exists())
+        self.assertFalse((self.bin_dir / "desk-agy-hook").exists())
+        self.assertTrue((self.bin_dir / "other-tool").is_symlink())
+        self.assertTrue((self.state / "config.json").is_file())
+
+    def test_fresh_init_and_purge_uninstall_leaves_zero_desk_files_behind(self):
+        proj = self.root / "myapp"
+        proj.mkdir()
+        rc, _ = self._run_desk(["init", "--agy-hooks", "--project", "myapp", str(proj)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(self.hooks_file.is_file())
+        self.assertTrue((self.home / ".agents" / "skills" / "desk" / "SKILL.md").is_file())
+        self.assertTrue((self.home / ".claude" / "skills" / "desk").is_symlink())
+
+        rc, _ = self._run_desk(["uninstall", "--purge"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.hooks_file.exists())
+        self.assertFalse((self.home / ".agents" / "skills" / "desk").exists())
+        self.assertFalse((self.home / ".claude" / "skills" / "desk").exists())
+        self.assertFalse(self.state.exists())
+
+    def test_malformed_existing_hooks_json_is_never_corrupted(self):
+        self.hooks_file.parent.mkdir(parents=True, exist_ok=True)
+        self.hooks_file.write_text("{broken json")
+        rc, out = self._run_desk(["init", "--agy-hooks", "--no-skill"])
+        self.assertEqual(rc, 0)
+        self.assertIn("skipped", out)
+        self.assertEqual(self.hooks_file.read_text(), "{broken json")
+
+        rc, out2 = self._run_desk(["uninstall"])
+        self.assertEqual(rc, 0)
+        self.assertIn("skipped", out2)
+        self.assertEqual(self.hooks_file.read_text(), "{broken json")
+
+
+if __name__ == "__main__":
+    unittest.main()

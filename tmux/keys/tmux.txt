@@ -1,0 +1,40 @@
+TMUX AND DESK (Ctrl+Space, then the key)
+
+Streams
+  s            Desk Cockpit popup (live fleet + preview)
+  w            Mission Control Wall popup (all live terminals)
+  n            new stream modal
+  S            legacy tmux stream tree
+  a            next stream that needs you
+  ( / )        previous / next stream
+  L            the stream you were on before
+  d            detach; streams keep running
+
+Harness Container (`desk` / `desk ui`)
+  Alt+p        command palette (fuzzy streams + actions)
+  Alt+w        Mission Control Wall (2x2 -> 4x3 live grid)
+  Alt+\ / -    split 2-3 live harnesses side-by-side / stacked
+  Alt+n / r / x  new stream / rename live / close or park
+  Alt+d / t    live Git diff / companion shell in repo
+  Alt+s / D    switch harness / broadcast directive
+  Alt+z        Zen zoom full-screen; Alt+Enter raw tmux
+
+This stream
+  t            terminal popup in this folder;
+               exit or Ctrl+D closes it
+  h            this sheet
+  $            rename this stream; Desk follows
+  %            split side by side
+  "            split top and bottom
+  z            zoom a pane; again to unzoom
+  [            scroll mode: arrows and PgUp,
+               Ctrl+R searches up, n / N
+               repeat, q to type again
+  Ctrl+Space   (twice) Ctrl+Space reaches the
+               agent
+
+Help
+  ?            every tmux key
+  /            what one key does
+
+On this sheet: / searches, q closes.

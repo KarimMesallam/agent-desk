@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Antigravity (`agy`) lifecycle hook for agent-desk.
+
+Handles camelCase hook events configured in `~/.gemini/config/hooks.json` under the
+`"agent-desk"` key:
+  - PreToolUse  (matcher: `ask_question`) -> marks stream `needs you: question`
+  - PostToolUse (matcher: `ask_question`) -> clears waiting state back to `working`
+  - Stop                                  -> clears waiting state, updates tmux mark,
+                                             and forwards any queued Desk directive
+
+Never fails or blocks a session: any error falls back to fail-open output.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+DESK_URL = os.environ.get("DESK_URL", "http://127.0.0.1:4475")
+SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def desk_home() -> Path:
+    return Path(
+        os.environ.get("DESK_HOME") or Path.home() / ".local" / "state" / "desk"
+    )
+
+
+def agy_status_dir() -> Path:
+    return desk_home() / "agy-status"
+
+
+def status_file(key: str) -> Path:
+    safe = SAFE_ID.sub("_", key).strip("._") or "unknown"
+    return agy_status_dir() / f"{safe}.json"
+
+
+def tmux_base() -> list[str]:
+    sock = os.environ.get("DESK_TMUX_SOCKET", "").strip()
+    return ["tmux", "-L", sock] if sock else ["tmux"]
+
+
+def tmux_run(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        tmux_base() + list(args), capture_output=True, text=True, check=False
+    )
+
+
+def read_registry() -> dict:
+    try:
+        raw = json.loads((desk_home() / "streams.json").read_text())
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def tmux_name(stream_id: str) -> str:
+    return stream_id.replace(".", "_").replace(":", "_")
+
+
+def resolve_context(conversation_id: str) -> tuple[str | None, str | None, str | None]:
+    """Return `(stream_id, tmux_session, pane_id)` when running inside a Desk stream, else `(None, None, None)`."""
+    registry = read_registry()
+    pane = os.environ.get("TMUX_PANE", "").strip() or None
+    env_stream = os.environ.get("DESK_STREAM", "").strip() or None
+
+    if env_stream and env_stream in registry:
+        return env_stream, tmux_name(env_stream), pane
+
+    if pane:
+        out = tmux_run(
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{session_name}\t#{session_group}\t#{@desk_agent}",
+        ).stdout.strip()
+        parts = out.split("\t")
+        if len(parts) == 3:
+            sess, group, marked = parts
+            if sess.startswith("_desk_v_") and group:
+                sess = group
+            for sid in registry:
+                if tmux_name(sid) == sess:
+                    return sid, sess, pane
+            if marked == "1" and sess:
+                return sess, sess, pane
+
+    if conversation_id:
+        for sid, entry in registry.items():
+            history = entry.get("history") if isinstance(entry, dict) else None
+            if not isinstance(history, list) or not history:
+                continue
+            last = history[-1]
+            if isinstance(last, dict) and last.get("conversation") == conversation_id:
+                return sid, tmux_name(sid), pane
+
+    return None, None, pane
+
+
+def write_status(key: str, payload: dict) -> None:
+    path = status_file(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload))
+    os.replace(tmp, path)
+
+
+def clear_status(keys: list[str]) -> None:
+    for key in keys:
+        if not key:
+            continue
+        try:
+            status_file(key).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+def set_tmux_mark(session: str | None, mark: str | None, note: str | None = None) -> None:
+    if not session:
+        return
+    target = f"={session}:"
+    if mark:
+        tmux_run("set-option", "-t", target, "@desk", mark)
+    else:
+        tmux_run("set-option", "-u", "-t", target, "@desk")
+    if note:
+        tmux_run("set-option", "-t", target, "@desk_note", note)
+    else:
+        tmux_run("set-option", "-u", "-t", target, "@desk_note")
+
+
+def wake_desk_ui() -> None:
+    pattern = str(desk_home() / "ui-wake-*.sock")
+    for sock_path in glob.glob(pattern):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+                s.setblocking(False)
+                s.sendto(b"2", sock_path)
+        except OSError:
+            continue
+
+
+def normalize_questions(args: dict) -> list[dict]:
+    raw = args.get("questions")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        q_text = str(item.get("question") or "").strip()
+        if not q_text:
+            continue
+        opts = []
+        for opt in item.get("options") or []:
+            if isinstance(opt, str):
+                opts.append({"label": opt})
+            elif isinstance(opt, dict) and opt.get("label"):
+                opts.append(opt)
+        out.append({"question": q_text, "options": opts})
+    return out
+
+
+def fetch_directive(conversation_id: str) -> str | None:
+    if not conversation_id:
+        return None
+    try:
+        req = urllib.request.Request(
+            DESK_URL + "/hooks/claude/stop",
+            method="POST",
+            data=json.dumps({"session_id": conversation_id}).encode(),
+            headers={"content-type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            said = json.loads(resp.read() or b"{}")
+        directive = said.get("directive")
+        return str(directive) if directive else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def handle_event(event: dict) -> dict:
+    hook_event = str(event.get("hookEventName") or "")
+    conv_id = str(event.get("conversationId") or "")
+    tool_call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
+    tool_name = str(tool_call.get("name") or "")
+    tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+
+    stream_id, session, pane = resolve_context(conv_id)
+    key = conv_id or stream_id or session or ""
+
+    if hook_event == "PreToolUse":
+        if tool_name == "ask_question" and (stream_id or session):
+            write_status(
+                key,
+                {
+                    "conversation_id": conv_id,
+                    "stream": stream_id or session,
+                    "pane": pane,
+                    "state": "needs you: question",
+                    "questions": normalize_questions(tool_args),
+                    "updated_at": int(time.time()),
+                },
+            )
+            set_tmux_mark(session, "needs you")
+            wake_desk_ui()
+        return {"decision": "allow"}
+
+    if hook_event == "PostToolUse":
+        if tool_name == "ask_question":
+            clear_status([conv_id, stream_id or "", session or ""])
+            if session:
+                set_tmux_mark(session, "working")
+                wake_desk_ui()
+        return {}
+
+    if hook_event == "Stop":
+        clear_status([conv_id, stream_id or "", session or ""])
+        if session:
+            fully_idle = event.get("fullyIdle", True)
+            reason = str(event.get("terminationReason") or "")
+            if fully_idle is False:
+                set_tmux_mark(session, "working")
+            elif reason == "USER_CANCELED":
+                set_tmux_mark(session, "idle")
+            else:
+                set_tmux_mark(session, "finished", "just now")
+            wake_desk_ui()
+        if not event.get("continuationActive"):
+            directive = fetch_directive(conv_id)
+            if directive:
+                return {"decision": "continue", "reason": directive}
+        return {"decision": "stop"}
+
+    return {}
+
+
+def main() -> int:
+    fallback: dict = {}
+    try:
+        raw = sys.stdin.read()
+        event = json.loads(raw) if raw.strip() else {}
+        if not isinstance(event, dict):
+            event = {}
+        ev_name = event.get("hookEventName")
+        if ev_name == "PreToolUse":
+            fallback = {"decision": "allow"}
+        elif ev_name == "Stop":
+            fallback = {"decision": "stop"}
+        result = handle_event(event)
+        print(json.dumps(result))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        print(json.dumps(fallback))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

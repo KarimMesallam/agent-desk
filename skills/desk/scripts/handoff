@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""handoff: see desk's streams in one line each, and send a directive to one of them.
+
+  handoff list                         every stream and live Claude tab: target, state, age, folder, title
+  handoff send <target> [--now] [--dry-run] < brief.txt
+                                       queue or send stdin as a directive for that stream or tab
+
+A target is a stream id (project/stream), a stream name when only one project has it, or the start of a
+tab's session id. When the Desk server is present, directives are queued and delivered at the agent's next
+pause; in standalone mode, `desk send` delivers directly to a Desk stream.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = str(Path.home())
+
+
+class Refused(Exception):
+    """The request cannot be done; the message says why and what to do instead."""
+
+
+def desk_cli() -> Path:
+    found = shutil.which("desk")
+    if not found:
+        raise Refused("the desk command is not on PATH")
+    return Path(found).resolve()
+
+
+def release() -> Path | None:
+    """Optional Desk Phoenix release script, next to the desk command's repository."""
+    script = desk_cli().parent.parent / "app" / "_build" / "prod" / "rel" / "desk" / "bin" / "desk"
+    return script if script.exists() else None
+
+
+def rows() -> list[dict]:
+    done = subprocess.run(
+        [str(desk_cli()), "ls", "--json", "--all"], capture_output=True, text=True, check=False
+    )
+    if done.returncode != 0:
+        raise Refused(done.stderr.strip() or "desk ls failed")
+    return json.loads(done.stdout or "[]")
+
+
+def _proc_comm_and_ppid(pid: int) -> tuple[str, int] | None:
+    if Path("/proc").is_dir():
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            return comm, int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    done = subprocess.run(
+        ["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    line = done.stdout.strip()
+    if not line:
+        return None
+    parts = line.split(None, 1)
+    if len(parts) < 2:
+        return None
+    try:
+        return Path(parts[1]).name, int(parts[0])
+    except ValueError:
+        return None
+
+
+def own_pid() -> int | None:
+    """The Claude process this script runs under, found by walking up the process tree."""
+    pid = os.getppid()
+    while pid > 1:
+        info = _proc_comm_and_ppid(pid)
+        if not info:
+            return None
+        comm, ppid = info
+        if comm == "claude":
+            return pid
+        if ppid <= 1 or ppid == pid:
+            return None
+        pid = ppid
+    return None
+
+
+def own_ids(listed: list[dict]) -> set[str]:
+    """The rows that are this session: its Claude process, or the desk stream whose tmux session it runs in
+    (which is how a codex, agy or opencode stream knows itself)."""
+    pid = own_pid()
+    mine = {row["id"] for row in listed if pid and row.get("pid") == pid}
+    pane = os.environ.get("TMUX_PANE")
+    if pane:
+        session = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pane, "#S"], capture_output=True, text=True, check=False
+        ).stdout.strip()
+        mine |= {
+            row["id"]
+            for row in listed
+            if row.get("in_desk") and row["id"].replace(".", "_").replace(":", "_") == session
+        }
+    return mine
+
+
+def title_of(transcript: str | None) -> str | None:
+    """The title Claude gave a conversation, from the end of its transcript."""
+    if not transcript:
+        return None
+    try:
+        with open(transcript, "rb") as file:
+            file.seek(0, os.SEEK_END)
+            file.seek(max(0, file.tell() - 256 * 1024))
+            tail = file.read().decode(errors="replace")
+    except OSError:
+        return None
+    titles = re.findall(r'"type":\s*"ai-title",\s*"aiTitle":\s*("(?:[^"\\]|\\.)*")', tail)
+    return json.loads(titles[-1]) if titles else None
+
+
+def age_of(transcript: str | None) -> str:
+    try:
+        seconds = time.time() - os.path.getmtime(transcript or "")
+    except OSError:
+        return "-"
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit}"
+    return "now"
+
+
+def target_of(row: dict) -> str:
+    return row["id"] if row.get("in_desk") else row["id"][:8]
+
+
+def resolve(wanted: str, listed: list[dict]) -> dict:
+    exact = [row for row in listed if row["id"] == wanted]
+    named = [row for row in listed if row.get("in_desk") and row["id"].endswith("/" + wanted)]
+    started = [row for row in listed if not row.get("in_desk") and len(wanted) >= 6 and row["id"].startswith(wanted)]
+    matches = exact or named or started
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise Refused(f"no stream or tab {wanted!r}: handoff list shows the targets")
+    raise Refused(f"{wanted!r} names {len(matches)} targets: give project/stream or more of the session id")
+
+
+def cmd_list(_: argparse.Namespace) -> None:
+    listed = rows()
+    mine = own_ids(listed)
+    lines = [("TARGET", "STATE", "AGE", "FOLDER", "TITLE")]
+    for row in listed:
+        target = target_of(row) + ("" if row.get("in_desk") else " (tab)") + (" *" if row["id"] in mine else "")
+        folder = row.get("dir", "").replace(HOME, "~", 1)
+        title = title_of(row.get("transcript")) or row.get("name") or ""
+        lines.append((target, row.get("state", ""), age_of(row.get("transcript")), folder, title[:70]))
+    widths = [max(len(line[i]) for line in lines) for i in range(4)]
+    for line in lines:
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(line[:4])) + "  " + line[4])
+    if mine:
+        print("* this session")
+
+
+def rpc(script: Path, expression: str) -> str:
+    env = os.environ | {"ELIXIR_ERL_OPTIONS": "+fnu", "LANG": "C.UTF-8"}
+    done = subprocess.run(
+        [str(script), "rpc", expression], capture_output=True, text=True, check=False, timeout=60, env=env
+    )
+    if done.returncode != 0:
+        raise Refused(f"Desk did not answer: {(done.stderr or done.stdout).strip()[-300:]}")
+    return done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    text = sys.stdin.read().strip()
+    if not text:
+        raise Refused("write the directive on stdin")
+    listed = rows()
+    row = resolve(args.target, listed)
+    if row["id"] in own_ids(listed):
+        raise Refused("that target is this session: do the work here")
+    if row.get("state") in ("parked", "down", "agent exited"):
+        raise Refused(f"{row['id']} is {row['state']}: desk restore {row['id']}, then send again")
+
+    rel = release()
+    if rel is not None:
+        label = row["id"] if row.get("in_desk") else title_of(row.get("transcript")) or row.get("name") or row["id"][:8]
+        mode = "now" if args.now else "next_pause"
+        encoded = base64.b64encode(text.encode()).decode()
+        act = (
+            'IO.puts(if Enum.any?(Desk.Directives.reachable(), &(&1.id == id)), do: "ok", else: "error: not running in Desk\'s view")'
+            if args.dry_run
+            else f'case Desk.Directives.send(text, [id], :{mode}, label) do {{:ok, _}} -> IO.puts("ok"); {{:error, why}} -> IO.puts("error: " <> why) end'
+        )
+        said = rpc(
+            rel,
+            f'Desk.Streams.refresh(); id = {json.dumps(row["id"])}; label = Base.decode64!("{base64.b64encode(label.encode()).decode()}"); '
+            f'text = Base.decode64!("{encoded}"); {act}',
+        )
+        if said != "ok":
+            raise Refused(f"Desk refused: {said.removeprefix('error: ')}")
+        when = "now" if args.now else "at its next pause"
+        verb = "would be queued" if args.dry_run else "queued"
+        print(f"{verb} for {target_of(row)} ({len(text)} chars), delivered {when}")
+        return
+
+    # Standalone fallback (no Phoenix server): deliver directly via `desk send`.
+    if not row.get("in_desk"):
+        raise Refused(
+            f"{target_of(row)} is an outside tab (standalone mode requires moving it into Desk first: desk move {target_of(row)} <project>)"
+        )
+    if args.dry_run:
+        print(f"would send to {row['id']} ({len(text)} chars) via `desk send`")
+        return
+    argv = [str(desk_cli()), "send", row["id"]]
+    if args.now:
+        argv.append("--interrupt")
+    argv.append(text)
+    done = subprocess.run(argv, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise Refused((done.stderr or done.stdout).strip() or "desk send failed")
+    print(f"sent to {row['id']} ({len(text)} chars) via `desk send`")
+
+
+def main(argv: list[str]) -> int:
+    top = argparse.ArgumentParser(prog="handoff", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = top.add_subparsers(dest="command", required=True)
+    sub.add_parser("list", help="every stream and live Claude tab, one line each").set_defaults(run=cmd_list)
+    send = sub.add_parser("send", help="queue or send stdin as a directive for a stream or tab")
+    send.add_argument("target")
+    send.add_argument("--now", action="store_true", help="interrupt a desk stream's turn and type it in at once")
+    send.add_argument("--dry-run", action="store_true", help="check the target, send nothing")
+    send.set_defaults(run=cmd_send)
+    args = top.parse_args(argv)
+    try:
+        args.run(args)
+    except Refused as why:
+        print(f"handoff: {why}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

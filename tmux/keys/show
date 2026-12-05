@@ -1,0 +1,12 @@
+#!/bin/sh
+# The key sheet (Ctrl+Space h): Claude Code keys beside tmux and Desk keys, one above the other when the
+# popup is too narrow for both, centred when it is wider. Plain text, because pr counts colour codes as width.
+keys=$(dirname "$0")
+cols=$(tput cols)
+if [ "$cols" -ge 104 ]; then
+    width=$(( cols > 112 ? 112 : cols ))
+    pad=$(printf "%$(( (cols - width) / 2 ))s" "")
+    pr -m -t -w "$width" "$keys/claude.txt" "$keys/tmux.txt" | expand | sed "s/^/$pad/"
+else
+    cat "$keys/claude.txt"; echo; cat "$keys/tmux.txt"
+fi | less -+F -I -Ps'q closes, / searches'

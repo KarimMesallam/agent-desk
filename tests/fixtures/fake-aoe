@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stands in for Agent of Empires' `aoe` CLI in tests: records each call in $FAKE_AOE_LOG and answers like aoe 1.26.
+printf '%s\n' "$*" >> "$FAKE_AOE_LOG"
+case "$1 $2" in
+  "add "*)
+    # `aoe add <dir> -t <title> ... --launch` starts the session in tmux, as aoe does.
+    tmux -L "$DESK_TMUX_SOCKET" new-session -d -s "aoe_${4}_1a2b3c4d" -c "$2" "cat"
+    printf '  Group:   \n  ID:      1a2b3c4d5e6f7a8b\n  Cmd:     claude\n' ;;
+  "session show") printf '{"id": "%s", "status": "idle", "agent_session_id": "claude-conv-1"}\n' "$3" ;;
+  "session stop") tmux -L "$DESK_TMUX_SOCKET" kill-session -t "=aoe_t-a_1a2b3c4d"; echo "Stopped" ;;
+  "session start") tmux -L "$DESK_TMUX_SOCKET" new-session -d -s "aoe_t-a_1a2b3c4d" "cat"; echo "Started" ;;
+esac

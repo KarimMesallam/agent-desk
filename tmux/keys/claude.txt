@@ -1,0 +1,38 @@
+CLAUDE CODE (fullscreen)
+
+Talking to it
+  Esc          stop the turn; work so far stays
+  Esc Esc      empty prompt: rewind menu, which
+               restores code and conversation to
+               an earlier point
+               with text typed: clears the draft
+  Shift+Tab    cycle the permission mode
+  Ctrl+G       edit the prompt in your editor
+  Up / Down    your earlier prompts
+  Ctrl+R       search your past prompts
+  Ctrl+S       put the draft aside; again on an
+               empty prompt brings it back
+  Ctrl+T       show or hide the to-do list
+  Ctrl+B       move running commands to the
+               background
+  Ctrl+L       redraw a garbled screen
+  ?            on an empty prompt: every key
+
+Moving through the conversation
+  PgUp / PgDn  half a screen up / down
+  Ctrl+Home    the start
+  Ctrl+End     the latest, and follow again
+  mouse wheel  scroll
+
+Transcript view: Ctrl+O opens it
+  { / }        your previous / next prompt
+  /            search; Enter keeps it
+  n / N        next / previous match
+  g / G        top / bottom
+  j / k        one line down / up
+  Space / b    a page down / up
+  [            copy it all into tmux history,
+               to search with Ctrl+Space [
+  v            open it all in your editor
+  ?            every key in this view
+  q or Esc     back to the prompt

@@ -1,0 +1,554 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread;
+
+use crossbeam_channel::{Receiver, Sender};
+
+use crate::desk_api;
+use crate::model::UsageState;
+
+#[derive(Debug, Clone)]
+pub enum ActionCmd {
+    NewStream {
+        project: String,
+        stream: String,
+        agent: String,
+        worktree: bool,
+        prompt: String,
+        open_target: OpenTarget,
+    },
+    NewProject {
+        name: String,
+        dir: String,
+        mkdir: bool,
+        runner: String,
+    },
+    RenameStream {
+        old_id: String,
+        new_name: String,
+    },
+    ParkStream(String),
+    RemoveStream {
+        id: String,
+        park: bool,
+    },
+    RestoreStream(String),
+    EndOutsideTab {
+        session_id: String,
+        now: bool,
+    },
+    MoveOutsideTab {
+        session_id: String,
+        project: String,
+        name: Option<String>,
+    },
+    SwitchHarness {
+        id: String,
+        to: String,
+        note: String,
+        now: bool,
+        wait: Option<bool>,
+    },
+    SendText {
+        target: String,
+        text: String,
+        interrupt: bool,
+    },
+    AnswerRequest {
+        req_id: String,
+        stream_id: String,
+        answers: HashMap<String, String>,
+    },
+    SendDirective {
+        text: String,
+        streams: Vec<String>,
+        mode: String,
+        to: String,
+    },
+    /// Quietly notify `desk seen <id>` in the background (no toast or extra snapshot reload).
+    MarkSeen(String),
+    /// Quietly delete a consumed `desk shell` request file in the background.
+    ConsumeShellRequest(String),
+    /// Refresh per-harness consumption (`desk usage --json [--refresh]`).
+    RefreshUsage {
+        force_refresh: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenTarget {
+    Focus,
+    Split,
+    Background,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub open_stream: Option<(String, OpenTarget)>,
+    pub renamed: Option<(String, String)>,
+    pub detach_session: Option<String>,
+    pub usage: Option<UsageState>,
+}
+
+pub fn desk_bin() -> String {
+    if let Ok(p) = std::env::var("DESK_BIN")
+        && !p.is_empty()
+    {
+        let path = PathBuf::from(&p);
+        if path.is_dir() {
+            let nested = path.join("desk");
+            if nested.is_file() {
+                return nested.to_string_lossy().to_string();
+            }
+        } else {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("desk");
+        if sibling.is_file() {
+            return sibling.to_string_lossy().to_string();
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let local = PathBuf::from(home).join(".local/bin/desk");
+        if local.is_file() {
+            return local.to_string_lossy().to_string();
+        }
+    }
+    "desk".to_string()
+}
+
+pub fn spawn_action_worker(cmd_rx: Receiver<ActionCmd>, out_tx: Sender<ActionOutcome>) {
+    let _ = thread::Builder::new()
+        .name("action-worker".into())
+        .spawn(move || {
+            let bin = desk_bin();
+            while let Ok(cmd) = cmd_rx.recv() {
+                if let ActionCmd::MarkSeen(id) = cmd {
+                    let _ = run_desk(&bin, &["seen".into(), id]);
+                    continue;
+                }
+                if let ActionCmd::ConsumeShellRequest(id) = cmd {
+                    desk_api::remove_shell_request_file(&id);
+                    continue;
+                }
+                let outcome = execute(&bin, cmd);
+                if out_tx.send(outcome).is_err() {
+                    break;
+                }
+            }
+        });
+}
+
+fn run_desk(bin: &str, args: &[String]) -> Result<String, String> {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run desk: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr)
+        .trim()
+        .strip_prefix("desk: ")
+        .unwrap_or_else(|| {
+            std::str::from_utf8(&out.stderr).unwrap_or("").trim()
+        })
+        .to_string();
+    if out.status.success() {
+        Ok(if stdout.is_empty() { "done".into() } else { stdout })
+    } else {
+        Err(if stderr.is_empty() {
+            if stdout.is_empty() {
+                format!("exit {}", out.status)
+            } else {
+                stdout
+            }
+        } else {
+            stderr
+        })
+    }
+}
+
+fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
+    match cmd {
+        ActionCmd::NewStream {
+            project,
+            stream,
+            agent,
+            worktree,
+            prompt,
+            open_target,
+        } => {
+            let full_id = format!("{project}/{stream}");
+            let args = build_new_stream_args(&project, &stream, &agent, worktree, &prompt);
+            match run_desk(bin, &args) {
+                Ok(_) => ActionOutcome {
+                    ok: true,
+                    message: format!("Started {full_id}"),
+                    open_stream: if open_target == OpenTarget::Background {
+                        None
+                    } else {
+                        Some((full_id, open_target))
+                    },
+                    renamed: None,
+                    detach_session: None,
+                    usage: None,
+                },
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::NewProject {
+            name,
+            dir,
+            mkdir,
+            runner,
+        } => {
+            let mut args = vec!["project".into(), name.clone(), dir.clone()];
+            if mkdir {
+                args.push("--mkdir".into());
+            }
+            if !runner.is_empty() && runner != "tmux" {
+                args.push("--runner".into());
+                args.push(runner);
+            }
+            match run_desk(bin, &args) {
+                Ok(_) => ok_outcome(format!("Registered project {name} ({dir}) — Alt+n to add a stream")),
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::RenameStream { old_id, new_name } => {
+            let project = old_id.split('/').next().unwrap_or("").to_string();
+            let new_id = format!("{project}/{new_name}");
+            match run_desk(bin, &["rename".into(), old_id.clone(), new_name]) {
+                Ok(_) => ActionOutcome {
+                    ok: true,
+                    message: format!("Renamed {old_id} → {new_id}"),
+                    open_stream: None,
+                    renamed: Some((old_id, new_id)),
+                    detach_session: None,
+                    usage: None,
+                },
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::ParkStream(id) => match run_desk(bin, &["park".into(), id.clone()]) {
+            Ok(_) => ActionOutcome {
+                ok: true,
+                message: format!("Parked {id} (conversation kept)"),
+                open_stream: None,
+                renamed: None,
+                detach_session: Some(id),
+                usage: None,
+            },
+            Err(e) => err_outcome(e),
+        },
+        ActionCmd::RemoveStream { id, park } => {
+            let mut args = vec!["rm".into(), id.clone()];
+            if park {
+                args.push("--park".into());
+            }
+            match run_desk(bin, &args) {
+                Ok(_) => ActionOutcome {
+                    ok: true,
+                    message: format!("Removed {id} from Desk (conversation & files kept)"),
+                    open_stream: None,
+                    renamed: None,
+                    detach_session: Some(id),
+                    usage: None,
+                },
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::RestoreStream(id) => match run_desk(bin, &["restore".into(), id.clone()]) {
+            Ok(_) => ActionOutcome {
+                ok: true,
+                message: format!("Restored {id}"),
+                open_stream: Some((id, OpenTarget::Focus)),
+                renamed: None,
+                detach_session: None,
+                usage: None,
+            },
+            Err(e) => err_outcome(e),
+        },
+        ActionCmd::EndOutsideTab { session_id, now } => {
+            let mut args = vec!["end".into(), session_id.clone()];
+            if now {
+                args.push("--now".into());
+            }
+            match run_desk(bin, &args) {
+                Ok(msg) => ok_outcome(msg),
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::MoveOutsideTab {
+            session_id,
+            project,
+            name,
+        } => {
+            let mut args = vec!["move".into(), session_id, project];
+            if let Some(n) = name
+                && !n.trim().is_empty()
+            {
+                args.push(n.trim().to_string());
+            }
+            match run_desk(bin, &args) {
+                Ok(msg) => {
+                    let new_id = msg.split_whitespace().next().map(str::to_string);
+                    ActionOutcome {
+                        ok: true,
+                        message: msg,
+                        open_stream: new_id.map(|id| (id, OpenTarget::Focus)),
+                        renamed: None,
+                        detach_session: None,
+                        usage: None,
+                    }
+                }
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::SwitchHarness {
+            id,
+            to,
+            note,
+            now,
+            wait,
+        } => {
+            let mut args = vec!["switch".into(), id.clone(), "--to".into(), to.clone()];
+            if !note.trim().is_empty() {
+                args.push("--note".into());
+                args.push(note.trim().to_string());
+            }
+            if now {
+                args.push("--now".into());
+            }
+            match wait {
+                Some(true) => args.push("--wait".into()),
+                Some(false) => args.push("--carry-on".into()),
+                None => {}
+            }
+            match run_desk(bin, &args) {
+                Ok(_) => ActionOutcome {
+                    ok: true,
+                    message: format!("Switched {id} → {to}"),
+                    open_stream: None,
+                    renamed: None,
+                    detach_session: Some(id),
+                    usage: None,
+                },
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::SendText {
+            target,
+            text,
+            interrupt,
+        } => {
+            let mut args = vec!["send".into(), target.clone()];
+            if interrupt {
+                args.push("--interrupt".into());
+            }
+            args.push(text);
+            match run_desk(bin, &args) {
+                Ok(_) => ok_outcome(format!("Sent to {target}")),
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::AnswerRequest {
+            req_id,
+            stream_id,
+            answers,
+        } => match desk_api::post_answer(&req_id, &answers) {
+            Ok(()) => ok_outcome(format!("Answered {stream_id}")),
+            Err(e) => err_outcome(format!("Answer failed: {e}")),
+        },
+        ActionCmd::SendDirective {
+            text,
+            streams,
+            mode,
+            to,
+        } => match desk_api::post_directive(&text, &streams, &mode, &to) {
+            Ok(()) => ok_outcome(format!("Directive queued → {to}")),
+            Err(_) => {
+                // Standalone / pre-Phase-1 Phoenix fallback: send directly via `desk send`.
+                let interrupt = mode == "now";
+                let mut sent = 0usize;
+                let mut last_err = None;
+                for target in &streams {
+                    let mut args = vec!["send".into(), target.clone()];
+                    if interrupt {
+                        args.push("--interrupt".into());
+                    }
+                    args.push(text.clone());
+                    match run_desk(bin, &args) {
+                        Ok(_) => sent += 1,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if sent > 0 {
+                    ok_outcome(format!("Broadcast sent → {sent}/{} ({to})", streams.len()))
+                } else {
+                    err_outcome(format!(
+                        "Broadcast failed: {}",
+                        last_err.unwrap_or_else(|| "no live target streams".into())
+                    ))
+                }
+            }
+        },
+        ActionCmd::RefreshUsage { force_refresh } => match desk_api::read_local_usage(force_refresh) {
+            Ok(usage) => ActionOutcome {
+                ok: true,
+                message: if force_refresh {
+                    "Refreshed live harness consumption".into()
+                } else {
+                    String::new()
+                },
+                open_stream: None,
+                renamed: None,
+                detach_session: None,
+                usage: Some(usage),
+            },
+            Err(e) => err_outcome(format!("Usage refresh failed: {e}")),
+        },
+        ActionCmd::MarkSeen(_) | ActionCmd::ConsumeShellRequest(_) => ActionOutcome {
+            ok: true,
+            message: String::new(),
+            open_stream: None,
+            renamed: None,
+            detach_session: None,
+            usage: None,
+        },
+    }
+}
+
+fn ok_outcome(msg: String) -> ActionOutcome {
+    ActionOutcome {
+        ok: true,
+        message: msg,
+        open_stream: None,
+        renamed: None,
+        detach_session: None,
+        usage: None,
+    }
+}
+
+fn err_outcome(msg: String) -> ActionOutcome {
+    ActionOutcome {
+        ok: false,
+        message: msg,
+        open_stream: None,
+        renamed: None,
+        detach_session: None,
+        usage: None,
+    }
+}
+
+/// Build `desk new` arguments with harness-specific initial-prompt flags (`agy` requires `-i`,
+/// `opencode` requires `--prompt`, Claude/Codex accept positional) and Claude-only `--worktree`.
+fn build_new_stream_args(
+    project: &str,
+    stream: &str,
+    agent: &str,
+    worktree: bool,
+    prompt: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "new".into(),
+        project.into(),
+        stream.into(),
+        "--agent".into(),
+        agent.into(),
+    ];
+    if worktree && crate::config::harness_supports_worktree(agent) {
+        args.push("--worktree".into());
+    }
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        args.push("--".into());
+        match agent {
+            "agy" => {
+                args.push("-i".into());
+                args.push(trimmed.to_string());
+            }
+            "opencode" => {
+                args.push("--prompt".into());
+                args.push(trimmed.to_string());
+            }
+            _ => {
+                args.push(trimmed.to_string());
+            }
+        }
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_new_stream_args;
+
+    #[test]
+    fn builds_harness_specific_prompt_and_worktree_flags_for_desk_new() {
+        assert_eq!(
+            build_new_stream_args("webapp", "auth-fix", "agy", true, "Fix auth flow"),
+            vec![
+                "new",
+                "webapp",
+                "auth-fix",
+                "--agent",
+                "agy",
+                "--",
+                "-i",
+                "Fix auth flow",
+            ]
+        );
+        assert_eq!(
+            build_new_stream_args("webapp", "auth-fix", "claude", true, "Fix auth flow"),
+            vec![
+                "new",
+                "webapp",
+                "auth-fix",
+                "--agent",
+                "claude",
+                "--worktree",
+                "--",
+                "Fix auth flow",
+            ]
+        );
+        assert_eq!(
+            build_new_stream_args("webapp", "auth-fix", "opencode", true, "Fix auth flow"),
+            vec![
+                "new",
+                "webapp",
+                "auth-fix",
+                "--agent",
+                "opencode",
+                "--",
+                "--prompt",
+                "Fix auth flow",
+            ]
+        );
+        assert_eq!(
+            build_new_stream_args("webapp", "auth-fix", "codex", true, "Fix auth flow"),
+            vec![
+                "new",
+                "webapp",
+                "auth-fix",
+                "--agent",
+                "codex",
+                "--",
+                "Fix auth flow",
+            ]
+        );
+        // Blank prompt adds no `--` args.
+        assert_eq!(
+            build_new_stream_args("webapp", "auth-fix", "agy", false, "   "),
+            vec!["new", "webapp", "auth-fix", "--agent", "agy"]
+        );
+    }
+}

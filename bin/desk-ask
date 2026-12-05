@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Claude Code hook (PreToolUse, AskUserQuestion): lets Desk answer an agent's question.
+
+It tells Desk about the question. When Desk says it will hold it (a desk stream with no terminal open),
+this waits for the answer, across Desk restarts, and prints it the way Claude Code expects. In every other
+case it prints nothing, so the terminal's own dialog appears.
+
+It never fails a session: any trouble means "nothing to say".
+"""
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DESK = os.environ.get("DESK_URL", "http://127.0.0.1:4475")
+HOLD_SECONDS = int(os.environ.get("DESK_HOLD_SECONDS", "21600"))
+
+
+def call(method: str, path: str, body: dict | None = None, timeout: float = 5):
+    """One request to Desk. The decoded JSON, or None when Desk has nothing to say yet."""
+    request = urllib.request.Request(
+        DESK + path,
+        method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        text = response.read()
+    return json.loads(text) if text else None
+
+
+def answered(questions: list, answers: dict) -> dict:
+    """What Claude Code needs to take the answers as if the dialog had been filled in."""
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": {"questions": questions, "answers": answers},
+        }
+    }
+
+
+def wait_for_answer(
+    request_id: str, hold_seconds: float, pause: float = 2
+) -> dict | None:
+    """The answers once he gives them. None when Desk lets go of the question or the wait runs out."""
+    deadline = time.monotonic() + hold_seconds
+    while time.monotonic() < deadline:
+        try:
+            said = call("GET", f"/hooks/claude/question/{request_id}", timeout=40)
+        except urllib.error.HTTPError:
+            return None
+        except OSError:
+            time.sleep(pause)
+            continue
+        if said and said.get("answers"):
+            return said["answers"]
+        if said and said.get("gone"):
+            return None
+    try:
+        call("POST", f"/hooks/claude/question/{request_id}/gone", {})
+    except OSError:
+        pass
+    return None
+
+
+def main() -> int:
+    try:
+        event = json.load(sys.stdin)
+        questions = (event.get("tool_input") or {}).get("questions") or []
+        if not questions:
+            return 0
+        held = call(
+            "POST",
+            "/hooks/claude/question",
+            {"session_id": event.get("session_id"), "questions": questions},
+        )
+        if held and held.get("hold"):
+            answers = wait_for_answer(held["id"], HOLD_SECONDS)
+            if answers:
+                print(json.dumps(answered(questions, answers)))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,199 @@
+# agent-desk (`desk`)
+
+A native Rust TUI cockpit and CLI for running multiple CLI coding agents (`claude`, `codex`, `agy`, `opencode`, or custom local harnesses) in parallel across multiple repositories — backed by `tmux` so every agent survives terminal closes, SSH drops, and restarts.
+
+<p align="center">
+  <img src="docs/assets/demo-cockpit.gif" alt="agent-desk cockpit demo: live Git Diff, read-only frosted skim preview, side-by-side split, Mission Control Wall, and per-harness consumption limits" width="100%" />
+</p>
+
+## Why
+
+Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs:
+
+- You lose track of which agent is waiting on input vs still running vs finished.
+- Switching terminals or rebooting loses your layout and session mapping.
+- Switching an active conversation between harnesses (for example Claude -> Codex or Gemini when one hits a rate limit) means manually writing a summary and restarting.
+- Agents that need a privileged or interactive command (`sudo`, `docker login`, `gh auth`) can't hand you a ready terminal in the right folder.
+
+`agent-desk` puts a fast, keyboard-first cockpit (`desk-ui`) over standard tmux sessions without locking you in. Quit the TUI at any time (`Alt+Shift+Q`) and every agent keeps running untouched in tmux (`Alt+Enter` drops straight into raw tmux).
+
+## Features
+
+- **Persistent tmux-backed streams (`<project>/<stream>`)**: `desk new`, `desk ls`, `desk park` / `desk restore`, `desk rename`, and `desk send` (with `--interrupt` for urgent steering).
+- **Attention rail & read-only skim preview**:
+  - Streams needing you (pending shell request, held question, or newly finished turn) surface at the top of the left rail under `ATTENTION`.
+  - Press `Alt+b` and arrow through the rail (`↑`/`↓`) to **skim** running streams live with a slate-grey preview overlay without marking unread streams as read. Press `Esc` to snap back to your active stream, or `Enter` to open. Automatically disabled on narrow viewports (<85 cols).
+- **Multi-pane cockpit**:
+  - Focus mode, Side-by-side (`Alt+\`, up to 3 live PTYs), Top/Bottom split (`Alt+-`), Zen zoom (`Alt+z`), and a live multi-terminal **Mission Control Wall** (`Alt+w`).
+  - Right Inspector (`Alt+i`) with live Git status, unified diff, and recent commits (`Alt+d`).
+  - Per-stream **Companion Shell** drawer (`Alt+t`) opening in the active stream's working directory.
+- **Safe agent-triggered companion terminal (`desk shell`)**:
+  - Agents can request a human-operated terminal via `desk shell --cmd "..." --note "..."` (or the `open_terminal` MCP tool).
+  - Commands are **staged into your shell prompt and never auto-executed** (`\r`/`\n` rejected and stripped), so you inspect and press `Enter` yourself for `sudo` or interactive commands.
+- **Cross-harness handoff (`desk switch`)**:
+  - Hand a stream cleanly between `claude`, `codex`, and `agy` with a generated handoff summary and optional note (`Alt+s`).
+- **Per-harness consumption & limits (`desk usage` / `Alt+u`)**:
+  - Live usage table and top-bar pills across harnesses, plus optional exclusive local-GPU slot tracking via `config.json`.
+- **Bundled agent skill (`skills/desk/`)**:
+  - Teaches your coding agents how to request a companion terminal, inspect sibling streams, check usage limits, and coordinate multi-stream workflows.
+- **Terminal polish**:
+  - Clickable URLs across panes (opens in your host browser), drag/double-click/triple-click logical UTF-8 copy via OSC 52 (`pbcopy` on macOS, `tmux load-buffer` when nested), and UAX #9 BiDi/RTL reordering for mixed Arabic/Hebrew + code diffs without double-reversing native-BiDi harnesses.
+
+## Agent-Triggered Companion Shell (`desk shell`)
+
+When an agent needs a `sudo`, login, or interactive command run in its working folder, it calls `desk shell --cmd "..." --note "..."` (or the `open_terminal` MCP tool). The per-stream Companion Shell drawer pops open with an amber request banner and **stages the command onto your prompt without pressing Enter** — keeping you in full control while hiding cleanly when you switch streams.
+
+<p align="center">
+  <img src="docs/assets/demo-shell.gif" alt="agent-desk per-stream companion shell demo: agent stages sudo command safely without auto-executing" width="100%" />
+</p>
+
+<details>
+<summary>Static 3-pane cockpit screenshot (Fleet Rail + Claude Code + Live Git Diff)</summary>
+<p align="center">
+  <img src="docs/assets/hero.png" alt="agent-desk 3-pane cockpit with Fleet Rail, Claude Code, and Live Git Diff" width="100%" />
+</p>
+</details>
+
+## Requirements
+
+- Linux, macOS, or WSL2
+- `tmux` >= 3.2
+- `python3` >= 3.10
+- At least one CLI coding agent on `PATH` (`claude`, `codex`, `agy`, `opencode`, or a custom harness in `config.json`)
+- Rust toolchain (`cargo`) only if building from source
+
+## Install
+
+### Prebuilt release or from source
+
+```bash
+git clone https://github.com/KarimMesallam/agent-desk.git
+cd agent-desk
+./scripts/install.sh
+```
+
+`install.sh` builds `bin/desk-ui` (or installs a prebuilt release tarball), links `desk`, `desk-ui`, `desk-mcp`, `desk-stop`, `desk-ask`, and `desk-agy-hook` into `~/.local/bin`, and checks your prerequisites.
+
+### Initialize projects, `agy` hooks & optional agent skill
+
+```bash
+desk init --project myapp ~/code/myapp
+```
+
+This creates `~/.config/desk/projects.json` and `~/.config/desk/config.json` (preserving any existing files), merges an `"agent-desk"` lifecycle hook entry into `~/.gemini/config/hooks.json` when Antigravity (`agy`) is present so `ask_question` dialogs immediately surface in `ATTENTION`, and installs the bundled `desk` skill into `~/.agents/skills/desk` and `~/.claude/skills/desk` (use `--no-agy-hooks` or `--no-skill` to skip either).
+
+### Clean uninstall
+
+```bash
+desk uninstall --dry-run   # preview every change first
+desk uninstall             # removes only hooks, skills, and symlinks Desk added
+desk uninstall --purge     # also removes ~/.config/desk and ~/.local/state/desk
+```
+
+`desk uninstall` reads `~/.config/desk/install-manifest.json` and removes **only** what Desk itself added: it pops only the `"agent-desk"` key from `~/.gemini/config/hooks.json` (preserving all your other hooks and deleting the file only if empty), leaves pre-existing custom skills untouched, and never touches unrelated binaries or running tmux sessions.
+
+### Start the cockpit
+
+```bash
+desk new myapp feat --agent claude --worktree
+desk ui
+```
+
+## Keybindings (`desk-ui`)
+
+| Shortcut | Action |
+| --- | --- |
+| `Alt+p` | Command Palette (fuzzy search streams & commands) |
+| `Alt+b` / `Ctrl+Space s` | Focus Fleet Rail (`↑`/`↓` skim preview, `Enter` open, `Esc` back, `P` new project) |
+| `Alt+a` / `Ctrl+Space a` | Jump to next stream needing you (shell request -> question -> finished) |
+| `Alt+j` / `Alt+k` | Next / previous stream |
+| `Alt+1..9` | Jump directly to stream `#1..#9` |
+| `Alt+w` / `Ctrl+Space w` | Mission Control Wall (live multi-terminal grid) |
+| `Alt+\` / `Alt+-` | Split 2–3 live harnesses side-by-side / top-bottom |
+| `Alt+h` / `Alt+l` / `Alt+q` | Move between splits / close active split slot |
+| `Alt+z` | Zen zoom active harness |
+| `Alt+i` / `Alt+d` | Toggle Right Inspector / Live Git Diff |
+| `Alt+t` / `Ctrl+Space t` | Toggle Companion Shell (`Alt+y` pastes staged agent command) |
+| `Alt+u` / `Ctrl+Space u` | Harness Consumption & Limits modal |
+| `Alt+n` / `Alt+N` | New stream modal / New project modal |
+| `Alt+r` / `F2` | Rename current stream live (zero agent restart) |
+| `Alt+s` | Switch harness (`claude` <-> `codex` <-> `agy`) with handoff |
+| `Alt+g` / `Ctrl+Space b` | Broadcast directive to stream, project, or all live streams |
+| `Alt+x` | Close modal (Park / Remove / End / Move) |
+| `Alt+Enter` | Escape hatch to raw `tmux attach` |
+| `Alt+Shift+Q` | Quit cockpit (all tmux streams stay alive) |
+| `Alt+?` | Full shortcut help |
+
+Keys reserved for the active agent (never intercepted): `Ctrl+C`, `Ctrl+D`, `Ctrl+B`, `Ctrl+R`, `Ctrl+O`, `Alt+m`, `Shift+Enter`, `Shift+Tab`, `Esc`.
+
+## CLI Reference
+
+```bash
+desk init [--project NAME DIR] [--no-agy-hooks] [--no-skill]  # First-time setup
+desk uninstall [--dry-run] [--purge] [--keep-bins]            # Surgical uninstall
+desk project NAME DIR [--mkdir]                               # Register a project folder
+desk new PROJECT STREAM [--agent claude] [--worktree] [--yolo] [-- <prompt>]
+desk ls [--json]                              # Fleet status & unread finished marks
+desk ui                                       # Launch the Rust TUI cockpit
+desk attach STREAM                            # Attach raw tmux to a stream
+desk send STREAM "message" [--interrupt]      # Steer a running stream
+desk shell [--cmd "..."] [--note "..."]       # Open companion shell for current stream (stages only)
+desk usage [--json] [--refresh]               # Per-harness consumption & limits
+desk switch STREAM --to codex [--note "..."]  # Hand off conversation between harnesses
+desk park STREAM / desk restore STREAM        # Stop & resume later on saved conversation
+desk rename STREAM NEW_NAME                   # Live rename without restarting the agent
+desk rm STREAM [--park]                       # Forget stream (files & history stay on disk)
+```
+
+## Configuration (`~/.config/desk/config.json`)
+
+Everything personal or environment-specific lives in `~/.config/desk/config.json` (never required; sensible defaults work out of the box):
+
+```json
+{
+  "owner": "Alex",
+  "project_colors": {
+    "webapp": "rose",
+    "api": "blue",
+    "infra": "#6FD6C0"
+  },
+  "harnesses": {
+    "claude": {
+      "extra_args": []
+    },
+    "local-gpu": {
+      "binary": "claude-local",
+      "claude_like": true,
+      "worktree": true,
+      "native_bidi": true,
+      "exclusive_slot": "gpu",
+      "label": "Local GPU",
+      "tag": "lg"
+    }
+  }
+}
+```
+
+- **`owner`**: Name used in handoff notes (defaults to `"User"`).
+- **`project_colors`**: Optional palette overrides (`mint`, `blue`, `rose`, `amber`, `coral`, or `#RRGGBB`). Unlisted projects get a deterministic accent color.
+- **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or register custom harnesses (for example a local-GPU LLM wrapper with `"exclusive_slot": "gpu"` so only one stream holds your GPU at a time).
+- **Safe by default**: Agents never launch with permission-bypass flags unless you explicitly pass `--yolo` on `desk new` or add flags to `extra_args` in your own `config.json`.
+
+## Security & Privacy
+
+- All stream state lives locally under `~/.local/state/desk` and `~/.config/desk`.
+- `desk shell --cmd` rejects newline/carriage-return bytes in the CLI and strips them in `desk-ui`, staging commands into the shell prompt without sending `Enter`.
+- No telemetry, no cloud account required.
+
+## Comparison
+
+| Tool | Model | Multi-harness | Skim preview | Live Wall & Splits | Companion shell handoff | Cross-harness switch |
+| --- | --- | --- | --- | --- | --- | --- |
+| Raw `tmux` | Manual windows/panes | Manual | No | Manual panes | Manual | Manual |
+| `claude-squad` | TUI over tmux + git worktrees | Claude / Codex / Aider | Pane preview | Single preview | No | No |
+| `aoe` (Agent of Empires) | TUI over tmux + sandboxes | Multi-agent | Pane preview | Single preview | No | No |
+| **`agent-desk`** | Native Rust cockpit over tmux | `claude`, `codex`, `agy`, `opencode`, custom | Read-only frosted skim (preserves unread) | 2–3 live splits + live Wall + Git diff | Agent-triggered staged shell (`desk shell`) | Handoff between harnesses (`desk switch`) |
+
+## License
+
+[MIT](LICENSE)
