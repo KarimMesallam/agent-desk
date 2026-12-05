@@ -2,6 +2,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
+#[cfg(not(test))]
+use std::sync::{Mutex, OnceLock};
+#[cfg(not(test))]
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -40,12 +44,18 @@ pub fn detect_and_style_links(
     let max_y = area.y.saturating_add(area.height);
 
     // 1) Style & retain valid OSC 8 hyperlinks first (they can bind arbitrary anchor text).
-    for link in osc8_links {
-        if !is_safe_http_url(&link.url) || link.spans.is_empty() {
+    for mut link in osc8_links {
+        if link.spans.is_empty() {
             continue;
         }
-        style_spans(buf, &link.spans, max_x, max_y);
-        hits.push(link);
+        if is_safe_http_url(&link.url) {
+            style_spans(buf, &link.spans, max_x, max_y);
+            hits.push(link);
+        } else if let Some(canon) = resolve_file_url_md(&link.url) {
+            style_md_spans(buf, &link.spans, max_x, max_y);
+            link.url = format!("md://{}", canon.display());
+            hits.push(link);
+        }
     }
 
     // 2) Auto-detect plain-text http(s):// URLs inside each pane.
@@ -209,13 +219,7 @@ fn positions_to_spans(positions: &[(u16, u16)]) -> Vec<(u16, u16, u16)> {
     spans
 }
 
-fn style_spans_with_color(
-    buf: &mut Buffer,
-    spans: &[(u16, u16, u16)],
-    max_x: u16,
-    max_y: u16,
-    accent: ratatui::style::Color,
-) {
+fn style_spans(buf: &mut Buffer, spans: &[(u16, u16, u16)], max_x: u16, max_y: u16) {
     for &(y, x0, x1) in spans {
         if y >= max_y {
             continue;
@@ -227,26 +231,50 @@ fn style_spans_with_color(
                 cell.fg,
                 ratatui::style::Color::Reset | theme::TEXT | theme::QUIET
             ) {
-                cell.set_fg(accent);
+                cell.set_fg(theme::BLUE);
             }
         }
     }
 }
 
-fn style_spans(buf: &mut Buffer, spans: &[(u16, u16, u16)], max_x: u16, max_y: u16) {
-    style_spans_with_color(buf, spans, max_x, max_y, theme::BLUE);
+fn style_md_spans(buf: &mut Buffer, spans: &[(u16, u16, u16)], max_x: u16, max_y: u16) {
+    for &(y, x0, x1) in spans {
+        if y >= max_y {
+            continue;
+        }
+        for x in x0..x1.min(max_x) {
+            let cell = &mut buf[(x, y)];
+            cell.modifier |= Modifier::UNDERLINED;
+            cell.set_fg(theme::MINT);
+        }
+    }
 }
 
-/// Scan every visible pane for existing `.md` / `.markdown` file paths (relative to that pane's
-/// stream directory, `~/...`, or absolute), underline them in mint, and return clickable `md://`
-/// `LinkHit` regions. Skips spans already covered by HTTP URLs.
+fn resolve_file_url_md(url: &str) -> Option<PathBuf> {
+    let raw = url
+        .strip_prefix("file://localhost/")
+        .map(|rest| format!("/{rest}"))
+        .or_else(|| url.strip_prefix("file://").map(str::to_string))?;
+    let clean_len = extract_md_path_len(&raw)?;
+    let path = Path::new(&raw[..clean_len]);
+    if !path.is_file() {
+        return None;
+    }
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Scan every visible pane for existing `.md` / `.markdown` file paths (absolute, `~/...`,
+/// `file:///...`, relative to that pane's stream directory or its immediate subdirectories, or
+/// uniquely matching another registered Desk project), underline them in mint, and return
+/// clickable `md://` `LinkHit` regions. Skips spans already covered by HTTP URLs.
 pub fn detect_and_style_md_links(
     buf: &mut Buffer,
     pane_dirs: &[(Rect, Option<String>)],
+    project_dirs: &[String],
     existing_hits: &[LinkHit],
 ) -> Vec<LinkHit> {
     let mut hits: Vec<LinkHit> = Vec::new();
-    let mut resolve_cache: HashMap<(Option<String>, String), Option<PathBuf>> = HashMap::new();
+    let mut frame_cache: HashMap<(Option<String>, String), Option<PathBuf>> = HashMap::new();
     let area = buf.area;
     let max_x = area.x.saturating_add(area.width);
     let max_y = area.y.saturating_add(area.height);
@@ -260,7 +288,8 @@ pub fn detect_and_style_md_links(
             continue;
         }
 
-        for y in py0..py1 {
+        let mut y = py0;
+        while y < py1 {
             let mut x = px0;
             while x < px1 {
                 let sym = buf[(x, y)].symbol();
@@ -273,47 +302,72 @@ pub fn detect_and_style_md_links(
                 let start_x = x;
                 let mut raw = String::new();
                 let mut positions: Vec<(u16, u16)> = Vec::new();
-                while x < px1 {
-                    let s = buf[(x, y)].symbol();
-                    let c = s.chars().next().unwrap_or(' ');
-                    if s.chars().count() != 1 || !is_md_path_char(c) {
+                let mut cur_y = y;
+                let mut cur_x = x;
+
+                for wrap_step in 0..2 {
+                    while cur_x < px1 {
+                        let s = buf[(cur_x, cur_y)].symbol();
+                        let c = s.chars().next().unwrap_or(' ');
+                        if s.chars().count() != 1 || !is_md_path_char(c) {
+                            break;
+                        }
+                        raw.push(c);
+                        positions.push((cur_y, cur_x));
+                        cur_x += UnicodeWidthStr::width(s).max(1) as u16;
+                    }
+                    // Continue onto next line ONLY if the token reached the exact right edge of
+                    // the pane and the next row starts immediately with a path char at `px0`.
+                    if cur_x == px1
+                        && cur_y + 1 < py1
+                        && wrap_step == 0
+                        && buf[(px0, cur_y + 1)]
+                            .symbol()
+                            .chars()
+                            .next()
+                            .is_some_and(is_md_path_char)
+                    {
+                        cur_y += 1;
+                        cur_x = px0;
+                    } else {
                         break;
                     }
-                    raw.push(c);
-                    positions.push((y, x));
-                    x += UnicodeWidthStr::width(s).max(1) as u16;
                 }
 
-                let Some(clean_len) = extract_md_path_len(&raw) else {
-                    continue;
-                };
-                let candidate = &raw[..clean_len];
-                if candidate.contains("://") {
-                    continue;
-                }
-                let spans = positions_to_spans(&positions[..clean_len]);
-                if spans.iter().any(|&(sy, sx0, sx1)| {
-                    (sx0..sx1).any(|cx| existing_hits.iter().any(|h| h.contains(cx, sy)))
-                }) {
-                    continue;
-                }
+                let next_x = if cur_y > y { px1 } else { cur_x.max(start_x + 1) };
 
-                let cache_key = (base_dir.clone(), candidate.to_string());
-                let resolved = resolve_cache
-                    .entry(cache_key)
-                    .or_insert_with(|| resolve_existing_md_path(candidate, base_dir.as_deref()))
-                    .clone();
-                if let Some(canon) = resolved {
-                    style_spans_with_color(buf, &spans, max_x, max_y, theme::MINT);
-                    hits.push(LinkHit {
-                        url: format!("md://{}", canon.display()),
-                        spans,
-                    });
+                if let Some(clean_len) = extract_md_path_len(&raw) {
+                    let candidate = &raw[..clean_len];
+                    if !candidate.contains("://") || candidate.starts_with("file://") {
+                        let spans = positions_to_spans(&positions[..clean_len]);
+                        let overlaps_existing = spans.iter().any(|&(sy, sx0, sx1)| {
+                            (sx0..sx1).any(|cx| existing_hits.iter().any(|h| h.contains(cx, sy)))
+                        });
+                        if !overlaps_existing {
+                            let cache_key = (base_dir.clone(), candidate.to_string());
+                            let resolved = frame_cache
+                                .entry(cache_key)
+                                .or_insert_with(|| {
+                                    resolve_existing_md_path_cached(
+                                        candidate,
+                                        base_dir.as_deref(),
+                                        project_dirs,
+                                    )
+                                })
+                                .clone();
+                            if let Some(canon) = resolved {
+                                style_md_spans(buf, &spans, max_x, max_y);
+                                hits.push(LinkHit {
+                                    url: format!("md://{}", canon.display()),
+                                    spans,
+                                });
+                            }
+                        }
+                    }
                 }
-                if x == start_x {
-                    x += 1;
-                }
+                x = next_x;
             }
+            y += 1;
         }
     }
 
@@ -325,7 +379,21 @@ fn is_md_path_char(c: char) -> bool {
     c.is_ascii_graphic()
         && !matches!(
             c,
-            '<' | '>' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | ',' | ';'
+            '<' | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '|'
+                | ','
+                | ';'
+                | '?'
+                | '='
         )
 }
 
@@ -372,20 +440,133 @@ fn extract_md_path_len(raw: &str) -> Option<usize> {
     Some(s.len())
 }
 
-fn resolve_existing_md_path(candidate: &str, base_dir: Option<&str>) -> Option<PathBuf> {
-    let path = if candidate.starts_with('/') {
-        PathBuf::from(candidate)
-    } else if let Some(rest) = candidate.strip_prefix("~/") {
-        let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
-        PathBuf::from(home).join(rest)
-    } else {
-        let base = base_dir.filter(|d| !d.is_empty())?;
-        Path::new(base).join(candidate)
-    };
-    if !path.is_file() {
-        return None;
+fn resolve_existing_md_path_cached(
+    candidate: &str,
+    base_dir: Option<&str>,
+    project_dirs: &[String],
+) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        return resolve_existing_md_path(candidate, base_dir, project_dirs);
     }
-    Some(std::fs::canonicalize(&path).unwrap_or(path))
+
+    #[cfg(not(test))]
+    {
+        struct MdCache {
+            entries: HashMap<(String, String), (Instant, Option<PathBuf>)>,
+        }
+        static CACHE: OnceLock<Mutex<MdCache>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new(MdCache {
+                entries: HashMap::new(),
+            })
+        });
+        let key = (base_dir.unwrap_or("").to_string(), candidate.to_string());
+        let now = Instant::now();
+        if let Ok(guard) = cache.lock()
+            && let Some((ts, val)) = guard.entries.get(&key)
+            && now.duration_since(*ts) < Duration::from_secs(2)
+        {
+            return val.clone();
+        }
+        let resolved = resolve_existing_md_path(candidate, base_dir, project_dirs);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.entries.len() > 512 {
+                guard
+                    .entries
+                    .retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(2));
+            }
+            guard.entries.insert(key, (now, resolved.clone()));
+        }
+        resolved
+    }
+}
+
+fn is_generic_md_basename(candidate: &str) -> bool {
+    matches!(
+        candidate.to_ascii_lowercase().as_str(),
+        "readme.md" | "changelog.md" | "license.md" | "contributing.md" | "todo.md" | "notes.md"
+    )
+}
+
+fn resolve_existing_md_path(
+    candidate: &str,
+    base_dir: Option<&str>,
+    project_dirs: &[String],
+) -> Option<PathBuf> {
+    let trimmed = candidate
+        .strip_prefix("file://localhost")
+        .or_else(|| candidate.strip_prefix("file://"))
+        .unwrap_or(candidate);
+
+    if trimmed.starts_with('/') {
+        let path = PathBuf::from(trimmed);
+        return path
+            .is_file()
+            .then(|| std::fs::canonicalize(&path).unwrap_or(path));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+        let path = PathBuf::from(home).join(rest);
+        return path
+            .is_file()
+            .then(|| std::fs::canonicalize(&path).unwrap_or(path));
+    }
+
+    // Tier 1: direct relative path under the active stream's directory.
+    if let Some(base) = base_dir.filter(|d| !d.is_empty()) {
+        let direct = Path::new(base).join(trimmed);
+        if direct.is_file() {
+            return Some(std::fs::canonicalize(&direct).unwrap_or(direct));
+        }
+
+        // Tier 2: 1-level subdirectory under the active stream's directory
+        // (e.g. agent cd'd into `bookstack-export/` and printed `runbook.md`).
+        if let Ok(rd) = std::fs::read_dir(base) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.')
+                    || matches!(
+                        name_str.as_ref(),
+                        "node_modules" | "target" | "_build" | "deps" | "venv" | "__pycache__"
+                    )
+                {
+                    continue;
+                }
+                let sub = ent.path();
+                if sub.is_dir() {
+                    let cand = sub.join(trimmed);
+                    if cand.is_file() {
+                        return Some(std::fs::canonicalize(&cand).unwrap_or(cand));
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 3: distinctive path (contains `/` or non-generic filename) inside another registered
+    // Desk project — e.g. cross-project references like `drafts/2026-12-05-ask.md`.
+    if !is_generic_md_basename(trimmed) {
+        let mut matches: Vec<PathBuf> = Vec::new();
+        for pdir in project_dirs {
+            if Some(pdir.as_str()) == base_dir || pdir.is_empty() {
+                continue;
+            }
+            let cand = Path::new(pdir).join(trimmed);
+            if cand.is_file() {
+                matches.push(std::fs::canonicalize(&cand).unwrap_or(cand));
+                if matches.len() > 1 {
+                    break;
+                }
+            }
+        }
+        if matches.len() == 1 {
+            return matches.pop();
+        }
+    }
+
+    None
 }
 
 fn percent_encode_query(s: &str) -> String {
@@ -961,38 +1142,58 @@ mod tests {
             "desk-md-links-test-{}",
             std::process::id()
         ));
-        let drafts = tmp.join("drafts");
-        let _ = std::fs::create_dir_all(&drafts);
-        let readme = tmp.join("README.md");
-        let draft = drafts.join("2026-12-05-ask.md");
+        let proj_a = tmp.join("proj-a");
+        let proj_b = tmp.join("proj-b");
+        let sub_a = proj_a.join("export");
+        let drafts_b = proj_b.join("drafts");
+        let _ = std::fs::create_dir_all(&sub_a);
+        let _ = std::fs::create_dir_all(&drafts_b);
+        let readme = proj_a.join("README.md");
+        let runbook = sub_a.join("runbook.md");
+        let draft_b = drafts_b.join("2026-12-05-ask.md");
         std::fs::write(&readme, "# Readme\n").unwrap();
-        std::fs::write(&draft, "# Draft Ask\n").unwrap();
+        std::fs::write(&runbook, "# Runbook\n").unwrap();
+        std::fs::write(&draft_b, "# Draft Ask\n").unwrap();
 
+        let query_line = format!("  Query link: /files?path={} and runbook.md", readme.display());
         let lines = &[
             "│ README.md                    │ Updated checklist                       │",
             "│ drafts/2026-12-05-ask.md     │ Review `README.md:12` & missing.md      │",
             "  Web link: https://example.com/README.md (keep as HTTP URL)",
+            query_line.as_str(),
         ];
-        let mut buf = make_buf(lines, 100);
-        let pane = Rect::new(0, 0, 100, 3);
+        let mut buf = make_buf(lines, 140);
+        let pane = Rect::new(0, 0, 140, 4);
         let http_hits = detect_and_style_links(&mut buf, &[pane], vec![]);
+        let proj_dirs = vec![
+            proj_a.to_string_lossy().into_owned(),
+            proj_b.to_string_lossy().into_owned(),
+        ];
         let md_hits = detect_and_style_md_links(
             &mut buf,
-            &[(pane, Some(tmp.to_string_lossy().into_owned()))],
+            &[(pane, Some(proj_a.to_string_lossy().into_owned()))],
+            &proj_dirs,
             &http_hits,
         );
 
         assert_eq!(http_hits.len(), 1);
         assert_eq!(http_hits[0].url, "https://example.com/README.md");
 
-        // Expect: README.md (row 0), drafts/2026-12-05-ask.md (row 1), README.md:12 (row 1).
-        // `missing.md` doesn't exist and `https://example.com/README.md` is already an HTTP link.
-        assert_eq!(md_hits.len(), 3, "got {md_hits:?}");
+        // Expect:
+        // 0: README.md (row 0, Tier 1 in proj-a)
+        // 1: drafts/2026-12-05-ask.md (row 1, Tier 3 cross-project match in proj-b!)
+        // 2: README.md:12 (row 1, Tier 1 in proj-a)
+        // 3: /files?path=<readme> (row 3, delimiter `=` extracts abs path!)
+        // 4: runbook.md (row 3, Tier 2 1-level subdir `export/runbook.md`!)
+        assert_eq!(md_hits.len(), 5, "got {md_hits:?}");
         let canon_readme = std::fs::canonicalize(&readme).unwrap();
-        let canon_draft = std::fs::canonicalize(&draft).unwrap();
+        let canon_runbook = std::fs::canonicalize(&runbook).unwrap();
+        let canon_draft = std::fs::canonicalize(&draft_b).unwrap();
         assert_eq!(md_hits[0].url, format!("md://{}", canon_readme.display()));
         assert_eq!(md_hits[1].url, format!("md://{}", canon_draft.display()));
         assert_eq!(md_hits[2].url, format!("md://{}", canon_readme.display()));
+        assert_eq!(md_hits[3].url, format!("md://{}", canon_readme.display()));
+        assert_eq!(md_hits[4].url, format!("md://{}", canon_runbook.display()));
         assert_eq!(buf[(3, 0)].fg, theme::MINT);
         assert!(buf[(3, 0)].modifier.contains(Modifier::UNDERLINED));
 

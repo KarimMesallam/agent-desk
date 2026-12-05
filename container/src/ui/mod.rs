@@ -147,9 +147,20 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
     // buffer (only when no modal covers panes).
     if state.modal.is_none() {
         let pane_rects: Vec<Rect> = link_panes.iter().map(|(r, _)| *r).collect();
+        let project_dirs: Vec<String> = state
+            .fleet
+            .projects
+            .iter()
+            .map(|p| p.dir.clone())
+            .collect();
         let mut hits =
             links::detect_and_style_links(frame.buffer_mut(), &pane_rects, osc8_links);
-        let md_hits = links::detect_and_style_md_links(frame.buffer_mut(), &link_panes, &hits);
+        let md_hits = links::detect_and_style_md_links(
+            frame.buffer_mut(),
+            &link_panes,
+            &project_dirs,
+            &hits,
+        );
         hits.extend(md_hits);
         state.link_hits = hits;
     }
