@@ -113,8 +113,33 @@ fn agent_status_hint(state: &AppState, agent: &str, self_stream: Option<&str>) -
     "←/→ cycle".into()
 }
 
+fn park_confirm_line(state: &AppState, holder: &str, verb: &str) -> Line<'static> {
+    let busy_tag = state
+        .fleet
+        .streams
+        .get(holder)
+        .map(crate::model::StreamInfo::normalized_label)
+        .filter(|lbl| matches!(*lbl, "Working" | "Needs you"))
+        .map(|lbl| format!(" ({lbl}!)"))
+        .unwrap_or_default();
+    let style = if busy_tag.is_empty() {
+        Style::default()
+            .fg(theme::AMBER)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(theme::GROUND)
+            .bg(theme::AMBER)
+            .add_modifier(Modifier::BOLD)
+    };
+    Line::from(Span::styled(
+        format!(" ⚠ GPU busy: {holder}{busy_tag} — press [Enter] to park & {verb}"),
+        style,
+    ))
+}
+
 fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStreamForm) {
-    let rect = centered(area, 76, 17);
+    let rect = centered(area, 80, 17);
     frame.render_widget(Clear, rect);
     let block = modal_block("New Stream (Tab/↑↓: field · ←→/Space: pick · Enter: start · Esc: cancel)");
     let inner = block.inner(rect);
@@ -182,7 +207,10 @@ fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStr
             Style::default().fg(theme::AMBER),
         )));
     }
-    if let Some(err) = &f.error {
+    if let Some(holder) = &f.park_holder_confirm {
+        lines.push(Line::from(""));
+        lines.push(park_confirm_line(state, holder, "start"));
+    } else if let Some(err) = &f.error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!(" ✕ {err}"),
@@ -658,9 +686,18 @@ fn render_close(frame: &mut Frame, area: Rect, c: &ClosePrompt) {
                 Span::styled("Remove from Desk — stop & forget (conversation + files stay)", Style::default().fg(theme::TEXT)),
             ]));
         } else {
+            let restore_desc = match &c.gpu_conflict {
+                Some(holder) => format!("Park {holder} & restore — free local GPU and resume"),
+                None => "Restore — reopen on saved conversation".to_string(),
+            };
             lines.push(Line::from(vec![
-                Span::styled("  [r] ", Style::default().fg(theme::MINT).add_modifier(Modifier::BOLD)),
-                Span::styled("Restore — reopen on saved conversation", Style::default().fg(theme::TEXT)),
+                Span::styled(
+                    "  [r] ",
+                    Style::default()
+                        .fg(if c.gpu_conflict.is_some() { theme::AMBER } else { theme::MINT })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(restore_desc, Style::default().fg(theme::TEXT)),
             ]));
             lines.push(Line::from(vec![
                 Span::styled("  [d] ", Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD)),
@@ -706,7 +743,7 @@ fn render_move_tab(frame: &mut Frame, area: Rect, f: &MoveTabForm) {
 }
 
 fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm) {
-    let rect = centered(area, 76, 15);
+    let rect = centered(area, 80, 15);
     frame.render_widget(Clear, rect);
     let block = modal_block("Switch Harness (direct if empty, else writes handoff)");
     let inner = block.inner(rect);
@@ -735,7 +772,10 @@ fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm
             "Space",
         ),
     ];
-    if let Some(err) = &f.error {
+    if let Some(holder) = &f.park_holder_confirm {
+        lines.push(Line::from(""));
+        lines.push(park_confirm_line(state, holder, "switch"));
+    } else if let Some(err) = &f.error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!(" ✕ {err}"),

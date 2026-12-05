@@ -92,6 +92,8 @@ pub struct NewStreamForm {
     pub open_idx: usize, // 0=Focus, 1=Split, 2=Background
     pub field: usize,    // 0..=5
     pub error: Option<String>,
+    /// Set on first Enter when selected GPU harness is busy; pressing Enter again parks this holder & starts.
+    pub park_holder_confirm: Option<String>,
 }
 
 impl NewStreamForm {
@@ -122,6 +124,7 @@ impl NewStreamForm {
             open_idx: 0,
             field: 1, // Land cursor directly on Name so typing starts immediately!
             error: None,
+            park_holder_confirm: None,
         }
     }
 
@@ -147,7 +150,7 @@ impl NewStreamForm {
         }
     }
 
-    pub fn validate(&self, state: &AppState) -> Result<(), String> {
+    pub fn validate_fields(&self, state: &AppState) -> Result<(), String> {
         let proj = self.selected_project();
         if proj.is_empty() {
             return Err("No projects registered — press Alt+N to add a project.".into());
@@ -159,12 +162,23 @@ impl NewStreamForm {
         if state.fleet.streams.contains_key(&full) {
             return Err(format!("{full} already exists."));
         }
-        if state.fleet.harness_is_gpu_slot(self.selected_agent())
-            && let Some(holder) = state
-                .fleet
-                .gpu_holder()
-                .or(state.fleet.usage.gpu_holder.as_deref())
-        {
+        Ok(())
+    }
+
+    pub fn gpu_conflict<'a>(&self, state: &'a AppState) -> Option<&'a str> {
+        if !state.fleet.harness_is_gpu_slot(self.selected_agent()) {
+            return None;
+        }
+        state
+            .fleet
+            .gpu_holder()
+            .or(state.fleet.usage.gpu_holder.as_deref())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn validate(&self, state: &AppState) -> Result<(), String> {
+        self.validate_fields(state)?;
+        if let Some(holder) = self.gpu_conflict(state) {
             return Err(format!("Local GPU slot in use by {holder}: park it first."));
         }
         Ok(())
@@ -214,12 +228,27 @@ pub struct ClosePrompt {
     pub is_live: bool,
     pub is_busy: bool,
     pub state_label: String,
+    /// When restoring a parked GPU-slot stream while another holds the GPU, offers parking it first.
+    pub gpu_conflict: Option<String>,
 }
 
 impl ClosePrompt {
-    pub fn from_stream(s: &StreamInfo) -> Self {
+    pub fn from_state(state: &AppState, s: &StreamInfo) -> Self {
         let label = s.normalized_label().to_string();
         let is_busy = matches!(label.as_str(), "Working" | "Needs you");
+        let gpu_conflict = if s.in_desk
+            && !s.is_open_live()
+            && state.fleet.harness_is_gpu_slot(&s.agent)
+        {
+            state
+                .fleet
+                .gpu_holder()
+                .or(state.fleet.usage.gpu_holder.as_deref())
+                .filter(|&h| h != s.id)
+                .map(str::to_string)
+        } else {
+            None
+        };
         Self {
             stream_id: s.id.clone(),
             heading: s.heading().to_string(),
@@ -227,6 +256,7 @@ impl ClosePrompt {
             is_live: s.is_open_live(),
             is_busy,
             state_label: label,
+            gpu_conflict,
         }
     }
 }
@@ -277,6 +307,8 @@ pub struct SwitchForm {
     pub wait_only: bool,
     pub field: usize, // 0=target, 1=note, 2=now, 3=wait_only
     pub error: Option<String>,
+    /// Set on first Enter when target GPU harness is busy; pressing Enter again parks this holder & switches.
+    pub park_holder_confirm: Option<String>,
 }
 
 impl SwitchForm {
@@ -309,6 +341,7 @@ impl SwitchForm {
             wait_only: s.normalized_label() == "Parked",
             field: 0,
             error: None,
+            park_holder_confirm: None,
         })
     }
 
@@ -319,15 +352,21 @@ impl SwitchForm {
             .unwrap_or("claude")
     }
 
-    pub fn validate(&self, state: &AppState) -> Result<(), String> {
+    pub fn gpu_conflict<'a>(&self, state: &'a AppState) -> Option<&'a str> {
         let target = self.selected_target();
-        if state.fleet.harness_is_gpu_slot(target)
-            && let Some(holder) = state
-                .fleet
-                .gpu_holder()
-                .or(state.fleet.usage.gpu_holder.as_deref())
-            && holder != self.stream_id
-        {
+        if !state.fleet.harness_is_gpu_slot(target) {
+            return None;
+        }
+        state
+            .fleet
+            .gpu_holder()
+            .or(state.fleet.usage.gpu_holder.as_deref())
+            .filter(|&h| h != self.stream_id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn validate(&self, state: &AppState) -> Result<(), String> {
+        if let Some(holder) = self.gpu_conflict(state) {
             return Err(format!("Local GPU slot in use by {holder}: park it first."));
         }
         Ok(())

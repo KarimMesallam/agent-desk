@@ -951,7 +951,25 @@ fn open_rename_modal(state: &mut AppState) {
 
 fn open_close_modal(state: &mut AppState) {
     if let Some(s) = target_stream_for_action(state) {
-        state.modal = Some(ModalState::Close(ClosePrompt::from_stream(&s)));
+        state.modal = Some(ModalState::Close(ClosePrompt::from_state(state, &s)));
+    }
+}
+
+fn request_restore_stream(id: String, state: &mut AppState, workers: &Workers) {
+    if let Some(s) = state.fleet.streams.get(&id).cloned()
+        && !s.is_open_live()
+        && s.in_desk
+    {
+        let prompt = ClosePrompt::from_state(state, &s);
+        if prompt.gpu_conflict.is_some() {
+            state.modal = Some(ModalState::Close(prompt));
+            return;
+        }
+        state.toast = Some(Toast::working(format!("Restoring {id}…")));
+        let _ = workers.action_tx.try_send(ActionCmd::RestoreStream {
+            id,
+            park_first: None,
+        });
     }
 }
 
@@ -1268,8 +1286,7 @@ fn handle_key(
         && !s.is_open_live()
         && s.in_desk
     {
-        state.toast = Some(Toast::working(format!("Restoring {}…", s.id)));
-        let _ = workers.action_tx.try_send(ActionCmd::RestoreStream(s.id));
+        request_restore_stream(s.id, state, workers);
     }
 }
 
@@ -1316,16 +1333,28 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Left => match f.field {
                 0 if !f.projects.is_empty() => {
                     f.project_idx = (f.project_idx + f.projects.len() - 1) % f.projects.len();
+                    f.error = None;
+                    f.park_holder_confirm = None;
                 }
                 2 if !f.agents.is_empty() => {
                     f.agent_idx = (f.agent_idx + f.agents.len() - 1) % f.agents.len();
+                    f.error = None;
+                    f.park_holder_confirm = None;
                 }
                 5 => f.open_idx = (f.open_idx + 2) % 3,
                 _ => {}
             },
             KeyCode::Right => match f.field {
-                0 if !f.projects.is_empty() => f.project_idx = (f.project_idx + 1) % f.projects.len(),
-                2 if !f.agents.is_empty() => f.agent_idx = (f.agent_idx + 1) % f.agents.len(),
+                0 if !f.projects.is_empty() => {
+                    f.project_idx = (f.project_idx + 1) % f.projects.len();
+                    f.error = None;
+                    f.park_holder_confirm = None;
+                }
+                2 if !f.agents.is_empty() => {
+                    f.agent_idx = (f.agent_idx + 1) % f.agents.len();
+                    f.error = None;
+                    f.park_holder_confirm = None;
+                }
                 5 => f.open_idx = (f.open_idx + 1) % 3,
                 _ => {}
             },
@@ -1334,18 +1363,34 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 1 => {
                     f.name.pop();
                     f.error = None;
+                    f.park_holder_confirm = None;
                 }
                 4 => {
                     f.prompt.pop();
                 }
                 _ => {}
             },
-            KeyCode::Enter => match f.validate(state) {
+            KeyCode::Enter => match f.validate_fields(state) {
                 Ok(()) => {
+                    let park_first = if let Some(holder) = f.gpu_conflict(state).map(str::to_string) {
+                        if f.park_holder_confirm.as_deref() == Some(holder.as_str()) {
+                            Some(holder)
+                        } else {
+                            f.park_holder_confirm = Some(holder);
+                            f.error = None;
+                            state.modal = Some(modal);
+                            return;
+                        }
+                    } else {
+                        None
+                    };
                     let project = f.selected_project().to_string();
                     let stream = f.name.clone();
                     let agent = f.selected_agent().to_string();
-                    state.toast = Some(Toast::working(format!("Starting {project}/{stream} ({agent})…")));
+                    state.toast = Some(Toast::working(match &park_first {
+                        Some(h) => format!("Parking {h} & starting {project}/{stream} ({agent})…"),
+                        None => format!("Starting {project}/{stream} ({agent})…"),
+                    }));
                     let _ = workers.action_tx.try_send(ActionCmd::NewStream {
                         project,
                         stream,
@@ -1353,15 +1398,20 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                         worktree: f.worktree,
                         prompt: f.prompt.clone(),
                         open_target: f.open_target(),
+                        park_first,
                     });
                     return;
                 }
-                Err(e) => f.error = Some(e),
+                Err(e) => {
+                    f.error = Some(e);
+                    f.park_holder_confirm = None;
+                }
             },
             KeyCode::Char(c) => match f.field {
                 1 => {
                     f.name.push(c);
                     f.error = None;
+                    f.park_holder_confirm = None;
                 }
                 4 => f.prompt.push(c),
                 _ => {}
@@ -1494,8 +1544,14 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 return;
             }
             KeyCode::Char('r') if c.in_desk && !c.is_live => {
-                state.toast = Some(Toast::working(format!("Restoring {}…", c.stream_id)));
-                let _ = workers.action_tx.try_send(ActionCmd::RestoreStream(c.stream_id.clone()));
+                state.toast = Some(Toast::working(match &c.gpu_conflict {
+                    Some(h) => format!("Parking {h} & restoring {}…", c.stream_id),
+                    None => format!("Restoring {}…", c.stream_id),
+                }));
+                let _ = workers.action_tx.try_send(ActionCmd::RestoreStream {
+                    id: c.stream_id.clone(),
+                    park_first: c.gpu_conflict.clone(),
+                });
                 return;
             }
             KeyCode::Char('e') if !c.in_desk => {
@@ -1557,10 +1613,12 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Left if f.field == 0 && !f.targets.is_empty() => {
                 f.target_idx = (f.target_idx + f.targets.len() - 1) % f.targets.len();
                 f.error = None;
+                f.park_holder_confirm = None;
             }
             KeyCode::Right if f.field == 0 && !f.targets.is_empty() => {
                 f.target_idx = (f.target_idx + 1) % f.targets.len();
                 f.error = None;
+                f.park_holder_confirm = None;
             }
             KeyCode::Char(' ') if f.field == 2 => f.now = !f.now,
             KeyCode::Char(' ') if f.field == 3 => f.wait_only = !f.wait_only,
@@ -1568,24 +1626,34 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 f.note.pop();
             }
             KeyCode::Char(c) if f.field == 1 => f.note.push(c),
-            KeyCode::Enter => match f.validate(state) {
-                Ok(()) => {
-                    let to = f.selected_target().to_string();
-                    state.toast = Some(Toast::working(format!(
-                        "Switching {} → {to}…",
-                        f.stream_id
-                    )));
-                    let _ = workers.action_tx.try_send(ActionCmd::SwitchHarness {
-                        id: f.stream_id.clone(),
-                        to,
-                        note: f.note.clone(),
-                        now: f.now,
-                        wait: Some(f.wait_only),
-                    });
-                    return;
-                }
-                Err(e) => f.error = Some(e),
-            },
+            KeyCode::Enter => {
+                let park_first = if let Some(holder) = f.gpu_conflict(state).map(str::to_string) {
+                    if f.park_holder_confirm.as_deref() == Some(holder.as_str()) {
+                        Some(holder)
+                    } else {
+                        f.park_holder_confirm = Some(holder);
+                        f.error = None;
+                        state.modal = Some(modal);
+                        return;
+                    }
+                } else {
+                    None
+                };
+                let to = f.selected_target().to_string();
+                state.toast = Some(Toast::working(match &park_first {
+                    Some(h) => format!("Parking {h} & switching {} → {to}…", f.stream_id),
+                    None => format!("Switching {} → {to}…", f.stream_id),
+                }));
+                let _ = workers.action_tx.try_send(ActionCmd::SwitchHarness {
+                    id: f.stream_id.clone(),
+                    to,
+                    note: f.note.clone(),
+                    now: f.now,
+                    wait: Some(f.wait_only),
+                    park_first,
+                });
+                return;
+            }
             _ => {}
         },
         ModalState::Directive(f) => match key.code {
@@ -1671,12 +1739,8 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
         PaletteAction::RenameStream => open_rename_modal(state),
         PaletteAction::CloseStream => open_close_modal(state),
         PaletteAction::RestoreStream => {
-            if let Some(s) = target_stream_for_action(state)
-                && !s.is_open_live()
-                && s.in_desk
-            {
-                state.toast = Some(Toast::working(format!("Restoring {}…", s.id)));
-                let _ = workers.action_tx.try_send(ActionCmd::RestoreStream(s.id));
+            if let Some(s) = target_stream_for_action(state) {
+                request_restore_stream(s.id, state, workers);
             }
         }
         PaletteAction::SwitchHarness => open_switch_modal(state),
@@ -1874,11 +1938,8 @@ fn handle_wall_key(
             }
         }
         KeyCode::Char('r') => {
-            if let Some(id) = matching.get(state.wall_cursor).cloned()
-                && state.fleet.streams.get(&id).is_some_and(|s| !s.is_open_live() && s.in_desk)
-            {
-                state.toast = Some(Toast::working(format!("Restoring {id}…")));
-                let _ = workers.action_tx.try_send(ActionCmd::RestoreStream(id));
+            if let Some(id) = matching.get(state.wall_cursor).cloned() {
+                request_restore_stream(id, state, workers);
             }
         }
         _ => {}
@@ -2070,11 +2131,8 @@ fn handle_rail_key(
             state.sync_rail_cursor_to(active.as_deref());
         }
         KeyCode::Char('r') => {
-            if let Some(RailRow::Stream(id) | RailRow::AttentionStream(id)) = rows.get(state.rail_cursor)
-                && state.fleet.streams.get(id).is_some_and(|s| !s.is_open_live() && s.in_desk)
-            {
-                state.toast = Some(Toast::working(format!("Restoring {id}…")));
-                let _ = workers.action_tx.try_send(ActionCmd::RestoreStream(id.clone()));
+            if let Some(RailRow::Stream(id) | RailRow::AttentionStream(id)) = rows.get(state.rail_cursor) {
+                request_restore_stream(id.clone(), state, workers);
             }
         }
         KeyCode::Enter => {
@@ -4575,5 +4633,148 @@ mod tests {
             apply_sync(SyncEvent::RequestChanged(req_startup), &mut st, &workers),
             None
         );
+    }
+
+    #[test]
+    fn gpu_busy_modals_offer_parking_holder_on_enter_for_new_switch_and_restore() {
+        use crate::model::HarnessUsageRow;
+
+        let mut st = sample_state();
+        st.fleet.usage.harnesses = vec![HarnessUsageRow {
+            id: "local-gpu".into(),
+            name: "Local GPU".into(),
+            plan_id: None,
+            peak_used: None,
+            streams_live: 1,
+            streams_working: 0,
+            streams_parked: 0,
+            streams_stopped: 0,
+            gpu_holder: Some("desk/improve".into()),
+            exclusive_slot: Some("gpu".into()),
+            health: None,
+        }];
+        st.fleet.usage.gpu_holder = Some("desk/improve".into());
+
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        // 1) NewStream: 1st Enter offers parking desk/improve; 2nd Enter dispatches NewStream with park_first.
+        let mut form = NewStreamForm::for_state(&st, Some("acme"));
+        form.name = "fresh".into();
+        form.agents.push("local-gpu".into());
+        form.agent_idx = form.agents.len() - 1;
+        st.modal = Some(ModalState::NewStream(form));
+
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        assert!(a_rx.try_recv().is_err(), "first Enter must ask for confirmation, not park immediately");
+        match &st.modal {
+            Some(ModalState::NewStream(f)) => {
+                assert_eq!(f.park_holder_confirm.as_deref(), Some("desk/improve"));
+            }
+            other => panic!("expected NewStream confirm modal, got {other:?}"),
+        }
+
+        // Render modal to verify user-facing offer text appears.
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..30 {
+            for x in 0..120 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("press [Enter] to park & start"), "missing park offer:\n{screen}");
+
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        assert!(st.modal.is_none());
+        match a_rx.try_recv().expect("second Enter should dispatch NewStream") {
+            ActionCmd::NewStream {
+                project,
+                stream,
+                agent,
+                park_first,
+                ..
+            } => {
+                assert_eq!(project, "acme");
+                assert_eq!(stream, "fresh");
+                assert_eq!(agent, "local-gpu");
+                assert_eq!(park_first.as_deref(), Some("desk/improve"));
+            }
+            other => panic!("expected ActionCmd::NewStream, got {other:?}"),
+        }
+
+        // 2) SwitchHarness: 1st Enter offers parking desk/improve; 2nd Enter dispatches SwitchHarness with park_first.
+        let switchable = vec![
+            "claude".into(),
+            "codex".into(),
+            "agy".into(),
+            "local-gpu".into(),
+        ];
+        let mut sw = SwitchForm::from_stream_with_agents(&st.fleet.streams["acme/watch"], &switchable).unwrap();
+        sw.target_idx = sw.targets.iter().position(|t| t == "local-gpu").unwrap();
+        st.modal = Some(ModalState::SwitchHarness(sw));
+
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        assert!(a_rx.try_recv().is_err());
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        match a_rx.try_recv().expect("second Enter should dispatch SwitchHarness") {
+            ActionCmd::SwitchHarness { id, to, park_first, .. } => {
+                assert_eq!(id, "acme/watch");
+                assert_eq!(to, "local-gpu");
+                assert_eq!(park_first.as_deref(), Some("desk/improve"));
+            }
+            other => panic!("expected ActionCmd::SwitchHarness, got {other:?}"),
+        }
+
+        // 3) Restoring a parked local-gpu stream opens ClosePrompt offering Park & Restore.
+        let parked_gpu = StreamInfo {
+            id: "acme/parked-gpu".into(),
+            project: "acme".into(),
+            name: "parked-gpu".into(),
+            number: Some(9),
+            agent: "local-gpu".into(),
+            state: "parked".into(),
+            state_label: "Parked".into(),
+            in_desk: true,
+            attached: false,
+            touched_at: None,
+            finished_at: None,
+            dir: Some("/tmp".into()),
+            title: None,
+            doing: None,
+            limit: None,
+            runner: Some("tmux".into()),
+            pane: None,
+            steerable: true,
+            recent: vec![],
+            tmux_session: None,
+            worktree: None,
+            busy_since: None,
+            finished_epoch: None,
+        };
+        st.fleet.streams.insert(parked_gpu.id.clone(), parked_gpu);
+        request_restore_stream("acme/parked-gpu".into(), &mut st, &workers);
+        match &st.modal {
+            Some(ModalState::Close(c)) => {
+                assert_eq!(c.gpu_conflict.as_deref(), Some("desk/improve"));
+            }
+            other => panic!("expected ClosePrompt with gpu_conflict, got {other:?}"),
+        }
+        handle_modal_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &workers);
+        match a_rx.try_recv().expect("[r] should dispatch RestoreStream with park_first") {
+            ActionCmd::RestoreStream { id, park_first } => {
+                assert_eq!(id, "acme/parked-gpu");
+                assert_eq!(park_first.as_deref(), Some("desk/improve"));
+            }
+            other => panic!("expected ActionCmd::RestoreStream, got {other:?}"),
+        }
     }
 }
