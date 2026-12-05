@@ -41,7 +41,8 @@ use crate::git::{GitQuery, GitSnapshot, spawn_git_worker};
 use crate::layout::{ShellAreas, wall_grid};
 use crate::modals::{
     ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
-    PaletteAction, PaletteState, RUNNERS, RenameForm, ResumeChatForm, SwitchForm,
+    PaletteAction, PaletteState, RUNNERS, RenameForm, ResumeChatForm, SettingsForm, SettingsTab,
+    SwitchForm,
 };
 use crate::model::{
     AppState, ClickTarget, FocusTarget, InspectorTab, RailRow, ResizeDrag, StreamInfo,
@@ -244,8 +245,16 @@ fn main() -> io::Result<()> {
                     while let Ok(more) = input_rx.try_recv() {
                         handle_input(more, &mut state, &mut pty_pool, &workers, last_areas.as_ref());
                     }
+                    if let Some(vol) = state.pending_sound_volume.take() {
+                        sound.set_volume(vol);
+                    }
                     if let Some(bell) = state.pending_bell.take() {
-                        sound.play(bell);
+                        if state.pending_bell_force {
+                            state.pending_bell_force = false;
+                            sound.play_test(bell);
+                        } else {
+                            sound.play(bell);
+                        }
                     }
                     dirty = true;
                     urgent_redraw = true;
@@ -988,6 +997,13 @@ fn paste_into_modal(modal: &mut ModalState, text: &str) {
         ModalState::MoveTab(f) if f.field == 1 => f.name.push_str(text),
         ModalState::SwitchHarness(f) if f.field == 1 => f.note.push_str(text),
         ModalState::Directive(f) if f.field == 2 => f.text.push_str(text),
+        ModalState::Settings(f) => {
+            if let Some(buf) = &mut f.adding_harness {
+                buf.push_str(text);
+            } else if let Some(buf) = &mut f.editing {
+                buf.push_str(text);
+            }
+        }
         ModalState::Palette(p) => p.query.push_str(text),
         _ => {}
     }
@@ -1108,6 +1124,9 @@ fn handle_key(
             KeyCode::Char('u') => {
                 open_usage_modal(state, workers);
             }
+            KeyCode::Char(',') => {
+                state.modal = Some(ModalState::Settings(SettingsForm::for_state(state)));
+            }
             KeyCode::Char('$') => open_rename_modal(state),
             KeyCode::Char('X') => open_close_modal(state),
             KeyCode::Char('b') => {
@@ -1174,6 +1193,10 @@ fn handle_key(
             }
             KeyCode::Char('u') => {
                 open_usage_modal(state, workers);
+                return;
+            }
+            KeyCode::Char(',') => {
+                state.modal = Some(ModalState::Settings(SettingsForm::for_state(state)));
                 return;
             }
             KeyCode::Char('y') if state.is_companion_shell_open() => {
@@ -1697,6 +1720,16 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             }
             _ => {}
         },
+        ModalState::Settings(f) => {
+            match handle_settings_key(key, f, state) {
+                SettingsOutcome::Keep => {}
+                SettingsOutcome::Close => return,
+                SettingsOutcome::OpenNewProject => {
+                    state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
+                    return;
+                }
+            }
+        }
         ModalState::Rename(f) => match key.code {
             KeyCode::Esc => return,
             KeyCode::Backspace => {
@@ -1944,6 +1977,9 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
         }
         PaletteAction::ResumeChat => open_resume_chat_modal(state, workers, None),
         PaletteAction::ShowUsage => open_usage_modal(state, workers),
+        PaletteAction::ShowSettings => {
+            state.modal = Some(ModalState::Settings(SettingsForm::for_state(state)));
+        }
         PaletteAction::RenameStream => open_rename_modal(state),
         PaletteAction::CloseStream => open_close_modal(state),
         PaletteAction::RestoreStream => {
@@ -2393,6 +2429,11 @@ fn handle_mouse(
     let col = mouse.column;
     let row = mouse.row;
 
+    if state.modal.is_some() {
+        handle_modal_mouse(mouse, state);
+        return;
+    }
+
     if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
         state.selection = None;
         if let Some(a) = areas {
@@ -2587,6 +2628,16 @@ fn handle_mouse(
                     ClickTarget::TopBarUsage => {
                         state.selection = None;
                         open_usage_modal(state, workers);
+                        return;
+                    }
+                    ClickTarget::TopBarSettings => {
+                        state.selection = None;
+                        state.modal = Some(ModalState::Settings(SettingsForm::for_state(state)));
+                        return;
+                    }
+                    ClickTarget::SettingsModal
+                    | ClickTarget::SettingsTab(_)
+                    | ClickTarget::SettingsRow(_) => {
                         return;
                     }
                     ClickTarget::ShellPasteCmd => {
@@ -2971,6 +3022,448 @@ fn open_usage_modal(state: &mut AppState, workers: &Workers) {
         let _ = workers
             .action_tx
             .try_send(ActionCmd::RefreshUsage { force_refresh: false });
+    }
+}
+
+enum SettingsOutcome {
+    Keep,
+    Close,
+    OpenNewProject,
+}
+
+fn persist_workspace_now(state: &AppState) {
+    #[cfg(not(test))]
+    if !state.popup_mode {
+        persist::save(
+            &state.collapsed_projects,
+            state.wall_cols,
+            state.show_rail,
+            state.show_inspector,
+            state.rail_width,
+            state.inspector_width,
+            state.shell_height,
+            &state.slots,
+        );
+    }
+    #[cfg(test)]
+    let _ = state;
+}
+
+fn handle_modal_mouse(mouse: MouseEvent, state: &mut AppState) {
+    let col = mouse.column;
+    let row = mouse.row;
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            if let Some(ModalState::Settings(f)) = &mut state.modal
+                && f.editing.is_none()
+                && f.adding_harness.is_none()
+            {
+                f.move_row(if mouse.kind == MouseEventKind::ScrollUp { -1 } else { 1 });
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if !matches!(state.modal, Some(ModalState::Settings(_))) {
+                return;
+            }
+            let hit = state
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|r| rect_contains(r.rect, col, row))
+                .map(|r| r.target.clone());
+            let Some(ModalState::Settings(mut f)) = state.modal.take() else {
+                return;
+            };
+            match hit {
+                Some(ClickTarget::SettingsTab(tab)) => {
+                    f.switch_tab(tab);
+                    state.modal = Some(ModalState::Settings(f));
+                }
+                Some(ClickTarget::SettingsRow(idx)) => {
+                    f.adding_harness = None;
+                    f.confirm_delete_harness = None;
+                    f.confirm_delete_project = None;
+                    if f.row != idx {
+                        f.editing = None;
+                        f.row = idx.min(f.row_count().saturating_sub(1));
+                    } else if f.editing.is_none() {
+                        if let Some(val) = f.current_text_value() {
+                            f.editing = Some(val);
+                            f.status_msg = None;
+                        } else {
+                            adjust_setting_row(&mut f, state, 1);
+                        }
+                    }
+                    state.modal = Some(ModalState::Settings(f));
+                }
+                Some(ClickTarget::SettingsModal) => {
+                    state.modal = Some(ModalState::Settings(f));
+                }
+                _ => {
+                    // Clicking outside the modal cancels an active inline edit, or closes Settings.
+                    if f.editing.is_some() || f.adding_harness.is_some() {
+                        f.editing = None;
+                        f.adding_harness = None;
+                        state.modal = Some(ModalState::Settings(f));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_settings_key(
+    key: KeyEvent,
+    f: &mut SettingsForm,
+    state: &mut AppState,
+) -> SettingsOutcome {
+    // 1) Inline "add custom harness" input
+    if let Some(mut buf) = f.adding_harness.take() {
+        match key.code {
+            KeyCode::Esc => {
+                f.status_msg = None;
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+                f.adding_harness = Some(buf);
+            }
+            KeyCode::Enter => {
+                if let Err(e) = f.commit_add_harness(buf.clone()) {
+                    f.status_msg = Some((format!("✕ {e}"), true));
+                    f.adding_harness = Some(buf);
+                }
+            }
+            KeyCode::Char(c) => {
+                buf.push(c);
+                f.adding_harness = Some(buf);
+            }
+            _ => {
+                f.adding_harness = Some(buf);
+            }
+        }
+        return SettingsOutcome::Keep;
+    }
+
+    // 2) Inline text field editing
+    if let Some(mut buf) = f.editing.take() {
+        match key.code {
+            KeyCode::Esc => {
+                f.status_msg = None;
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+                f.editing = Some(buf);
+            }
+            KeyCode::Enter => match f.commit_text_edit(buf.clone()) {
+                Ok(projects_changed) => {
+                    if projects_changed {
+                        state.fleet.projects = f
+                            .projects
+                            .iter()
+                            .map(|(name, dir)| crate::model::ProjectInfo {
+                                name: name.clone(),
+                                dir: dir.clone(),
+                            })
+                            .collect();
+                    }
+                }
+                Err(e) => {
+                    f.status_msg = Some((format!("✕ {e}"), true));
+                    f.editing = Some(buf);
+                }
+            },
+            KeyCode::Char(c) => {
+                buf.push(c);
+                f.editing = Some(buf);
+            }
+            _ => {
+                f.editing = Some(buf);
+            }
+        }
+        return SettingsOutcome::Keep;
+    }
+
+    // 3) Normal Settings navigation & instant-apply controls
+    match key.code {
+        KeyCode::Esc => return SettingsOutcome::Close,
+        KeyCode::Char(',') if key.modifiers.contains(KeyModifiers::ALT) => {
+            return SettingsOutcome::Close;
+        }
+        KeyCode::Char('1') => f.switch_tab(SettingsTab::General),
+        KeyCode::Char('2') => f.switch_tab(SettingsTab::Interface),
+        KeyCode::Char('3') => f.switch_tab(SettingsTab::Harnesses),
+        KeyCode::Char('4') => f.switch_tab(SettingsTab::Projects),
+        KeyCode::Tab | KeyCode::Char(']') => f.switch_tab(f.tab.next()),
+        KeyCode::BackTab | KeyCode::Char('[') => f.switch_tab(f.tab.prev()),
+        KeyCode::Down | KeyCode::Char('j') => f.move_row(1),
+        KeyCode::Up | KeyCode::Char('k') => f.move_row(-1),
+        KeyCode::Char('t') if f.tab == SettingsTab::General => {
+            state.pending_bell = Some(BellKind::Done);
+            state.pending_bell_force = true;
+            f.status_msg = Some(("♪ Playing Done sonar chime…".into(), false));
+        }
+        KeyCode::Char('T') if f.tab == SettingsTab::General => {
+            state.pending_bell = Some(BellKind::Waiting);
+            state.pending_bell_force = true;
+            f.status_msg = Some(("♪ Playing Waiting sonar chime…".into(), false));
+        }
+        KeyCode::Char('a') if f.tab == SettingsTab::Harnesses => {
+            f.confirm_delete_harness = None;
+            f.adding_harness = Some(String::new());
+            f.status_msg = None;
+        }
+        KeyCode::Char('a') if f.tab == SettingsTab::Projects => {
+            return SettingsOutcome::OpenNewProject;
+        }
+        KeyCode::Char('d') if f.tab == SettingsTab::Harnesses => {
+            let name = f.selected_harness_name().to_string();
+            if !f.is_selected_harness_custom() {
+                f.status_msg = Some((format!("✕ Built-in harness '{name}' cannot be removed."), true));
+            } else if f.confirm_delete_harness.as_deref() == Some(name.as_str()) {
+                let _ = f.delete_selected_harness();
+            } else {
+                f.confirm_delete_harness = Some(name);
+            }
+        }
+        KeyCode::Char('d') if f.tab == SettingsTab::Projects => {
+            if let Some((name, _)) = f.selected_project().cloned() {
+                if f.confirm_delete_project.as_deref() == Some(name.as_str()) {
+                    if f.delete_selected_project().is_ok() {
+                        state.fleet.projects = f
+                            .projects
+                            .iter()
+                            .map(|(n, d)| crate::model::ProjectInfo {
+                                name: n.clone(),
+                                dir: d.clone(),
+                            })
+                            .collect();
+                    }
+                } else {
+                    f.confirm_delete_project = Some(name);
+                }
+            }
+        }
+        KeyCode::Char('o') if f.tab == SettingsTab::Projects => {
+            if let Some(path) = config::config_file() {
+                if !path.is_file() {
+                    let _ = f.persist_cfg("Created config.json");
+                }
+                match links::open_file_link(
+                    &path.to_string_lossy(),
+                    state.fleet.desk_connected,
+                    &desk_api::desk_url(),
+                ) {
+                    Ok(browser) => {
+                        f.status_msg = Some((format!("✓ Opened config.json in {browser}"), false));
+                    }
+                    Err(e) => {
+                        f.status_msg = Some((format!("✕ {e}"), true));
+                    }
+                }
+            } else {
+                f.status_msg = Some(("Config file path unavailable in this session.".into(), true));
+            }
+        }
+        KeyCode::Enter => {
+            f.confirm_delete_harness = None;
+            f.confirm_delete_project = None;
+            if let Some(val) = f.current_text_value() {
+                f.editing = Some(val);
+                f.status_msg = None;
+            } else {
+                adjust_setting_row(f, state, 1);
+            }
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            f.confirm_delete_harness = None;
+            f.confirm_delete_project = None;
+            adjust_setting_row(f, state, -1);
+        }
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+            f.confirm_delete_harness = None;
+            f.confirm_delete_project = None;
+            adjust_setting_row(f, state, 1);
+        }
+        _ => {
+            f.confirm_delete_harness = None;
+            f.confirm_delete_project = None;
+        }
+    }
+    SettingsOutcome::Keep
+}
+
+fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) {
+    match (f.tab, f.row) {
+        // Tab 1: General & Sound
+        (SettingsTab::General, 1) if !f.harness_names.is_empty() => {
+            let cur = f.cfg.effective_default_agent();
+            let idx = f
+                .harness_names
+                .iter()
+                .position(|a| a == &cur)
+                .unwrap_or(0);
+            let len = f.harness_names.len() as isize;
+            let next_idx = ((idx as isize + delta).rem_euclid(len)) as usize;
+            let chosen = f.harness_names[next_idx].clone();
+            f.cfg.default_agent = Some(chosen.clone());
+            let _ = f.persist_cfg(&format!("Default harness → {chosen}"));
+        }
+        (SettingsTab::General, 2) => {
+            f.cfg.default_worktree = !f.cfg.default_worktree;
+            let lbl = if f.cfg.default_worktree { "On" } else { "Off" };
+            let _ = f.persist_cfg(&format!("Default worktree → {lbl}"));
+        }
+        (SettingsTab::General, 3) => {
+            f.cfg.sound.enabled = !f.cfg.sound.enabled;
+            state.sound_muted = !f.cfg.sound.enabled;
+            let lbl = if f.cfg.sound.enabled { "On" } else { "Muted" };
+            let _ = f.persist_cfg(&format!("Notification chime → {lbl}"));
+        }
+        (SettingsTab::General, 4) => {
+            let step = (f.cfg.sound.volume * 10.0).round() as isize + delta;
+            let clamped = step.clamp(0, 10) as f32 / 10.0;
+            f.cfg.sound.volume = clamped;
+            state.pending_sound_volume = Some(clamped);
+            let pct = (clamped * 100.0).round() as usize;
+            let _ = f.persist_cfg(&format!("Chime volume → {pct}%"));
+        }
+        (SettingsTab::General, 5) => {
+            f.cfg.sound.background_only = !f.cfg.sound.background_only;
+            state.sound_background_only = f.cfg.sound.background_only;
+            let lbl = if f.cfg.sound.background_only { "On" } else { "Off" };
+            let _ = f.persist_cfg(&format!("Background-only chime → {lbl}"));
+        }
+
+        // Tab 2: Interface & Files
+        (SettingsTab::Interface, 0) => {
+            f.show_rail = !f.show_rail;
+            state.show_rail = f.show_rail;
+            persist_workspace_now(state);
+            let lbl = if f.show_rail { "Shown" } else { "Hidden" };
+            f.status_msg = Some((format!("✓ Left rail → {lbl}"), false));
+        }
+        (SettingsTab::Interface, 1) => {
+            f.show_inspector = !f.show_inspector;
+            state.show_inspector = f.show_inspector;
+            persist_workspace_now(state);
+            let lbl = if f.show_inspector { "Shown" } else { "Hidden" };
+            f.status_msg = Some((format!("✓ Inspector → {lbl}"), false));
+        }
+        (SettingsTab::Interface, 2) => {
+            let choices: [Option<usize>; 4] = [None, Some(2), Some(3), Some(4)];
+            let cur = choices.iter().position(|c| *c == f.wall_cols).unwrap_or(0);
+            let next = ((cur as isize + delta).rem_euclid(choices.len() as isize)) as usize;
+            f.wall_cols = choices[next];
+            state.wall_cols = f.wall_cols;
+            persist_workspace_now(state);
+            let lbl = match f.wall_cols {
+                None => "Auto".into(),
+                Some(n) => format!("{n} cols"),
+            };
+            f.status_msg = Some((format!("✓ Wall grid → {lbl}"), false));
+        }
+        (SettingsTab::Interface, 3) => {
+            let cur = f.cfg.effective_bidi_mode();
+            let idx = config::BIDI_MODES.iter().position(|m| *m == cur).unwrap_or(0);
+            let next = ((idx as isize + delta).rem_euclid(config::BIDI_MODES.len() as isize)) as usize;
+            let chosen = config::BIDI_MODES[next];
+            f.cfg.bidi = if chosen == "auto" {
+                None
+            } else {
+                Some(chosen.into())
+            };
+            let _ = f.persist_cfg(&format!("BiDi reordering → {chosen}"));
+        }
+        (SettingsTab::Interface, 4) => {
+            let cur = f.cfg.effective_code_opener();
+            let idx = config::CODE_OPENERS.iter().position(|m| *m == cur).unwrap_or(0);
+            let next = ((idx as isize + delta).rem_euclid(config::CODE_OPENERS.len() as isize)) as usize;
+            let chosen = config::CODE_OPENERS[next];
+            f.cfg.files.code_opener = if chosen == "browser" {
+                None
+            } else {
+                Some(chosen.into())
+            };
+            let _ = f.persist_cfg(&format!("Code file clicks → {chosen}"));
+        }
+        (SettingsTab::Interface, 7) => {
+            state.rail_width = None;
+            state.inspector_width = None;
+            state.shell_height = None;
+            persist_workspace_now(state);
+            f.status_msg = Some(("✓ Reset pane sizes to defaults".into(), false));
+        }
+
+        // Tab 3: Harnesses
+        (SettingsTab::Harnesses, 0) if !f.harness_names.is_empty() => {
+            let len = f.harness_names.len() as isize;
+            f.harness_idx = ((f.harness_idx as isize + delta).rem_euclid(len)) as usize;
+            f.status_msg = None;
+        }
+        (SettingsTab::Harnesses, 5) => {
+            let name = f.selected_harness_name().to_string();
+            let cur = f
+                .cfg
+                .harnesses
+                .get(&name)
+                .and_then(|h| h.claude_like)
+                .unwrap_or(name == "claude");
+            f.cfg.harnesses.entry(name.clone()).or_default().claude_like = Some(!cur);
+            let _ = f.persist_cfg(&format!("{name}: claude_like → {}", !cur));
+        }
+        (SettingsTab::Harnesses, 6) => {
+            let name = f.selected_harness_name().to_string();
+            let cur = f.cfg.harness_supports_worktree(&name);
+            f.cfg.harnesses.entry(name.clone()).or_default().worktree = Some(!cur);
+            let _ = f.persist_cfg(&format!("{name}: worktree → {}", !cur));
+        }
+        (SettingsTab::Harnesses, 7) => {
+            let name = f.selected_harness_name().to_string();
+            let cur = f.cfg.harness_native_bidi(&name);
+            f.cfg.harnesses.entry(name.clone()).or_default().native_bidi = Some(!cur);
+            let _ = f.persist_cfg(&format!("{name}: native_bidi → {}", !cur));
+        }
+        (SettingsTab::Harnesses, 8) => {
+            let name = f.selected_harness_name().to_string();
+            let entry = f.cfg.harnesses.entry(name.clone()).or_default();
+            let next = if entry.exclusive_slot.as_deref() == Some("gpu") {
+                None
+            } else {
+                Some("gpu".to_string())
+            };
+            let lbl = next.as_deref().unwrap_or("none").to_string();
+            entry.exclusive_slot = next;
+            let _ = f.persist_cfg(&format!("{name}: exclusive_slot → {lbl}"));
+        }
+
+        // Tab 4: Projects (cycle project accent color!)
+        (SettingsTab::Projects, r) => {
+            if let Some((name, _)) = f.projects.get(r).cloned() {
+                let cur = f
+                    .cfg
+                    .project_colors
+                    .get(&name)
+                    .map(String::as_str)
+                    .unwrap_or("auto");
+                let idx = config::PROJECT_COLOR_CHOICES
+                    .iter()
+                    .position(|c| *c == cur)
+                    .unwrap_or(0);
+                let next = ((idx as isize + delta)
+                    .rem_euclid(config::PROJECT_COLOR_CHOICES.len() as isize))
+                    as usize;
+                let chosen = config::PROJECT_COLOR_CHOICES[next];
+                if chosen == "auto" {
+                    f.cfg.project_colors.remove(&name);
+                } else {
+                    f.cfg.project_colors.insert(name.clone(), chosen.into());
+                }
+                let _ = f.persist_cfg(&format!("{name} color → {chosen}"));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -5513,5 +6006,259 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn settings_modal_is_responsive_and_hot_applies_default_harness_sound_bidi_harnesses_and_colors() {
+        // Start from a clean in-memory config and always reset afterwards.
+        config::apply_in_memory(config::UserConfig::default());
+
+        let mut st = sample_state();
+        st.fleet.projects = vec![
+            crate::model::ProjectInfo {
+                name: "acme".into(),
+                dir: "/tmp/acme".into(),
+            },
+            crate::model::ProjectInfo {
+                name: "desk".into(),
+                dir: "/tmp/desk".into(),
+            },
+        ];
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        // Open Settings via Alt+,
+        handle_key(
+            KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(matches!(st.modal, Some(ModalState::Settings(_))));
+
+        // Tab 1 (General): move to row 1 (Default harness), cycle claude -> agy.
+        handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(config::default_agent(), "agy");
+        let new_form = NewStreamForm::for_state(&st, None);
+        assert_eq!(new_form.selected_agent(), "agy");
+
+        // Move to row 4 (Chime volume), decrease volume 100% -> 90%, and trigger [t] test bell.
+        for _ in 0..3 {
+            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        }
+        handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(st.pending_sound_volume, Some(0.9));
+        handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(st.pending_bell, Some(BellKind::Done));
+        assert!(st.pending_bell_force);
+
+        // Tab 2 (Interface): cycle BiDi auto -> on -> off, and code opener browser -> editor.
+        handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        for _ in 0..3 {
+            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        }
+        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(config::bidi_mode(), "on");
+        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(config::bidi_mode(), "off");
+        handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(config::code_opener(), "editor");
+
+        // Tab 3 (Harnesses): add custom harness `local-ai`, toggle exclusive_slot -> gpu, then delete it.
+        handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        for ch in "local-ai".chars() {
+            handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        }
+        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(config::configured_agents().contains(&"local-ai".to_string()));
+        for _ in 0..8 {
+            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        }
+        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(config::harness_is_gpu_slot("local-ai"));
+
+        // Render all 4 tabs across desktop (160x40), compact (88x26), mobile (44x18), and tiny (36x14)!
+        for &(w, h) in &[(160u16, 40u16), (88, 26), (44, 18), (36, 14)] {
+            for tab_key in ['1', '2', '3', '4'] {
+                handle_key(
+                    KeyEvent::new(KeyCode::Char(tab_key), KeyModifiers::NONE),
+                    &mut st,
+                    &mut pool,
+                    &workers,
+                    None,
+                );
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| {
+                    ui::draw(f, &mut st, &mut pool);
+                })
+                .unwrap();
+                let buf = term.backend().buffer();
+                let mut screen = String::new();
+                for y in 0..h {
+                    for x in 0..w {
+                        screen.push_str(buf[(x, y)].symbol());
+                    }
+                    screen.push('\n');
+                }
+                assert!(
+                    screen.contains("Settings"),
+                    "Settings title missing at {w}x{h} tab {tab_key}:\n{screen}"
+                );
+                if tab_key == '4' && w <= 88 && h >= 14 {
+                    assert!(
+                        screen.contains("/tmp/acme"),
+                        "Selected project path missing in compact detail strip at {w}x{h}:\n{screen}"
+                    );
+                }
+            }
+        }
+
+        // Tab 4 (Projects): cycle acme color -> mint.
+        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert_eq!(config::project_color_override("acme"), Some(theme::MINT));
+
+        // Mouse interactions: render at 100x28, click Tab 1 pill, click row 2 (Default worktree) to select
+        // then click again to toggle On, scroll down with wheel, and click outside to close.
+        let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let tab1_rect = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::SettingsTab(SettingsTab::General)))
+            .expect("Tab 1 hit region")
+            .rect;
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tab1_rect.x + 1,
+                row: tab1_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(matches!(
+            &st.modal,
+            Some(ModalState::Settings(f)) if f.tab == SettingsTab::General
+        ));
+
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let row2_rect = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::SettingsRow(2)))
+            .expect("Row 2 hit region")
+            .rect;
+        // First click selects row 2
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: row2_rect.x + 4,
+                row: row2_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(!config::default_worktree());
+        // Second click toggles Default worktree -> On
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: row2_rect.x + 4,
+                row: row2_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(config::default_worktree());
+
+        // Scroll wheel moves selection down to row 3
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: row2_rect.x + 4,
+                row: row2_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(matches!(
+            &st.modal,
+            Some(ModalState::Settings(f)) if f.row == 3
+        ));
+
+        // Click outside modal (0, 0) closes Settings cleanly.
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(st.modal.is_none());
+
+        // Clicking top-bar ⚙ button reopens Settings.
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let gear_rect = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::TopBarSettings))
+            .expect("TopBarSettings hit region")
+            .rect;
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: gear_rect.x + 1,
+                row: gear_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(matches!(st.modal, Some(ModalState::Settings(_))));
+
+        // Close Settings cleanly with Esc.
+        handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(st.modal.is_none());
+
+        // Restore default in-memory config for sibling unit tests.
+        config::apply_in_memory(config::UserConfig::default());
     }
 }

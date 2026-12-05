@@ -875,6 +875,13 @@ pub fn open_file_link(
         return Err("Binary files cannot be opened in the text viewer.".into());
     }
 
+    if !is_markdown_path(path)
+        && crate::config::code_opener() == "editor"
+        && let Some(template) = crate::config::editor_cmd()
+    {
+        return open_in_editor(&template, abs_path, fragment);
+    }
+
     if desk_connected {
         let base = desk_url.trim_end_matches('/');
         let hash = fragment.map(|f| format!("#{f}")).unwrap_or_default();
@@ -1335,13 +1342,95 @@ document.querySelectorAll('#v pre,#v blockquote').forEach(el=>{{const b=document
     )
 }
 
+fn split_command_words(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in cmd.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn open_in_editor(
+    template: &str,
+    abs_path: &str,
+    fragment: Option<&str>,
+) -> Result<&'static str, String> {
+    let line_num = fragment
+        .and_then(|f| f.strip_prefix('L').or_else(|| f.strip_prefix('l')))
+        .map(|rest| rest.split('-').next().unwrap_or("1"))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+
+    let raw_words = split_command_words(template);
+    if raw_words.is_empty() {
+        return Err("Editor command is empty (configure in Settings -> Interface & Files).".into());
+    }
+    let mut has_path = false;
+    let mut words: Vec<String> = Vec::with_capacity(raw_words.len() + 1);
+    for w in raw_words {
+        if w.contains("{path}") {
+            has_path = true;
+        }
+        let replaced = if let Some(ln) = line_num {
+            w.replace("{path}", abs_path).replace("{line}", ln)
+        } else {
+            w.replace(":{line}", "")
+                .replace("{line}", "1")
+                .replace("{path}", abs_path)
+        };
+        words.push(replaced);
+    }
+    if !has_path {
+        words.push(abs_path.to_string());
+    }
+
+    #[cfg(test)]
+    {
+        let _ = words;
+        return Ok("editor");
+    }
+
+    #[cfg(not(test))]
+    {
+        let exe = words.remove(0);
+        let _ = std::thread::Builder::new()
+            .name("open-editor".into())
+            .spawn(move || {
+                let _ = Command::new(&exe)
+                    .args(&words)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            });
+        Ok("editor")
+    }
+}
+
 /// Resolve the browser launcher across macOS (`open`), WSL (Windows Chrome / `explorer.exe` / `wslview`),
-/// and Linux (`xdg-open`), with `$DESK_BROWSER` taking precedence.
+/// and Linux (`xdg-open`), with `$DESK_BROWSER` and `config.json` `files.browser` taking precedence.
 pub fn resolve_browser_launcher() -> Option<(String, &'static str)> {
     if let Ok(custom) = std::env::var("DESK_BROWSER")
         && !custom.trim().is_empty()
     {
         return Some((custom.trim().to_string(), "browser"));
+    }
+    if let Some(custom) = crate::config::browser_override() {
+        return Some((custom, "browser"));
     }
 
     #[cfg(target_os = "macos")]

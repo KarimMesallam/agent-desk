@@ -131,6 +131,9 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
         apply_skim_overlay(frame.buffer_mut(), rect);
     }
 
+    if state.modal.is_some() {
+        state.hit_regions.clear();
+    }
     modals::render(frame, state);
 
     // Snapshot pre-BiDi logical cells in-place (zero Vec reallocation on hot redraws) so

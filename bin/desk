@@ -92,6 +92,15 @@ def owner_name() -> str:
     return name or "User"
 
 
+def default_harness() -> str:
+    """Default harness for `desk new` (from `config.json` `default_agent`, else `claude`)."""
+    wanted = str(load_user_config().get("default_agent") or "").strip()
+    harnesses = configured_harnesses()
+    if wanted and wanted in harnesses:
+        return wanted
+    return "claude"
+
+
 def configured_harnesses() -> dict[str, dict]:
     merged: dict[str, dict] = {k: dict(v) for k, v in DEFAULT_HARNESSES.items()}
     custom = load_user_config().get("harnesses")
@@ -4904,7 +4913,7 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("new", help="start a stream: its agent in its own tmux session")
     p.add_argument("project")
     p.add_argument("stream")
-    p.add_argument("--agent", choices=list(configured_harnesses()), default="claude")
+    p.add_argument("--agent", choices=list(configured_harnesses()), default=default_harness())
     p.add_argument(
         "--runner",
         choices=RUNNERS,

@@ -33,35 +33,54 @@ impl BellKind {
     }
 }
 
+enum SoundMsg {
+    Play { kind: BellKind, force: bool },
+    SetVolume(f32),
+}
+
 pub struct SoundPlayer {
-    tx: Option<Sender<BellKind>>,
+    tx: Option<Sender<SoundMsg>>,
 }
 
 impl SoundPlayer {
     pub fn spawn(volume: f32) -> Self {
-        let clamped = volume.clamp(0.0, 2.0) as f64;
-        if clamped <= 0.0 {
-            return Self { tx: None };
-        }
-        let (tx, rx) = bounded::<BellKind>(4);
+        let initial = volume.clamp(0.0, 2.0) as f64;
+        let (tx, rx) = bounded::<SoundMsg>(8);
         let _ = thread::Builder::new().name("desk-sound".into()).spawn(move || {
-            let paths = prepare_wav_files(clamped);
-            let Some((done_path, wait_path)) = paths else {
-                return;
+            let mut cur_vol = initial;
+            let mut paths = if cur_vol > 0.0 {
+                prepare_wav_files(cur_vol)
+            } else {
+                None
             };
             let mut last_done: Option<Instant> = None;
             let mut last_wait: Option<Instant> = None;
-            while let Ok(kind) = rx.recv() {
-                let now = Instant::now();
-                let (path, last) = match kind {
-                    BellKind::Done => (&done_path, &mut last_done),
-                    BellKind::Waiting => (&wait_path, &mut last_wait),
-                };
-                if last.is_some_and(|t| now.duration_since(t) < DEBOUNCE) {
-                    continue;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    SoundMsg::SetVolume(v) => {
+                        cur_vol = v.clamp(0.0, 2.0) as f64;
+                        paths = if cur_vol > 0.0 {
+                            prepare_wav_files(cur_vol)
+                        } else {
+                            None
+                        };
+                    }
+                    SoundMsg::Play { kind, force } => {
+                        let Some((ref done_path, ref wait_path)) = paths else {
+                            continue;
+                        };
+                        let now = Instant::now();
+                        let (path, last) = match kind {
+                            BellKind::Done => (done_path, &mut last_done),
+                            BellKind::Waiting => (wait_path, &mut last_wait),
+                        };
+                        if !force && last.is_some_and(|t| now.duration_since(t) < DEBOUNCE) {
+                            continue;
+                        }
+                        *last = Some(now);
+                        play_wav(path);
+                    }
                 }
-                *last = Some(now);
-                play_wav(path);
             }
         });
         Self { tx: Some(tx) }
@@ -69,7 +88,21 @@ impl SoundPlayer {
 
     pub fn play(&self, kind: BellKind) {
         if let Some(tx) = &self.tx {
-            let _ = tx.try_send(kind);
+            let _ = tx.try_send(SoundMsg::Play { kind, force: false });
+        }
+    }
+
+    /// Immediate test playback from Settings (bypasses 1.5s debounce).
+    pub fn play_test(&self, kind: BellKind) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(SoundMsg::Play { kind, force: true });
+        }
+    }
+
+    /// Hot-update synthesized chime volume without restarting `desk-ui`.
+    pub fn set_volume(&self, volume: f32) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(SoundMsg::SetVolume(volume));
         }
     }
 }

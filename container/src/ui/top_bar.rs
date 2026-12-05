@@ -233,6 +233,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     };
     right.push(live_span);
 
+    let show_settings_btn = area.width >= 60;
+    let settings_offset_in_right: u16 = right
+        .iter()
+        .map(|s| s.content.chars().count() as u16)
+        .sum();
+    let settings_w: u16 = if show_settings_btn {
+        let btn = "│ ⚙ ";
+        right.push(Span::styled(btn, Style::default().fg(theme::QUIET)));
+        btn.chars().count() as u16
+    } else {
+        0
+    };
+
     let left_len: usize = left.iter().map(|s| s.content.chars().count()).sum();
     let right_len: usize = right.iter().map(|s| s.content.chars().count()).sum();
     let pad = (area.width as usize).saturating_sub(left_len + right_len);
@@ -242,6 +255,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         state.hit_regions.push(HitRegion {
             rect: Rect::new(usage_x, area.y, usage_w, 1),
             target: ClickTarget::TopBarUsage,
+        });
+    }
+    if settings_w > 0 {
+        let settings_x = area
+            .x
+            .saturating_add((left_len + pad) as u16)
+            .saturating_add(settings_offset_in_right);
+        state.hit_regions.push(HitRegion {
+            rect: Rect::new(settings_x, area.y, settings_w, 1),
+            target: ClickTarget::TopBarSettings,
         });
     }
 

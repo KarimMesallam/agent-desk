@@ -890,6 +890,10 @@ pub enum ClickTarget {
     TopBarWallToggle,
     TopBarNextUrgent,
     TopBarUsage,
+    TopBarSettings,
+    SettingsModal,
+    SettingsTab(crate::modals::SettingsTab),
+    SettingsRow(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1066,8 +1070,12 @@ pub struct AppState {
     pub bell_ready_at: Instant,
     /// Last keystroke/paste delivered to the active Stage stream (suppresses false chimes while typing/editing).
     pub last_stage_input: Option<(String, Instant)>,
-    /// Optional one-shot bell queued by UI actions (e.g. unmuting in Command Palette).
+    /// Optional one-shot bell queued by UI actions (e.g. unmuting in Command Palette or Settings test).
     pub pending_bell: Option<BellKind>,
+    /// Bypass chime debounce when playing an explicit test tone from Settings.
+    pub pending_bell_force: bool,
+    /// Hot-reload chime volume when adjusted inside the Settings modal.
+    pub pending_sound_volume: Option<f32>,
     pub popup_mode: bool,
     pub popup_client: Option<String>,
     pub should_quit: bool,
@@ -1137,6 +1145,8 @@ impl AppState {
             },
             last_stage_input: None,
             pending_bell: None,
+            pending_bell_force: false,
+            pending_sound_volume: None,
             popup_mode,
             popup_client,
             should_quit: false,

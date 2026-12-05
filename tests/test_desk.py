@@ -2851,3 +2851,36 @@ class ContainerIntegration(unittest.TestCase):
                     ("webapp/auth-fix", "claude", claude_id, True),
                 ],
             )
+
+    def test_desk_new_uses_default_agent_from_user_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "webapp"
+            proj_dir.mkdir()
+            desk_home = root / "desk-home"
+            desk_home.mkdir()
+            (desk_home / "projects.json").write_text(json.dumps({"webapp": str(proj_dir)}))
+            (desk_home / "config.json").write_text(json.dumps({"default_agent": "agy"}))
+            started: list[tuple[str, str]] = []
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(desk_home)}, clear=False),
+                mock.patch.object(
+                    desk,
+                    "start",
+                    side_effect=lambda entry, resume=False, **kw: started.append(
+                        (entry["id"], desk.harness_of(entry))
+                    ),
+                ),
+            ):
+                self.assertEqual(desk.default_harness(), "agy")
+                self.assertEqual(desk.main(["new", "webapp", "feat-one"]), 0)
+
+                # Invalid default_agent safely falls back to claude.
+                (desk_home / "config.json").write_text(json.dumps({"default_agent": "nonexistent"}))
+                self.assertEqual(desk.default_harness(), "claude")
+                self.assertEqual(desk.main(["new", "webapp", "feat-two"]), 0)
+
+            self.assertEqual(
+                started,
+                [("webapp/feat-one", "agy"), ("webapp/feat-two", "claude")],
+            )

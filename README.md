@@ -118,6 +118,7 @@ desk ui
 | `Alt+i` / `Alt+d` | Toggle Right Inspector / Live Git Diff |
 | `Alt+t` / `Ctrl+Space t` | Toggle Companion Shell (`Alt+y` pastes staged agent command) |
 | `Alt+u` / `Ctrl+Space u` | Harness Consumption & Limits modal |
+| `Alt+,` / `Ctrl+Space ,` | Settings modal (default harness, sound, BiDi, file opener, harnesses, project colors) |
 | `Alt+n` / `Alt+N` | New stream modal / New project modal |
 | `Alt+o` / `Ctrl+Space o` | Resume past chat (Claude, `agy`, Codex) into a Desk stream |
 | `Alt+r` / `F2` | Rename current stream live (zero agent restart) |
@@ -154,11 +155,13 @@ desk rm STREAM [--park]                       # Forget stream (files & history s
 
 ## Configuration (`~/.config/desk/config.json`)
 
-Everything personal or environment-specific lives in `~/.config/desk/config.json` (never required; sensible defaults work out of the box):
+Everything personal or environment-specific lives in `~/.config/desk/config.json` (editable directly inside `desk-ui` via **`Alt+,`**, never required; sensible defaults work out of the box):
 
 ```json
 {
   "owner": "Alex",
+  "default_agent": "claude",
+  "default_worktree": false,
   "project_colors": {
     "webapp": "rose",
     "api": "blue",

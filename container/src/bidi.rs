@@ -5,37 +5,22 @@ use ratatui::layout::Rect;
 use unicode_bidi::{BidiInfo, Level};
 use unicode_width::UnicodeWidthStr;
 
-static BIDI_ENABLED: OnceLock<bool> = OnceLock::new();
+static AUTO_BIDI: OnceLock<bool> = OnceLock::new();
 
-/// Harnesses that already run UAX #9 BiDi visual reordering internally before writing to their PTY
-/// (Claude Code and any claude-like / `native_bidi: true` harness configured in `config.json`).
-/// Skipping container BiDi inside their pane avoids double-reversing.
-#[inline]
-pub fn harness_handles_bidi_natively(agent: &str) -> bool {
-    crate::config::harness_native_bidi(agent)
+fn env_bidi_override() -> Option<bool> {
+    let val = std::env::var("DESK_BIDI").ok()?;
+    let v = val.trim().to_ascii_lowercase();
+    if matches!(v.as_str(), "0" | "false" | "off" | "no") {
+        Some(false)
+    } else if matches!(v.as_str(), "1" | "true" | "on" | "yes") {
+        Some(true)
+    } else {
+        None
+    }
 }
 
-/// Whether visual UAX #9 BiDi reordering should run on the rendered buffer.
-///
-/// Windows Terminal (`WT_SESSION`), xterm, tmux, Alacritty, and Kitty do NOT run UAX #9 BiDi
-/// reordering on cell grids, while Windows Terminal's DirectWrite renderer shapes contiguous
-/// Arabic runs right-to-left. Placing RTL runs into visual left-to-right cell order lets
-/// DirectWrite join every Arabic word natively while keeping numbers, Latin code, and borders
-/// in exact alignment.
-///
-/// Terminals that already implement native BiDi reordering (VTE/GNOME Terminal, iTerm2,
-/// Apple Terminal, WezTerm, Konsole, mlterm, mintty) are skipped unless `DESK_BIDI=1`.
-pub fn is_enabled() -> bool {
-    *BIDI_ENABLED.get_or_init(|| {
-        if let Ok(val) = std::env::var("DESK_BIDI") {
-            let v = val.trim().to_ascii_lowercase();
-            if matches!(v.as_str(), "0" | "false" | "off" | "no") {
-                return false;
-            }
-            if matches!(v.as_str(), "1" | "true" | "on" | "yes") {
-                return true;
-            }
-        }
+fn auto_terminal_bidi() -> bool {
+    *AUTO_BIDI.get_or_init(|| {
         // Windows Terminal explicitly lacks BiDi reordering (microsoft/terminal#538).
         if std::env::var_os("WT_SESSION").is_some() {
             return true;
@@ -55,6 +40,27 @@ pub fn is_enabled() -> bool {
         }
         true
     })
+}
+
+/// Harnesses that already run UAX #9 BiDi visual reordering internally before writing to their PTY
+/// (Claude Code and any claude-like / `native_bidi: true` harness configured in `config.json`).
+/// Skipping container BiDi inside their pane avoids double-reversing.
+#[inline]
+pub fn harness_handles_bidi_natively(agent: &str) -> bool {
+    crate::config::harness_native_bidi(agent)
+}
+
+/// Whether visual UAX #9 BiDi reordering should run on the rendered buffer.
+/// Priority: `DESK_BIDI` env var > `config.json` `bidi` (`"on"` / `"off"` / `"auto"`) > terminal detection.
+pub fn is_enabled() -> bool {
+    if let Some(forced) = env_bidi_override() {
+        return forced;
+    }
+    match crate::config::bidi_mode().as_str() {
+        "on" => true,
+        "off" => false,
+        _ => auto_terminal_bidi(),
+    }
 }
 
 /// Apply visual UAX #9 BiDi reordering to every buffer row containing RTL script characters

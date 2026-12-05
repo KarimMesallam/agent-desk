@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::actions::OpenTarget;
 use crate::config;
 use crate::model::{AppState, SavedChat, StreamInfo};
@@ -15,6 +17,7 @@ pub enum ModalState {
     SwitchHarness(SwitchForm),
     Directive(DirectiveForm),
     Usage,
+    Settings(SettingsForm),
     Palette(PaletteState),
     Help,
 }
@@ -114,13 +117,22 @@ impl NewStreamForm {
             .and_then(|w| projects.iter().position(|p| p == w))
             .unwrap_or(0);
 
+        let agents = config::configured_agents();
+        let def_agent = config::default_agent();
+        let agent_idx = agents
+            .iter()
+            .position(|a| a == &def_agent)
+            .unwrap_or(0);
+        let selected = agents.get(agent_idx).map(String::as_str).unwrap_or("claude");
+        let worktree = config::default_worktree() && config::harness_supports_worktree(selected);
+
         Self {
             projects,
             project_idx,
-            agents: config::configured_agents(),
+            agents,
             name: String::new(),
-            agent_idx: 0,
-            worktree: false,
+            agent_idx,
+            worktree,
             prompt: String::new(),
             open_idx: 0,
             field: 1, // Land cursor directly on Name so typing starts immediately!
@@ -714,6 +726,346 @@ impl ResumeChatForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Interface,
+    Harnesses,
+    Projects,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 4] = [
+        SettingsTab::General,
+        SettingsTab::Interface,
+        SettingsTab::Harnesses,
+        SettingsTab::Projects,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::Interface => 1,
+            Self::Harnesses => 2,
+            Self::Projects => 3,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL[idx % Self::ALL.len()]
+    }
+
+    pub fn next(self) -> Self {
+        Self::from_index(self.index() + 1)
+    }
+
+    pub fn prev(self) -> Self {
+        Self::from_index(self.index() + Self::ALL.len() - 1)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsForm {
+    pub tab: SettingsTab,
+    pub row: usize,
+    pub scroll: usize,
+    pub cfg: config::UserConfig,
+    pub show_rail: bool,
+    pub show_inspector: bool,
+    pub wall_cols: Option<usize>,
+    pub harness_names: Vec<String>,
+    pub harness_idx: usize,
+    pub adding_harness: Option<String>,
+    pub confirm_delete_harness: Option<String>,
+    pub projects: Vec<(String, String)>,
+    pub confirm_delete_project: Option<String>,
+    pub editing: Option<String>,
+    pub status_msg: Option<(String, bool)>,
+}
+
+impl SettingsForm {
+    pub fn for_state(state: &AppState) -> Self {
+        let cfg = config::snapshot();
+        let harness_names = cfg.configured_agents();
+        let def_agent = cfg.effective_default_agent();
+        let harness_idx = harness_names
+            .iter()
+            .position(|a| a == &def_agent)
+            .unwrap_or(0);
+        let mut projects: Vec<(String, String)> = state
+            .fleet
+            .projects
+            .iter()
+            .map(|p| (p.name.clone(), p.dir.clone()))
+            .collect();
+        projects.sort_by(|a, b| a.0.cmp(&b.0));
+
+        Self {
+            tab: SettingsTab::General,
+            row: 0,
+            scroll: 0,
+            cfg,
+            show_rail: state.show_rail,
+            show_inspector: state.show_inspector,
+            wall_cols: state.wall_cols,
+            harness_names,
+            harness_idx,
+            adding_harness: None,
+            confirm_delete_harness: None,
+            projects,
+            confirm_delete_project: None,
+            editing: None,
+            status_msg: None,
+        }
+    }
+
+    pub fn row_count(&self) -> usize {
+        match self.tab {
+            SettingsTab::General => 6,
+            SettingsTab::Interface => 8,
+            SettingsTab::Harnesses => 10,
+            SettingsTab::Projects => self.projects.len().max(1),
+        }
+    }
+
+    pub fn switch_tab(&mut self, tab: SettingsTab) {
+        self.tab = tab;
+        self.row = 0;
+        self.scroll = 0;
+        self.editing = None;
+        self.adding_harness = None;
+        self.confirm_delete_harness = None;
+        self.confirm_delete_project = None;
+    }
+
+    pub fn move_row(&mut self, delta: isize) {
+        let count = self.row_count();
+        if count == 0 {
+            self.row = 0;
+            return;
+        }
+        self.row = ((self.row as isize + delta).rem_euclid(count as isize)) as usize;
+        self.confirm_delete_harness = None;
+        self.confirm_delete_project = None;
+    }
+
+    pub fn selected_harness_name(&self) -> &str {
+        self.harness_names
+            .get(self.harness_idx)
+            .map(String::as_str)
+            .unwrap_or("claude")
+    }
+
+    pub fn is_selected_harness_custom(&self) -> bool {
+        let name = self.selected_harness_name();
+        !config::DEFAULT_AGENTS.contains(&name)
+    }
+
+    pub fn selected_harness_cfg(&self) -> config::HarnessConfig {
+        self.cfg
+            .harnesses
+            .get(self.selected_harness_name())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn selected_project(&self) -> Option<&(String, String)> {
+        self.projects.get(self.row)
+    }
+
+    pub fn refresh_harness_names(&mut self, select: Option<&str>) {
+        let prev = select
+            .map(str::to_string)
+            .unwrap_or_else(|| self.selected_harness_name().to_string());
+        self.harness_names = self.cfg.configured_agents();
+        self.harness_idx = self
+            .harness_names
+            .iter()
+            .position(|a| a == &prev)
+            .unwrap_or(0);
+    }
+
+    pub fn current_text_value(&self) -> Option<String> {
+        match (self.tab, self.row) {
+            (SettingsTab::General, 0) => Some(self.cfg.owner.clone().unwrap_or_default()),
+            (SettingsTab::Interface, 5) => {
+                Some(self.cfg.files.editor_cmd.clone().unwrap_or_default())
+            }
+            (SettingsTab::Interface, 6) => Some(self.cfg.files.browser.clone().unwrap_or_default()),
+            (SettingsTab::Harnesses, 1) => {
+                Some(self.selected_harness_cfg().binary.unwrap_or_default())
+            }
+            (SettingsTab::Harnesses, 2) => {
+                Some(self.selected_harness_cfg().tag.unwrap_or_default())
+            }
+            (SettingsTab::Harnesses, 3) => {
+                Some(self.selected_harness_cfg().label.unwrap_or_default())
+            }
+            (SettingsTab::Harnesses, 4) => {
+                Some(self.selected_harness_cfg().extra_args.join(" "))
+            }
+            (SettingsTab::Harnesses, 9) => {
+                Some(self.selected_harness_cfg().health_url.unwrap_or_default())
+            }
+            (SettingsTab::Projects, r) => self.projects.get(r).map(|(_, dir)| dir.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn commit_text_edit(&mut self, raw: String) -> Result<bool, String> {
+        let trimmed = raw.trim().to_string();
+        let opt_val = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.clone())
+        };
+        match (self.tab, self.row) {
+            (SettingsTab::General, 0) => {
+                self.cfg.owner = opt_val;
+                self.persist_cfg("Saved owner name")?;
+                Ok(false)
+            }
+            (SettingsTab::Interface, 5) => {
+                self.cfg.files.editor_cmd = opt_val;
+                self.persist_cfg("Saved editor command")?;
+                Ok(false)
+            }
+            (SettingsTab::Interface, 6) => {
+                self.cfg.files.browser = opt_val;
+                self.persist_cfg("Saved browser override")?;
+                Ok(false)
+            }
+            (SettingsTab::Harnesses, row @ (1 | 2 | 3 | 4 | 9)) => {
+                let name = self.selected_harness_name().to_string();
+                let entry = self.cfg.harnesses.entry(name.clone()).or_default();
+                match row {
+                    1 => entry.binary = opt_val,
+                    2 => {
+                        entry.tag = opt_val.map(|t| t.chars().take(2).collect());
+                    }
+                    3 => entry.label = opt_val,
+                    4 => {
+                        entry.extra_args = trimmed
+                            .split_whitespace()
+                            .map(str::to_string)
+                            .collect();
+                    }
+                    9 => {
+                        if let Some(ref u) = opt_val
+                            && !u.starts_with("http://")
+                            && !u.starts_with("https://")
+                        {
+                            return Err("Health URL must start with http:// or https://".into());
+                        }
+                        entry.health_url = opt_val;
+                    }
+                    _ => {}
+                }
+                self.persist_cfg(&format!("Updated harness {name}"))?;
+                Ok(false)
+            }
+            (SettingsTab::Projects, r) => {
+                let Some((name, _)) = self.projects.get(r).cloned() else {
+                    return Ok(false);
+                };
+                let expanded = expand_tilde(&trimmed);
+                if expanded.is_empty() || !std::path::Path::new(&expanded).is_dir() {
+                    return Err(format!("Folder does not exist: {expanded}"));
+                }
+                self.projects[r].1 = expanded;
+                self.persist_projects(&format!("Updated {name} folder"))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub fn commit_add_harness(&mut self, raw: String) -> Result<(), String> {
+        let name = raw.trim().to_string();
+        if !is_valid_name(&name) {
+            return Err("Harness name must be lowercase letters, digits, dot, dash, or underscore.".into());
+        }
+        if self.harness_names.iter().any(|h| h == &name) {
+            return Err(format!("Harness '{name}' already exists."));
+        }
+        self.cfg
+            .harnesses
+            .insert(name.clone(), config::HarnessConfig::default());
+        self.refresh_harness_names(Some(&name));
+        self.persist_cfg(&format!("Added custom harness '{name}'"))?;
+        Ok(())
+    }
+
+    pub fn delete_selected_harness(&mut self) -> Result<(), String> {
+        let name = self.selected_harness_name().to_string();
+        if config::DEFAULT_AGENTS.contains(&name.as_str()) {
+            return Err(format!("Built-in harness '{name}' cannot be removed."));
+        }
+        self.cfg.harnesses.remove(&name);
+        if self.cfg.default_agent.as_deref() == Some(name.as_str()) {
+            self.cfg.default_agent = None;
+        }
+        self.refresh_harness_names(None);
+        self.confirm_delete_harness = None;
+        self.persist_cfg(&format!("Removed custom harness '{name}'"))?;
+        Ok(())
+    }
+
+    pub fn delete_selected_project(&mut self) -> Result<String, String> {
+        let Some((name, _)) = self.projects.get(self.row).cloned() else {
+            return Err("No project selected.".into());
+        };
+        self.projects.remove(self.row);
+        if self.row >= self.projects.len() && self.row > 0 {
+            self.row -= 1;
+        }
+        self.confirm_delete_project = None;
+        self.persist_projects(&format!("Removed project '{name}'"))?;
+        Ok(name)
+    }
+
+    pub fn persist_cfg(&mut self, ok_msg: &str) -> Result<(), String> {
+        match config::save_and_apply(self.cfg.clone()) {
+            Ok(_) => {
+                self.status_msg = Some((format!("✓ {ok_msg}"), false));
+                Ok(())
+            }
+            Err(e) => {
+                self.status_msg = Some((format!("✕ {e}"), true));
+                Err(e)
+            }
+        }
+    }
+
+    pub fn persist_projects(&mut self, ok_msg: &str) -> Result<(), String> {
+        let map: BTreeMap<String, String> = self.projects.iter().cloned().collect();
+        match config::save_projects_map(&map) {
+            Ok(_) => {
+                self.status_msg = Some((format!("✓ {ok_msg}"), false));
+                Ok(())
+            }
+            Err(e) => {
+                self.status_msg = Some((format!("✕ {e}"), true));
+                Err(e)
+            }
+        }
+    }
+}
+
+fn expand_tilde(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return std::env::var("HOME").unwrap_or_else(|_| trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            return format!("{home}/{rest}");
+        }
+    }
+    trimmed.to_string()
+}
+
 #[derive(Debug, Clone)]
 pub enum PaletteAction {
     OpenStream(String),
@@ -726,6 +1078,7 @@ pub enum PaletteAction {
     SwitchHarness,
     BroadcastDirective,
     ShowUsage,
+    ShowSettings,
     ToggleWall,
     SplitVertical,
     SplitHorizontal,
@@ -776,6 +1129,7 @@ impl PaletteState {
             ("Resume past chat", "Alt+o / Ctrl+Space o · adopt saved Claude/agy/Codex chat", PaletteAction::ResumeChat),
             ("New project", "Alt+N / Ctrl+Space P · register a project folder", PaletteAction::NewProject),
             ("Harness consumption & limits", "Alt+u / Ctrl+Space u · Claude, Gemini, Codex, local harnesses", PaletteAction::ShowUsage),
+            ("Settings", "Alt+, / Ctrl+Space , · default harness, sound, BiDi, files, colors", PaletteAction::ShowSettings),
             ("Rename stream", "Alt+r · live rename current stream", PaletteAction::RenameStream),
             ("Close / Park / Remove stream", "Alt+x · stop or remove stream", PaletteAction::CloseStream),
             ("Restore parked stream", "r · resume saved conversation", PaletteAction::RestoreStream),

@@ -7,31 +7,33 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use crate::config;
 use crate::modals::{
     ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
-    PaletteState, RenameForm, ResumeChatForm, SwitchForm,
+    PaletteState, RenameForm, ResumeChatForm, SettingsForm, SettingsTab, SwitchForm,
 };
 use crate::model::{
-    AppState, format_context_len, format_reset_countdown, short_model_name,
+    AppState, ClickTarget, HitRegion, format_context_len, format_reset_countdown, short_model_name,
 };
 use crate::theme;
 
-pub fn render(frame: &mut Frame, state: &AppState) {
-    let Some(modal) = &state.modal else {
-        return;
-    };
+pub fn render(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
-    match modal {
-        ModalState::NewStream(f) => render_new_stream(frame, area, state, f),
-        ModalState::NewProject(f) => render_new_project(frame, area, state, f),
-        ModalState::ResumeChat(f) => render_resume_chat(frame, area, state, f),
-        ModalState::Rename(f) => render_rename(frame, area, f),
-        ModalState::Close(c) => render_close(frame, area, c),
-        ModalState::MoveTab(f) => render_move_tab(frame, area, f),
-        ModalState::SwitchHarness(f) => render_switch(frame, area, state, f),
-        ModalState::Directive(f) => render_directive(frame, area, state, f),
-        ModalState::Usage => render_usage(frame, area, state),
-        ModalState::Palette(p) => render_palette(frame, area, state, p),
-        ModalState::Help => render_help(frame, area),
+    let mut modal_hits = Vec::new();
+    if let Some(modal) = &state.modal {
+        match modal {
+            ModalState::NewStream(f) => render_new_stream(frame, area, state, f),
+            ModalState::NewProject(f) => render_new_project(frame, area, state, f),
+            ModalState::ResumeChat(f) => render_resume_chat(frame, area, state, f),
+            ModalState::Rename(f) => render_rename(frame, area, f),
+            ModalState::Close(c) => render_close(frame, area, c),
+            ModalState::MoveTab(f) => render_move_tab(frame, area, f),
+            ModalState::SwitchHarness(f) => render_switch(frame, area, state, f),
+            ModalState::Directive(f) => render_directive(frame, area, state, f),
+            ModalState::Usage => render_usage(frame, area, state),
+            ModalState::Settings(f) => render_settings(frame, area, state, f, &mut modal_hits),
+            ModalState::Palette(p) => render_palette(frame, area, state, p),
+            ModalState::Help => render_help(frame, area),
+        }
     }
+    state.hit_regions.extend(modal_hits);
 }
 
 fn centered(area: Rect, max_w: u16, max_h: u16) -> Rect {
@@ -1135,8 +1137,763 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn fit_tail(s: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_w {
+        return s.to_string();
+    }
+    if max_w == 1 {
+        return "…".into();
+    }
+    let tail: String = s.chars().skip(count - (max_w - 1)).collect();
+    format!("…{tail}")
+}
+
+fn fit_head(s: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_w {
+        return s.to_string();
+    }
+    if max_w == 1 {
+        return "…".into();
+    }
+    let head: String = s.chars().take(max_w - 1).collect();
+    format!("{head}…")
+}
+
+struct SettingRow {
+    label: String,
+    value: String,
+    value_color: ratatui::style::Color,
+    hint: String,
+    swatch: Option<ratatui::style::Color>,
+}
+
+fn render_settings(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    f: &SettingsForm,
+    hits: &mut Vec<HitRegion>,
+) {
+    // Responsive 4-tier modal bounds:
+    // - Ultra-tiny (< 36 cols or < 14 rows): full-bleed
+    // - Narrow / mobile (< 68 cols): full-bleed minus 1-cell margin
+    // - Compact (68..103 cols): near-full width, centered
+    // - Wide desktop (>= 104 cols): sleek 96×22 centered dialog (tall enough for all tabs, minimal dead space)
+    let rect = if area.width < 36 || area.height < 14 {
+        area
+    } else if area.width < 68 {
+        let w = area.width.saturating_sub(2).max(24).min(area.width);
+        let h = area.height.saturating_sub(2).max(10).min(area.height);
+        let x = area.x + area.width.saturating_sub(w) / 2;
+        let y = area.y + area.height.saturating_sub(h) / 2;
+        Rect::new(x, y, w, h)
+    } else if area.width < 104 {
+        let w = area.width.saturating_sub(4).min(96).max(24).min(area.width);
+        let h = 21u16.min(area.height.saturating_sub(2)).max(10).min(area.height);
+        let x = area.x + area.width.saturating_sub(w) / 2;
+        let y = area.y + area.height.saturating_sub(h) / 2;
+        Rect::new(x, y, w, h)
+    } else {
+        let w = 96u16.min(area.width.saturating_sub(4)).max(24).min(area.width);
+        let h = 21u16.min(area.height.saturating_sub(2)).max(10).min(area.height);
+        let x = area.x + area.width.saturating_sub(w) / 2;
+        let y = area.y + area.height.saturating_sub(h) / 2;
+        Rect::new(x, y, w, h)
+    };
+    hits.push(HitRegion {
+        rect,
+        target: ClickTarget::SettingsModal,
+    });
+    frame.render_widget(Clear, rect);
+    let block = modal_block(if rect.width < 52 {
+        "Settings (Esc)"
+    } else {
+        "Desk Settings (auto-saves · Esc close)"
+    });
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.width < 20 || inner.height < 6 {
+        return;
+    }
+
+    let w = inner.width as usize;
+    let is_narrow = w < 54;
+    let is_wide = w >= 84;
+
+    // 1) Responsive Tab Strip (exact character widths so tabs NEVER clip at any width!)
+    // - Tier 1 (81 chars with 2-space sep): fits when w >= 82
+    // - Tier 2 (52 chars with 1-space sep, 55 with 2-space): fits when w >= 54
+    // - Tier 3 (23 chars with 1-space sep): fits down to w = 24
+    let tab_labels: [(&str, SettingsTab); 4] = if w >= 82 {
+        [
+            (" [1] General ", SettingsTab::General),
+            (" [2] Interface & Files ", SettingsTab::Interface),
+            (" [3] Harnesses ", SettingsTab::Harnesses),
+            (" [4] Projects & Status ", SettingsTab::Projects),
+        ]
+    } else if w >= 54 {
+        [
+            (" 1:General ", SettingsTab::General),
+            (" 2:UI/Files ", SettingsTab::Interface),
+            (" 3:Harnesses ", SettingsTab::Harnesses),
+            (" 4:Projects ", SettingsTab::Projects),
+        ]
+    } else {
+        [
+            ("1:Gen", SettingsTab::General),
+            ("2:UI", SettingsTab::Interface),
+            ("3:Hrn", SettingsTab::Harnesses),
+            ("4:Prj", SettingsTab::Projects),
+        ]
+    };
+
+    let tab_sep = if w >= 58 { "  " } else { " " };
+    let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut tab_x = inner.x.saturating_add(1);
+    for (i, (lbl, tab)) in tab_labels.iter().enumerate() {
+        if i > 0 {
+            tab_spans.push(Span::raw(tab_sep));
+            tab_x = tab_x.saturating_add(tab_sep.len() as u16);
+        }
+        let pill_w = lbl.chars().count() as u16;
+        if tab_x < inner.x.saturating_add(inner.width) {
+            let avail_w = inner.x.saturating_add(inner.width).saturating_sub(tab_x);
+            hits.push(HitRegion {
+                rect: Rect::new(tab_x, inner.y, pill_w.min(avail_w), 1),
+                target: ClickTarget::SettingsTab(*tab),
+            });
+        }
+        tab_x = tab_x.saturating_add(pill_w);
+        let active = f.tab == *tab;
+        let style = if active {
+            Style::default()
+                .fg(theme::AMBER_INK)
+                .bg(theme::AMBER)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::QUIET).bg(theme::RAISED)
+        };
+        tab_spans.push(Span::styled((*lbl).to_string(), style));
+    }
+
+    // 2) Build rows for the active tab (with responsive compact values on narrow screens)
+    let rows: Vec<SettingRow> = match f.tab {
+        SettingsTab::General => {
+            let owner = f
+                .cfg
+                .owner
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("(default: User)");
+            let def_agent = f.cfg.effective_default_agent();
+            let vol_pct = ((f.cfg.sound.volume.clamp(0.0, 1.0)) * 100.0).round() as usize;
+            let bar_w = if is_narrow { 6 } else { 10 };
+            let filled = (vol_pct * bar_w + 50) / 100;
+            let vol_bar = format!(
+                "{}{} {:>3}%",
+                "█".repeat(filled),
+                "░".repeat(bar_w.saturating_sub(filled)),
+                vol_pct
+            );
+            vec![
+                SettingRow {
+                    label: "Owner name".into(),
+                    value: owner.into(),
+                    value_color: if f.cfg.owner.is_some() { theme::TEXT } else { theme::MUTED },
+                    hint: "Enter to edit · used in handoff notes".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Default harness".into(),
+                    value: def_agent,
+                    value_color: theme::MINT,
+                    hint: format!("←/→ ({} available) · Alt+n & `desk new`", f.harness_names.len()),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Default worktree".into(),
+                    value: if f.cfg.default_worktree { "On".into() } else { "Off".into() },
+                    value_color: if f.cfg.default_worktree { theme::MINT } else { theme::QUIET },
+                    hint: "Space/←→ · Claude-like streams in Alt+n".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Notification chime".into(),
+                    value: if f.cfg.sound.enabled { "On".into() } else { "Muted".into() },
+                    value_color: if f.cfg.sound.enabled { theme::MINT } else { theme::CORAL },
+                    hint: "Space/←→ · sonar chime on done/waiting".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Chime volume".into(),
+                    value: vol_bar,
+                    value_color: if f.cfg.sound.enabled { theme::AMBER } else { theme::MUTED },
+                    hint: "←/→ 10% · [t] test Done · [T] test Wait".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Background only".into(),
+                    value: if f.cfg.sound.background_only { "On".into() } else { "Off".into() },
+                    value_color: if f.cfg.sound.background_only { theme::MINT } else { theme::QUIET },
+                    hint: "Space/←→ · silence active stream chime".into(),
+                    swatch: None,
+                },
+            ]
+        }
+        SettingsTab::Interface => {
+            let wall_val = match f.wall_cols {
+                None => "Auto".into(),
+                Some(n) => format!("{n} cols"),
+            };
+            let bidi_val = match (f.cfg.effective_bidi_mode(), is_narrow) {
+                ("on", true) => "On",
+                ("on", false) => "Force On",
+                ("off", _) => "Off",
+                (_, true) => "Auto",
+                (_, false) => "Auto (terminal)",
+            };
+            let opener_val = match (f.cfg.effective_code_opener(), is_narrow) {
+                ("editor", true) => "Editor",
+                ("editor", false) => "External editor",
+                (_, true) => "Browser",
+                (_, false) => "Desk browser viewer",
+            };
+            let ed_val = f
+                .cfg
+                .files
+                .editor_cmd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("code -g {path}:{line}");
+            let br_val = f
+                .cfg
+                .files
+                .browser
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(if is_narrow { "(auto)" } else { "(auto-detect)" });
+            vec![
+                SettingRow {
+                    label: "Show left rail".into(),
+                    value: if f.show_rail { "Shown".into() } else { "Hidden".into() },
+                    value_color: if f.show_rail { theme::MINT } else { theme::QUIET },
+                    hint: "Space/←→ · fleet sidebar".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Show inspector".into(),
+                    value: if f.show_inspector { "Shown".into() } else { "Hidden".into() },
+                    value_color: if f.show_inspector { theme::MINT } else { theme::QUIET },
+                    hint: "Space/←→ · right Overview & Git Diff".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Wall grid columns".into(),
+                    value: wall_val,
+                    value_color: theme::BLUE,
+                    hint: "←/→ · Auto / 2 / 3 / 4 tiles".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Arabic / RTL BiDi".into(),
+                    value: bidi_val.into(),
+                    value_color: theme::TEXT,
+                    hint: "←/→ · Auto / Force On / Off".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Code file clicks".into(),
+                    value: opener_val.into(),
+                    value_color: theme::MINT,
+                    hint: "←/→ · .md always opens in viewer".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Editor command".into(),
+                    value: ed_val.into(),
+                    value_color: if f.cfg.files.editor_cmd.is_some() {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    },
+                    hint: "Enter edit · {path} & {line}".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Browser override".into(),
+                    value: br_val.into(),
+                    value_color: if f.cfg.files.browser.is_some() {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    },
+                    hint: "Enter edit · blank = auto".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Reset pane sizes".into(),
+                    value: if is_narrow { "[Enter]".into() } else { "[Enter to reset]".into() },
+                    value_color: theme::AMBER,
+                    hint: "Restores default rail/inspector/shell sizes".into(),
+                    swatch: None,
+                },
+            ]
+        }
+        SettingsTab::Harnesses => {
+            let name = f.selected_harness_name().to_string();
+            let h = f.selected_harness_cfg();
+            let is_custom = f.is_selected_harness_custom();
+            let kind_tag = if is_custom { "custom" } else { "built-in" };
+            let live_health = state
+                .fleet
+                .usage
+                .harnesses
+                .iter()
+                .find(|r| r.id == name)
+                .and_then(|r| r.health.as_ref());
+            let health_hint = match live_health {
+                Some(hl) if hl.online => format!(
+                    "● online{}",
+                    hl.model
+                        .as_deref()
+                        .map(|m| format!(" ({m})"))
+                        .unwrap_or_default()
+                ),
+                Some(_) => "○ offline".into(),
+                None => "Enter edit · optional HTTP /health probe".into(),
+            };
+            let wt_eff = f.cfg.harness_supports_worktree(&name);
+            let bidi_eff = f.cfg.harness_native_bidi(&name);
+            let claude_eff = h.claude_like.unwrap_or(name == "claude");
+            let slot_val = h.exclusive_slot.as_deref().unwrap_or("none");
+            let tag_val = f.cfg.harness_tag(&name);
+            vec![
+                SettingRow {
+                    label: "Harness".into(),
+                    value: if is_narrow {
+                        name.clone()
+                    } else {
+                        format!("{name} ({kind_tag})")
+                    },
+                    value_color: theme::AMBER,
+                    hint: format!(
+                        "←/→ ({}/{}) · [a] add{}",
+                        f.harness_idx + 1,
+                        f.harness_names.len().max(1),
+                        if is_custom { " · [d] remove" } else { "" }
+                    ),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Binary".into(),
+                    value: h
+                        .binary
+                        .clone()
+                        .unwrap_or_else(|| format!("(default: {name})")),
+                    value_color: if h.binary.is_some() { theme::TEXT } else { theme::MUTED },
+                    hint: "Enter edit · executable on PATH".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Rail tag".into(),
+                    value: tag_val,
+                    value_color: theme::BLUE,
+                    hint: "Enter edit · 2-char badge in sidebar".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Display label".into(),
+                    value: h.label.clone().unwrap_or_else(|| "(auto)".into()),
+                    value_color: if h.label.is_some() { theme::TEXT } else { theme::MUTED },
+                    hint: "Enter edit · shown in Alt+u Usage".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Extra args".into(),
+                    value: if h.extra_args.is_empty() {
+                        "(none)".into()
+                    } else {
+                        h.extra_args.join(" ")
+                    },
+                    value_color: if h.extra_args.is_empty() { theme::MUTED } else { theme::TEXT },
+                    hint: "Enter edit · space-separated CLI flags".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Claude-like".into(),
+                    value: if claude_eff { "Yes".into() } else { "No".into() },
+                    value_color: if claude_eff { theme::MINT } else { theme::QUIET },
+                    hint: "Space/←→ · shares Claude resume/handoff".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Worktree support".into(),
+                    value: if wt_eff { "Yes".into() } else { "No".into() },
+                    value_color: if wt_eff { theme::MINT } else { theme::QUIET },
+                    hint: "Space/←→ · allows --worktree in Alt+n".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Native BiDi".into(),
+                    value: if bidi_eff { "Yes".into() } else { "No".into() },
+                    value_color: if bidi_eff { theme::MINT } else { theme::QUIET },
+                    hint: "Space/←→ · skip container RTL reorder".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Exclusive slot".into(),
+                    value: slot_val.into(),
+                    value_color: if slot_val == "gpu" { theme::AMBER } else { theme::QUIET },
+                    hint: "←/→ · none / gpu (1 live stream lock)".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Health URL".into(),
+                    value: h.health_url.clone().unwrap_or_else(|| "(none)".into()),
+                    value_color: if h.health_url.is_some() { theme::BLUE } else { theme::MUTED },
+                    hint: health_hint,
+                    swatch: None,
+                },
+            ]
+        }
+        SettingsTab::Projects => f
+            .projects
+            .iter()
+            .map(|(name, dir)| {
+                let color_name = f
+                    .cfg
+                    .project_colors
+                    .get(name)
+                    .map(String::as_str)
+                    .unwrap_or("auto");
+                let swatch = theme::project_color(name);
+                SettingRow {
+                    label: name.clone(),
+                    value: color_name.into(),
+                    value_color: swatch,
+                    hint: dir.clone(),
+                    swatch: Some(swatch),
+                }
+            })
+            .collect(),
+    };
+
+    // Reserve footer lines responsively:
+    // - Compact/narrow screens (!is_wide) show a dedicated 1-line selected-row detail strip
+    //   so project paths, live health status, and hints remain readable without 3-column cramming.
+    // - Tab 4 Projects collapses its 3-line status block to 2 lines on very short heights.
+    let show_detail_strip = !is_wide && inner.height >= 10 && !rows.is_empty();
+    let compact_projects_status = inner.height < 14;
+    let extra_footer = if f.tab == SettingsTab::Projects {
+        if compact_projects_status { 2 } else { 3 }
+    } else {
+        0
+    };
+    let footer_h = 2 + usize::from(show_detail_strip) + extra_footer;
+    let body_budget = (inner.height as usize).saturating_sub(2 + footer_h).max(2);
+
+    // Compute visible scroll window around `f.row`
+    let total_rows = rows.len();
+    let cur_row = f.row.min(total_rows.saturating_sub(1));
+    let take_n = body_budget.saturating_sub(usize::from(f.adding_harness.is_some())).max(1);
+    let scroll = if total_rows <= take_n {
+        0
+    } else if cur_row >= f.scroll + take_n {
+        cur_row + 1 - take_n
+    } else if cur_row < f.scroll {
+        cur_row
+    } else {
+        f.scroll.min(total_rows.saturating_sub(take_n))
+    };
+
+    // Top divider with subtle scroll indicator when rows overflow vertically
+    let top_divider = if total_rows > take_n {
+        let up = if scroll > 0 { "▲" } else { "─" };
+        let dn = if scroll + take_n < total_rows { "▼" } else { "─" };
+        let badge = format!(" {}/{}{} ", cur_row + 1, total_rows, if up == "▲" || dn == "▼" { format!(" {up}{dn}") } else { String::new() });
+        let badge_w = badge.chars().count();
+        let dash_w = w.saturating_sub(badge_w);
+        Line::from(vec![
+            Span::styled("─".repeat(dash_w), Style::default().fg(theme::LINE)),
+            Span::styled(badge, Style::default().fg(theme::MUTED)),
+        ])
+    } else {
+        Line::from(Span::styled("─".repeat(w), Style::default().fg(theme::LINE)))
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![Line::from(tab_spans), top_divider];
+
+    // Inline "Add custom harness" prompt banner if active on Tab 3
+    if let Some(ref draft) = f.adding_harness {
+        lines.push(Line::from(vec![
+            Span::styled(
+                if is_narrow { " + Harness: " } else { " + New harness name: " },
+                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {draft}█ "),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .bg(theme::RAISED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    if rows.is_empty() && f.tab == SettingsTab::Projects {
+        lines.push(Line::from(Span::styled(
+            "  No projects registered yet — press [a] to add one.",
+            Style::default().fg(theme::MUTED),
+        )));
+    } else {
+        let label_w = if is_narrow {
+            (w * 2 / 5).clamp(11, 15)
+        } else if is_wide {
+            19usize
+        } else {
+            17usize
+        };
+        let row_base_y = inner
+            .y
+            .saturating_add(2)
+            .saturating_add(u16::from(f.adding_harness.is_some()));
+        for (vis_idx, (idx, r)) in rows.iter().enumerate().skip(scroll).take(take_n).enumerate() {
+            let row_y = row_base_y.saturating_add(vis_idx as u16);
+            if row_y < inner.y.saturating_add(inner.height) {
+                hits.push(HitRegion {
+                    rect: Rect::new(inner.x, row_y, inner.width, 1),
+                    target: ClickTarget::SettingsRow(idx),
+                });
+            }
+            let sel = idx == cur_row && f.adding_harness.is_none();
+            let bg = if sel { theme::WARM_BG } else { theme::CARD };
+            let prefix = if sel { " ▸ " } else { "   " };
+            let prefix_style = Style::default().fg(if sel { theme::AMBER } else { theme::MUTED });
+            let lbl_text = fit_head(&r.label, label_w);
+            let lbl_style = if sel {
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::QUIET)
+            };
+
+            let is_editing_row = sel && f.editing.is_some();
+            let val_budget = if is_editing_row {
+                w.saturating_sub(3 + label_w + 3).max(8)
+            } else if is_wide {
+                if f.tab == SettingsTab::Projects {
+                    12
+                } else {
+                    34
+                }
+            } else {
+                w.saturating_sub(3 + label_w + 3 + usize::from(r.swatch.is_some()) * 2).max(8)
+            };
+
+            let mut spans: Vec<Span<'static>> = vec![
+                Span::styled(prefix, prefix_style),
+                Span::styled(format!("{:<width$} ", lbl_text, width = label_w), lbl_style),
+            ];
+
+            if let Some(sw) = r.swatch {
+                spans.push(Span::styled("● ", Style::default().fg(sw)));
+            }
+
+            if let Some(ref edit_buf) = f.editing
+                && sel
+            {
+                let shown = fit_tail(edit_buf, val_budget.saturating_sub(2));
+                spans.push(Span::styled(
+                    format!(" {shown}█ "),
+                    Style::default()
+                        .fg(theme::TEXT)
+                        .bg(theme::RAISED)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let shown_val = fit_head(&r.value, val_budget);
+                let val_style = if sel {
+                    Style::default()
+                        .fg(r.value_color)
+                        .bg(theme::RAISED)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(r.value_color)
+                };
+                spans.push(Span::styled(format!(" {shown_val} "), val_style));
+
+                if is_wide && !r.hint.is_empty() {
+                    let used = 3
+                        + label_w
+                        + 1
+                        + usize::from(r.swatch.is_some()) * 2
+                        + shown_val.chars().count()
+                        + 2;
+                    let avail = w.saturating_sub(used + 2);
+                    if avail >= 8 {
+                        let hint_txt = if f.tab == SettingsTab::Projects {
+                            fit_tail(&r.hint, avail)
+                        } else {
+                            fit_head(&r.hint, avail)
+                        };
+                        let hint_color = if r.hint.starts_with("● online") {
+                            theme::MINT
+                        } else if r.hint.starts_with("○ offline") {
+                            theme::CORAL
+                        } else {
+                            theme::MUTED
+                        };
+                        spans.push(Span::styled(
+                            format!("  {hint_txt}"),
+                            Style::default().fg(hint_color),
+                        ));
+                    }
+                }
+            }
+
+            lines.push(Line::from(spans).style(Style::default().bg(bg)));
+        }
+    }
+
+    // Pad body so footer stays cleanly anchored at bottom.
+    let target_body_end = 2 + body_budget;
+    while lines.len() < target_body_end {
+        lines.push(Line::from(""));
+    }
+
+    // Dedicated selected-row detail strip on compact & narrow terminals so hints/paths/health stay readable.
+    if show_detail_strip {
+        if let Some(cur) = rows.get(cur_row)
+            && !cur.hint.is_empty()
+        {
+            let avail = w.saturating_sub(4).max(8);
+            let txt = if f.tab == SettingsTab::Projects {
+                fit_tail(&cur.hint, avail)
+            } else {
+                fit_head(&cur.hint, avail)
+            };
+            let color = if cur.hint.starts_with("● online") {
+                theme::MINT
+            } else if cur.hint.starts_with("○ offline") {
+                theme::CORAL
+            } else {
+                theme::QUIET
+            };
+            lines.push(Line::from(vec![
+                Span::styled(" ↳ ", Style::default().fg(theme::AMBER)),
+                Span::styled(txt, Style::default().fg(color)),
+            ]));
+        } else {
+            lines.push(Line::from(""));
+        }
+    }
+
+    // Optional Connection & Config Status section on Tab 4 (Projects & Status)
+    if f.tab == SettingsTab::Projects {
+        lines.push(Line::from(Span::styled(
+            "─".repeat(w),
+            Style::default().fg(theme::LINE),
+        )));
+        let conn_lbl = if state.fleet.desk_connected {
+            ("● Phoenix SSE", theme::MINT)
+        } else {
+            ("○ Standalone", theme::QUIET)
+        };
+        if compact_projects_status {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {}", if state.fleet.desk_connected { "● SSE" } else { "○ local" }),
+                    Style::default().fg(conn_lbl.1).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · ", Style::default().fg(theme::MUTED)),
+                Span::styled("[o] config.json", Style::default().fg(theme::AMBER)),
+            ]));
+        } else {
+            let cfg_path = config::config_file()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.config/desk/config.json".into());
+            let path_budget = w.saturating_sub(24).max(12);
+            lines.push(Line::from(vec![
+                Span::styled(" Sync: ", Style::default().fg(theme::MUTED)),
+                Span::styled(conn_lbl.0, Style::default().fg(conn_lbl.1).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("  {}", fit_tail(&crate::desk_api::desk_url(), path_budget)),
+                    Style::default().fg(theme::QUIET),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" Config: ", Style::default().fg(theme::MUTED)),
+                Span::styled(
+                    fit_tail(&cfg_path, w.saturating_sub(22).max(12)),
+                    Style::default().fg(theme::BLUE),
+                ),
+                Span::styled(
+                    if is_narrow { " [o]" } else { "  [o] open" },
+                    Style::default().fg(theme::AMBER),
+                ),
+            ]));
+        }
+    }
+
+    // Bottom divider + status / key hint line
+    lines.push(Line::from(Span::styled(
+        "─".repeat(w),
+        Style::default().fg(theme::LINE),
+    )));
+
+    let footer_line = if f.editing.is_some() || f.adding_harness.is_some() {
+        Line::from(Span::styled(
+            " Enter: save · Esc: cancel edit",
+            Style::default().fg(theme::AMBER),
+        ))
+    } else if let Some(ref h) = f.confirm_delete_harness {
+        Line::from(Span::styled(
+            fit_head(&format!(" ⚠ Press [d] again to remove harness '{h}', or any other key."), w),
+            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(ref p) = f.confirm_delete_project {
+        Line::from(Span::styled(
+            fit_head(&format!(" ⚠ Press [d] again to unregister '{p}' (files untouched)."), w),
+            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some((ref msg, is_err)) = f.status_msg {
+        Line::from(Span::styled(
+            format!(" {}", fit_head(msg, w.saturating_sub(2))),
+            Style::default().fg(if is_err { theme::CORAL } else { theme::MINT }),
+        ))
+    } else {
+        let scroll_hint = if total_rows > body_budget { " · scroll ↑↓" } else { "" };
+        let hint = match f.tab {
+            SettingsTab::General if is_narrow => "1-4 tab · ↑↓ · ←→ · Enter edit · t test",
+            SettingsTab::General => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · t/T test chime",
+            SettingsTab::Interface if is_narrow => "1-4 tab · ↑↓ · ←→ · Enter edit",
+            SettingsTab::Interface => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · Esc close",
+            SettingsTab::Harnesses if is_narrow => "1-4 tab · ↑↓ · ←→ · a add · d del",
+            SettingsTab::Harnesses => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · a add · d del",
+            SettingsTab::Projects if is_narrow => "←→ color · Enter dir · a add · o cfg",
+            SettingsTab::Projects => "←→ cycle color · Enter edit folder · a add project · d remove · o open config",
+        };
+        Line::from(Span::styled(
+            format!(" {}", fit_head(&format!("{hint}{scroll_hint}"), w.saturating_sub(2))),
+            Style::default().fg(theme::MUTED),
+        ))
+    };
+    lines.push(footer_line);
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn render_help(frame: &mut Frame, area: Rect) {
-    let rect = centered(area, 88, 30);
+    let rect = centered(area, 88, 31);
     frame.render_widget(Clear, rect);
     let block = modal_block("Desk Harness Container — Shortcuts (Esc or ? to close)");
     let inner = block.inner(rect);
@@ -1160,6 +1917,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Drawers & Fleet Ops", ""),
         ("Alt+i / Alt+d", "Toggle Right Inspector / Live Git Status & Unified Diff"),
         ("Alt+u / Ctrl+Space u", "Harness Consumption & Limits (Claude, Gemini, Codex, local)"),
+        ("Alt+, / Ctrl+Space ,", "Settings (default harness, sound, BiDi, file opener, colors)"),
         ("Alt+t / Ctrl+Space t", "Toggle per-stream Companion Shell (Alt+y pastes agent cmd)"),
         ("Alt+n / Alt+N", "New stream modal / New project modal (Ctrl+Space P)"),
         ("Alt+o / Ctrl+Space o", "Resume past chat (Claude, agy, Codex) into a Desk stream"),

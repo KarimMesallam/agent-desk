@@ -47,7 +47,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, skimming: bool) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " s:rail  w:wall  a:next  u:usage  b:broadcast  P:new proj  n:new  t:shell  %:vsplit  z:zoom  $:rename  X:close  1-9:jump  d:quit ",
+                " s:rail  w:wall  a:next  u:usage  ,:settings  b:broadcast  P:new proj  n:new  t:shell  %:vsplit  z:zoom  $:rename  X:close  1-9:jump  d:quit ",
                 Style::default().fg(theme::TEXT),
             ),
         ]);
@@ -96,7 +96,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, skimming: bool) {
             " Zen mode · Alt+z:exit zoom · Alt+j/k:switch · Alt+a:next urgent · Alt+p:palette · Alt+Q:quit "
         }
         _ => {
-            " Alt+p:palette · Alt+w:wall · Alt+u:usage · Alt+n:new · Alt+N:project · Alt+t:shell · Alt+r:rename · Alt+x:close · Alt+d:diff · Alt+s:switch · Alt+?:help "
+            " Alt+p:palette · Alt+w:wall · Alt+u:usage · Alt+,:settings · Alt+n:new · Alt+N:project · Alt+t:shell · Alt+r:rename · Alt+x:close · Alt+d:diff · Alt+s:switch · Alt+?:help "
         }
     };
 
