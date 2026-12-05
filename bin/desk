@@ -130,6 +130,111 @@ def gpu_slot_harnesses() -> set[str]:
     }
 
 
+def switchable_harnesses() -> tuple[str, ...]:
+    extras = sorted(
+        name
+        for name, spec in configured_harnesses().items()
+        if spec.get("claude_like") and name not in SWITCHABLE
+    )
+    return (*SWITCHABLE, *extras)
+
+
+def read_only_flags(agent: str) -> list[str]:
+    if agent in READ_ONLY:
+        return list(READ_ONLY[agent])
+    if agent in claude_like_harnesses():
+        return list(READ_ONLY["claude"])
+    return []
+
+
+def probe_harness_health(url: str, timeout: float = 0.4) -> dict:
+    """Probe a custom harness's HTTP health endpoint with a short timeout.
+
+    Supports local-server/llama.cpp (`{"status":"ok","loaded":true,"model":"...","max_context":262144}`),
+    OpenAI `/v1/models` (`{"data":[{"id":"..."}]}`), Ollama `/api/ps` (`{"models":[{"name":"..."}]}`),
+    and plain HTTP 200 responses.
+    """
+    offline = {"online": False, "loaded": None, "model": None, "max_context": None}
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return offline
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status_code = getattr(resp, "status", 200)
+            if not (200 <= status_code < 300):
+                return offline
+            raw = resp.read(65536)
+    except OSError:
+        return offline
+
+    online = True
+    loaded: bool | None = None
+    model: str | None = None
+    max_context: int | None = None
+
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else None
+    except ValueError:
+        payload = None
+
+    if isinstance(payload, dict):
+        status_str = str(payload.get("status") or "").strip().lower()
+        if status_str in ("error", "down", "offline", "unhealthy"):
+            return offline
+
+        if isinstance(payload.get("loaded"), bool):
+            loaded = payload["loaded"]
+        elif status_str in ("loading", "loading model", "starting", "idle", "unloaded"):
+            loaded = False
+
+        if isinstance(payload.get("model"), str) and payload["model"].strip():
+            model = payload["model"].strip()
+        elif isinstance(payload.get("data"), list):
+            # OpenAI /v1/models shape: {"data": [{"id": "..."}]}
+            data_items = [item for item in payload["data"] if isinstance(item, dict)]
+            if loaded is None:
+                loaded = bool(data_items)
+            if data_items and isinstance(data_items[0].get("id"), str):
+                model = data_items[0]["id"].strip() or None
+        elif isinstance(payload.get("models"), list):
+            # Ollama /api/ps or /api/tags shape: {"models": [{"name": "..."}]}
+            model_items = [item for item in payload["models"] if isinstance(item, dict)]
+            if loaded is None:
+                loaded = bool(model_items)
+            if model_items:
+                first = model_items[0]
+                raw_name = first.get("name") or first.get("model")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    model = raw_name.strip()
+                ctx = first.get("context_length") or first.get("max_context")
+                if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+                    max_context = ctx
+
+        if max_context is None:
+            for key in ("max_context", "context_length", "n_ctx"):
+                val = payload.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    max_context = val
+                    break
+
+    return {
+        "online": online,
+        "loaded": loaded,
+        "model": model,
+        "max_context": max_context,
+    }
+
+
+def _format_context_len(tokens: int | None) -> str | None:
+    if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
+        return None
+    if tokens >= 1024 and tokens % 1024 == 0:
+        return f"{tokens // 1024}k ctx"
+    if tokens >= 1000:
+        return f"{round(tokens / 1000)}k ctx"
+    return f"{tokens} ctx"
+
+
 def registry_file() -> Path:
     return home() / "streams.json"
 
@@ -2226,17 +2331,28 @@ def cmd_switch(args: argparse.Namespace) -> None:
     entry = lookup(registry, args.stream)
     source, to = harness_of(entry), args.to
     wait = bool(entry.get("parked")) if args.wait is None else args.wait
+    allowed = switchable_harnesses()
+    if to not in allowed:
+        raise Refused(
+            f"cannot switch to {to!r}; streams switch between {', '.join(allowed)}"
+        )
     if to == source:
         raise Refused(f"{entry['id']} already runs in {to}")
-    if source not in SWITCHABLE:
+    if source not in allowed:
         raise Refused(
-            f"{entry['id']} runs in {source}; streams switch between {', '.join(SWITCHABLE)}"
+            f"{entry['id']} runs in {source}; streams switch between {', '.join(allowed)}"
         )
     if runner_of(entry) == "aoe":
         raise Refused(
             f"{entry['id']} runs under Agent of Empires: switching harness is for desk's own runner"
         )
     sessions = open_sessions()
+    if to in gpu_slot_harnesses():
+        holder = local_slot_holder(registry, sessions)
+        if holder and holder != entry["id"]:
+            raise Refused(
+                f"the local GPU slot is exclusive and {holder} is using it: desk park {holder} first"
+            )
     session = sessions.get(tmux_name(entry["id"]))
     if session:
         state, _attached = state_of(entry, sessions, claude_agents())
@@ -2270,7 +2386,7 @@ def cmd_switch(args: argparse.Namespace) -> None:
     start(
         entry,
         resume=resume,
-        extra=READ_ONLY[to] if wait else None,
+        extra=read_only_flags(to) if wait else None,
         prompt=(READ_PROMPT if wait else FIRST_PROMPT).format(
             stream=entry["id"], source=source, path=path
         ),
@@ -2525,13 +2641,26 @@ def cmd_park(args: argparse.Namespace) -> None:
 def cmd_restore(args: argparse.Namespace) -> None:
     registry = read_json(registry_file())
     sessions = open_sessions()
+    gpu_agents = gpu_slot_harnesses()
     chosen = [lookup(registry, wanted) for wanted in args.streams] or [
         e for e in registry.values() if not e.get("parked")
     ]
+    single_explicit = len(args.streams) == 1
     for entry in chosen:
         if session_name(entry, sessions) in sessions:
             print(f"{entry['id']} is already open")
             continue
+        if harness_of(entry) in gpu_agents:
+            holder = local_slot_holder(registry, sessions)
+            if holder and holder != entry["id"]:
+                msg = (
+                    f"the local GPU slot is exclusive and {holder} is using it: "
+                    f"desk park {holder} first"
+                )
+                if single_explicit:
+                    raise Refused(msg)
+                print(f"{entry['id']} not restored: {msg}")
+                continue
         conversation = remember_conversation(registry, entry)
         resume = (
             bool(entry.get("aoe"))
@@ -2545,6 +2674,7 @@ def cmd_restore(args: argparse.Namespace) -> None:
             print(f"{entry['id']} not restored: {why}")
             continue
         entry["parked"] = False
+        sessions[tmux_name(entry["id"])] = {"command": harness_of(entry)}
         # Restored, it is his again: a switch's wait to park it after reading is over.
         current(entry).pop("reading", None)
         print(
@@ -3536,6 +3666,13 @@ def _attach_harness_summary(
             elif plan_by_id[plan_id].get("windows"):
                 peak = 0
         is_gpu = agent in gpu_agents
+        spec = harnesses.get(agent) or {}
+        health_url = spec.get("health_url")
+        health = (
+            probe_harness_health(health_url)
+            if isinstance(health_url, str) and health_url.strip()
+            else None
+        )
         harness_rows.append(
             {
                 "id": agent,
@@ -3548,6 +3685,7 @@ def _attach_harness_summary(
                 "streams_stopped": fc["stopped"],
                 "exclusive_slot": "gpu" if is_gpu else None,
                 "gpu_holder": gpu_holder if is_gpu else None,
+                "health": health,
             }
         )
     return {
@@ -3621,23 +3759,59 @@ def cmd_usage(args: argparse.Namespace) -> None:
             )
 
     for h in data.get("harnesses", []):
+        health = h.get("health") if isinstance(h.get("health"), dict) else None
         if h.get("exclusive_slot") == "gpu":
-            slot = f"busy ({h['gpu_holder']})" if h.get("gpu_holder") else "free"
+            holder = h.get("gpu_holder")
+            if health is not None and not health.get("online"):
+                meter = f"busy ({holder})" if holder else "offline"
+                resets = "—"
+                status = "server offline"
+            elif health is not None and health.get("loaded") is False:
+                meter = f"busy ({holder})" if holder else "standby"
+                resets = _format_context_len(health.get("max_context")) or "—"
+                status = "no model loaded"
+            else:
+                meter = f"busy ({holder})" if holder else "free"
+                resets = (_format_context_len(health.get("max_context")) if health else None) or "—"
+                status = (health.get("model") or "online") if health else "1-slot lock"
             rows.append(
                 (
                     h["name"],
                     "local GPU",
                     "  —",
-                    f"{slot:<10}",
-                    "—",
-                    "1-slot lock",
+                    f"{meter:<10}",
+                    resets,
+                    status,
                     stream_cell(h),
                 )
             )
         elif not h.get("plan_id"):
-            rows.append(
-                (h["name"], "—", "  —", _bar(None), "—", "no plan meter", stream_cell(h))
-            )
+            if health is not None:
+                if not health.get("online"):
+                    meter, resets, status = "offline", "—", "server offline"
+                elif health.get("loaded") is False:
+                    meter = "standby"
+                    resets = _format_context_len(health.get("max_context")) or "—"
+                    status = "no model loaded"
+                else:
+                    meter = "online"
+                    resets = _format_context_len(health.get("max_context")) or "—"
+                    status = health.get("model") or "online"
+                rows.append(
+                    (
+                        h["name"],
+                        "endpoint",
+                        "  —",
+                        f"{meter:<10}",
+                        resets,
+                        status,
+                        stream_cell(h),
+                    )
+                )
+            else:
+                rows.append(
+                    (h["name"], "—", "  —", _bar(None), "—", "no plan meter", stream_cell(h))
+                )
 
     headers = ("HARNESS", "WINDOW", "USED", "METER", "RESETS", "PACE / STATUS", "STREAMS")
     widths = [
@@ -4265,7 +4439,11 @@ def parser() -> argparse.ArgumentParser:
         help="carry a stream on in another harness, with a handoff file it reads first",
     )
     p.add_argument("stream")
-    p.add_argument("--to", required=True, choices=SWITCHABLE)
+    p.add_argument(
+        "--to",
+        required=True,
+        help="target harness (claude, codex, agy, or a configured claude_like harness)",
+    )
     p.add_argument("--note", help="a word for the new agent, put in the handoff file")
     p.add_argument(
         "--now", action="store_true", help="interrupt the agent if it is mid-turn"

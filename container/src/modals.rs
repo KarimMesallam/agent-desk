@@ -2,7 +2,6 @@ use crate::actions::OpenTarget;
 use crate::config;
 use crate::model::{AppState, StreamInfo};
 
-pub const SWITCHABLE: [&str; 3] = ["claude", "codex", "agy"];
 pub const RUNNERS: [&str; 2] = ["tmux", "aoe"];
 
 #[derive(Debug, Clone)]
@@ -160,8 +159,11 @@ impl NewStreamForm {
         if state.fleet.streams.contains_key(&full) {
             return Err(format!("{full} already exists."));
         }
-        if config::harness_is_gpu_slot(self.selected_agent())
-            && let Some(holder) = state.fleet.gpu_holder()
+        if state.fleet.harness_is_gpu_slot(self.selected_agent())
+            && let Some(holder) = state
+                .fleet
+                .gpu_holder()
+                .or(state.fleet.usage.gpu_holder.as_deref())
         {
             return Err(format!("Local GPU slot in use by {holder}: park it first."));
         }
@@ -274,18 +276,29 @@ pub struct SwitchForm {
     pub now: bool,
     pub wait_only: bool,
     pub field: usize, // 0=target, 1=note, 2=now, 3=wait_only
+    pub error: Option<String>,
 }
 
 impl SwitchForm {
     pub fn from_stream(s: &StreamInfo) -> Option<Self> {
-        if !s.in_desk || s.runner.as_deref() == Some("aoe") || !SWITCHABLE.contains(&s.agent.as_str()) {
+        Self::from_stream_with_agents(s, &config::switchable_agents())
+    }
+
+    pub fn from_stream_with_agents(s: &StreamInfo, switchable: &[String]) -> Option<Self> {
+        if !s.in_desk
+            || s.runner.as_deref() == Some("aoe")
+            || !switchable.iter().any(|a| a == &s.agent)
+        {
             return None;
         }
-        let targets: Vec<String> = SWITCHABLE
+        let targets: Vec<String> = switchable
             .iter()
-            .filter(|&&a| a != s.agent)
-            .map(|&a| a.to_string())
+            .filter(|a| a.as_str() != s.agent.as_str())
+            .cloned()
             .collect();
+        if targets.is_empty() {
+            return None;
+        }
         Some(Self {
             stream_id: s.id.clone(),
             from_agent: s.agent.clone(),
@@ -295,6 +308,7 @@ impl SwitchForm {
             now: false,
             wait_only: s.normalized_label() == "Parked",
             field: 0,
+            error: None,
         })
     }
 
@@ -303,6 +317,20 @@ impl SwitchForm {
             .get(self.target_idx)
             .map(String::as_str)
             .unwrap_or("claude")
+    }
+
+    pub fn validate(&self, state: &AppState) -> Result<(), String> {
+        let target = self.selected_target();
+        if state.fleet.harness_is_gpu_slot(target)
+            && let Some(holder) = state
+                .fleet
+                .gpu_holder()
+                .or(state.fleet.usage.gpu_holder.as_deref())
+            && holder != self.stream_id
+        {
+            return Err(format!("Local GPU slot in use by {holder}: park it first."));
+        }
+        Ok(())
     }
 }
 

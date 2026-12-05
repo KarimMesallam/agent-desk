@@ -262,6 +262,18 @@ pub struct UsagePlan {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct HarnessHealth {
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub loaded: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_context: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct HarnessUsageRow {
     pub id: String,
     pub name: String,
@@ -281,6 +293,8 @@ pub struct HarnessUsageRow {
     pub gpu_holder: Option<String>,
     #[serde(default)]
     pub exclusive_slot: Option<String>,
+    #[serde(default)]
+    pub health: Option<HarnessHealth>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -415,10 +429,20 @@ impl Fleet {
             .map(|r| (r.id.clone(), r))
             .collect();
         if !snap.usage.plans.is_empty() || !snap.usage.harnesses.is_empty() {
-            self.usage = snap.usage;
+            self.apply_usage(snap.usage);
         }
         self.alarm = snap.alarm;
         self.directives_open = snap.directives_open;
+    }
+
+    pub fn apply_usage(&mut self, mut next: UsageState) {
+        if next.harnesses.is_empty() && !self.usage.harnesses.is_empty() {
+            next.harnesses = std::mem::take(&mut self.usage.harnesses);
+            if next.gpu_holder.is_none() {
+                next.gpu_holder = self.usage.gpu_holder.take();
+            }
+        }
+        self.usage = next;
     }
 
     pub fn upsert_stream(&mut self, mut s: StreamInfo) {
@@ -465,6 +489,38 @@ impl Fleet {
             .values()
             .find(|s| crate::config::harness_is_gpu_slot(&s.agent) && s.is_open_live())
             .map(|s| s.id.as_str())
+    }
+
+    pub fn harness_health(&self, agent: &str) -> Option<&HarnessHealth> {
+        self.usage
+            .harnesses
+            .iter()
+            .find(|h| h.id == agent)
+            .and_then(|h| h.health.as_ref())
+    }
+
+    pub fn harness_is_gpu_slot(&self, agent: &str) -> bool {
+        crate::config::harness_is_gpu_slot(agent)
+            || self
+                .usage
+                .harnesses
+                .iter()
+                .any(|h| h.id == agent && h.exclusive_slot.as_deref() == Some("gpu"))
+    }
+
+    pub fn gpu_health(&self) -> Option<&HarnessHealth> {
+        self.usage
+            .harnesses
+            .iter()
+            .find(|h| h.exclusive_slot.as_deref() == Some("gpu"))
+            .and_then(|h| h.health.as_ref())
+    }
+
+    pub fn has_usage_gpu_harness(&self) -> bool {
+        self.usage
+            .harnesses
+            .iter()
+            .any(|h| h.exclusive_slot.as_deref() == Some("gpu"))
     }
 
     /// Count how many live streams share each working folder (detects non-worktree collisions).
@@ -1375,6 +1431,55 @@ impl AppState {
             self.rail_skim_force = false;
             self.focus = FocusTarget::CompanionShell;
         }
+    }
+}
+
+/// Format a context window size in tokens concisely (`262144` -> `256k ctx`).
+pub fn format_context_len(tokens: Option<u64>) -> Option<String> {
+    let n = tokens.filter(|&v| v > 0)?;
+    if n >= 1024 && n.is_multiple_of(1024) {
+        Some(format!("{}k ctx", n / 1024))
+    } else if n >= 1000 {
+        Some(format!("{}k ctx", (n + 500) / 1000))
+    } else {
+        Some(format!("{n} ctx"))
+    }
+}
+
+/// Shorten a local model identifier for tight spaces (top bar, form hints) by stripping org
+/// prefix, weight extensions, and trailing quantization tags (`-ud-q4_k_xl`, `-q8_0`, etc.).
+pub fn short_model_name(raw: &str) -> String {
+    let base = raw.trim().rsplit('/').next().unwrap_or(raw.trim());
+    let base = base
+        .strip_suffix(".gguf")
+        .or_else(|| base.strip_suffix(".safetensors"))
+        .unwrap_or(base);
+    let mut parts: Vec<&str> = base.split('-').filter(|p| !p.is_empty()).collect();
+    while parts.len() > 1 {
+        let last = parts.last().unwrap().to_ascii_lowercase();
+        let is_quant = matches!(
+            last.as_str(),
+            "ud" | "fp8" | "fp16" | "bf16" | "f16" | "f32" | "awq" | "gptq" | "gguf" | "mlx"
+                | "int4" | "int8" | "bnb"
+        ) || ((last.starts_with('q') && last.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+            || (last.starts_with("iq")
+                && last.as_bytes().get(2).is_some_and(u8::is_ascii_digit)));
+        if is_quant {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    let compact = if parts.is_empty() {
+        base.to_string()
+    } else {
+        parts.join("-")
+    };
+    if compact.chars().count() > 18 {
+        let cut: String = compact.chars().take(17).collect();
+        format!("{cut}…")
+    } else {
+        compact
     }
 }
 

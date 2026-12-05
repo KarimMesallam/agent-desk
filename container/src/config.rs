@@ -8,6 +8,7 @@ use serde::Deserialize;
 use crate::theme;
 
 pub const DEFAULT_AGENTS: [&str; 4] = ["claude", "agy", "codex", "opencode"];
+pub const DEFAULT_SWITCHABLE: [&str; 3] = ["claude", "codex", "agy"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HarnessConfig {
@@ -75,6 +76,19 @@ impl UserConfig {
             .keys()
             .filter(|k| !DEFAULT_AGENTS.contains(&k.as_str()))
             .cloned()
+            .collect();
+        extras.sort();
+        agents.extend(extras);
+        agents
+    }
+
+    pub fn switchable_agents(&self) -> Vec<String> {
+        let mut agents: Vec<String> = DEFAULT_SWITCHABLE.iter().map(|s| (*s).to_string()).collect();
+        let mut extras: Vec<String> = self
+            .harnesses
+            .iter()
+            .filter(|(k, c)| c.claude_like == Some(true) && !DEFAULT_SWITCHABLE.contains(&k.as_str()))
+            .map(|(k, _)| k.clone())
             .collect();
         extras.sort();
         agents.extend(extras);
@@ -186,6 +200,10 @@ pub fn configured_agents() -> Vec<String> {
     user_config().configured_agents()
 }
 
+pub fn switchable_agents() -> Vec<String> {
+    user_config().switchable_agents()
+}
+
 pub fn project_color_override(project: &str) -> Option<Color> {
     user_config().project_color_override(project)
 }
@@ -245,6 +263,7 @@ mod tests {
                     "binary": "claude-local",
                     "claude_like": true,
                     "exclusive_slot": "gpu",
+                    "health_url": "http://127.0.0.1:8080/health",
                     "label": "Local GPU",
                     "tag": "lg"
                 }
@@ -255,6 +274,10 @@ mod tests {
         assert_eq!(cfg.project_color_override("api"), Some(Color::Rgb(0x12, 0xAB, 0x34)));
         assert_eq!(cfg.project_color_override("unknown"), None);
         assert!(cfg.configured_agents().contains(&"local-llm".to_string()));
+        assert_eq!(
+            cfg.switchable_agents(),
+            vec!["claude", "codex", "agy", "local-llm"]
+        );
         assert!(cfg.harness_supports_worktree("local-llm"));
         assert!(cfg.harness_native_bidi("local-llm"));
         assert!(cfg.harness_is_gpu_slot("local-llm"));

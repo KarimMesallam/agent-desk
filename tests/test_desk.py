@@ -2288,3 +2288,286 @@ class ContainerIntegration(unittest.TestCase):
             )
             self.assertTrue((root / ".agents" / "skills" / "desk" / "SKILL.md").is_file())
             self.assertTrue((root / ".claude" / "skills" / "desk").is_symlink())
+
+    def test_probe_harness_health_shapes_and_usage_rendering(self):
+        import http.server
+        import socket
+        import threading
+
+        state_box = {"status": 200, "body": {}}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                raw = json.dumps(state_box["body"]).encode()
+                self.send_response(state_box["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/health"
+
+            # 1) Local-server JSON with loaded + model + max_context
+            state_box["status"] = 200
+            state_box["body"] = {
+                "status": "ok",
+                "loaded": True,
+                "model": "demo-35b-a3b-ud-q4_k_xl",
+                "max_context": 262144,
+            }
+            h = desk.probe_harness_health(url)
+            self.assertEqual(
+                h,
+                {
+                    "online": True,
+                    "loaded": True,
+                    "model": "demo-35b-a3b-ud-q4_k_xl",
+                    "max_context": 262144,
+                },
+            )
+
+            # 2) OpenAI /v1/models shape
+            state_box["body"] = {"object": "list", "data": [{"id": "openai-local-70b"}]}
+            h = desk.probe_harness_health(url)
+            self.assertTrue(h["online"])
+            self.assertTrue(h["loaded"])
+            self.assertEqual(h["model"], "openai-local-70b")
+
+            # 3) Ollama /api/ps shape
+            state_box["body"] = {
+                "models": [{"name": "ollama-coder:32b", "context_length": 65536}]
+            }
+            h = desk.probe_harness_health(url)
+            self.assertTrue(h["online"])
+            self.assertTrue(h["loaded"])
+            self.assertEqual(h["model"], "ollama-coder:32b")
+            self.assertEqual(h["max_context"], 65536)
+
+            # 4) Server online but no model loaded
+            state_box["body"] = {"status": "ok", "loaded": False, "model": None}
+            h = desk.probe_harness_health(url)
+            self.assertTrue(h["online"])
+            self.assertFalse(h["loaded"])
+            self.assertIsNone(h["model"])
+
+            # 5) HTTP 500 -> offline
+            state_box["status"] = 500
+            state_box["body"] = {"status": "error"}
+            self.assertFalse(desk.probe_harness_health(url)["online"])
+
+            # 6) Non-HTTP scheme is rejected safely
+            self.assertFalse(desk.probe_harness_health("file:///etc/passwd")["online"])
+
+            # 7) End-to-end `desk usage` online vs offline rendering
+            state_box["status"] = 200
+            state_box["body"] = {
+                "status": "ok",
+                "loaded": True,
+                "model": "demo-35b-a3b-ud-q4_k_xl",
+                "max_context": 262144,
+            }
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = root / "state"
+                state.mkdir()
+                desk.write_json(
+                    state / "config.json",
+                    {
+                        "harnesses": {
+                            "local-gpu": {
+                                "binary": "claude-local",
+                                "claude_like": True,
+                                "exclusive_slot": "gpu",
+                                "health_url": url,
+                                "label": "Local GPU",
+                            }
+                        }
+                    },
+                )
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "DESK_HOME": str(state),
+                            "DESK_CODEX_SESSIONS": str(root / "no-codex"),
+                        },
+                    ),
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                ):
+                    out_on = io.StringIO()
+                    with contextlib.redirect_stdout(out_on):
+                        self.assertEqual(desk.main(["usage"]), 0)
+                    txt_on = out_on.getvalue()
+                    self.assertIn("free", txt_on)
+                    self.assertIn("256k ctx", txt_on)
+                    self.assertIn("demo-35b-a3b-ud-q4_k_xl", txt_on)
+
+                # Closed TCP port -> offline
+                sock = socket.socket()
+                sock.bind(("127.0.0.1", 0))
+                dead_port = sock.getsockname()[1]
+                sock.close()
+                desk.write_json(
+                    state / "config.json",
+                    {
+                        "harnesses": {
+                            "local-gpu": {
+                                "binary": "claude-local",
+                                "claude_like": True,
+                                "exclusive_slot": "gpu",
+                                "health_url": f"http://127.0.0.1:{dead_port}/health",
+                                "label": "Local GPU",
+                            }
+                        }
+                    },
+                )
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "DESK_HOME": str(state),
+                            "DESK_CODEX_SESSIONS": str(root / "no-codex"),
+                        },
+                    ),
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                ):
+                    out_off = io.StringIO()
+                    with contextlib.redirect_stdout(out_off):
+                        self.assertEqual(desk.main(["usage"]), 0)
+                    txt_off = out_off.getvalue()
+                    self.assertIn("offline", txt_off)
+                    self.assertIn("server offline", txt_off)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_restore_and_switch_enforce_gpu_slot_and_support_custom_claude_like(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            proj = root / "repo"
+            state.mkdir()
+            proj.mkdir()
+            desk.write_json(
+                state / "config.json",
+                {
+                    "harnesses": {
+                        "local-gpu": {
+                            "binary": "claude-local",
+                            "claude_like": True,
+                            "exclusive_slot": "gpu",
+                            "label": "Local GPU",
+                        }
+                    }
+                },
+            )
+            desk.write_json(
+                state / "streams.json",
+                {
+                    "p/gpu1": {
+                        "id": "p/gpu1",
+                        "project": "p",
+                        "stream": "gpu1",
+                        "dir": str(proj),
+                        "history": [desk.segment("local-gpu", "11111111-1111-1111-1111-111111111111")],
+                        "parked": True,
+                    },
+                    "p/gpu2": {
+                        "id": "p/gpu2",
+                        "project": "p",
+                        "stream": "gpu2",
+                        "dir": str(proj),
+                        "history": [desk.segment("local-gpu", "22222222-2222-2222-2222-222222222222")],
+                        "parked": True,
+                    },
+                    "p/cl": {
+                        "id": "p/cl",
+                        "project": "p",
+                        "stream": "cl",
+                        "dir": str(proj),
+                        "history": [desk.segment("claude", "33333333-3333-3333-3333-333333333333")],
+                        "parked": True,
+                    },
+                },
+            )
+            started: list[tuple[str, list[str] | None]] = []
+
+            def fake_start(entry, resume, extra=None, prompt=None, yolo=False):
+                started.append((entry["id"], extra))
+
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}),
+                mock.patch.object(desk, "start", side_effect=fake_start),
+                mock.patch.object(desk, "ask_desk", return_value=None),
+                mock.patch.object(desk, "tmux", return_value=mock.Mock(stdout="")),
+                mock.patch.object(desk, "accept_trust", return_value=False),
+            ):
+                # 1) Single restore refused when GPU slot is already held by p/gpu1.
+                err = io.StringIO()
+                with (
+                    mock.patch.object(
+                        desk,
+                        "open_sessions",
+                        return_value={"p/gpu1": {"attached": False, "command": "node"}},
+                    ),
+                    contextlib.redirect_stderr(err),
+                ):
+                    self.assertEqual(desk.main(["restore", "p/gpu2"]), 1)
+                self.assertIn("p/gpu1 is using it", err.getvalue())
+                self.assertEqual(started, [])
+
+                # 2) Batch restore starts p/gpu1 then blocks p/gpu2 in the same command.
+                out_batch = io.StringIO()
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    contextlib.redirect_stdout(out_batch),
+                ):
+                    self.assertEqual(desk.main(["restore", "p/gpu1", "p/gpu2"]), 0)
+                self.assertEqual([s[0] for s in started], ["p/gpu1"])
+                self.assertIn("p/gpu2 not restored", out_batch.getvalue())
+                self.assertIn("p/gpu1 is using it", out_batch.getvalue())
+
+                # 3) Switch claude -> local-gpu refused when p/gpu1 holds the GPU slot.
+                started.clear()
+                err_sw = io.StringIO()
+                with (
+                    mock.patch.object(
+                        desk,
+                        "open_sessions",
+                        return_value={"p/gpu1": {"attached": False, "command": "node"}},
+                    ),
+                    contextlib.redirect_stderr(err_sw),
+                ):
+                    self.assertEqual(desk.main(["switch", "p/cl", "--to", "local-gpu"]), 1)
+                self.assertIn("p/gpu1 is using it", err_sw.getvalue())
+
+                # 4) Switch claude -> local-gpu succeeds when GPU is free, using Claude read-only flags on parked --wait.
+                out_sw = io.StringIO()
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    contextlib.redirect_stdout(out_sw),
+                ):
+                    self.assertEqual(desk.main(["switch", "p/cl", "--to", "local-gpu"]), 0)
+                self.assertIn("p/cl now runs in local-gpu", out_sw.getvalue())
+                self.assertEqual(started, [("p/cl", ["--permission-mode", "plan"])])
+
+                # 5) Switch local-gpu -> codex also works cleanly from the custom claude_like harness.
+                started.clear()
+                out_back = io.StringIO()
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    contextlib.redirect_stdout(out_back),
+                ):
+                    self.assertEqual(
+                        desk.main(["switch", "p/cl", "--to", "codex", "--carry-on"]), 0
+                    )
+                self.assertIn("p/cl now runs in codex", out_back.getvalue())
+                self.assertEqual(started, [("p/cl", None)])

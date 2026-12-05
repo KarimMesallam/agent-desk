@@ -31,9 +31,9 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
   - Agents can request a human-operated terminal via `desk shell --cmd "..." --note "..."` (or the `open_terminal` MCP tool).
   - Commands are **staged into your shell prompt and never auto-executed** (`\r`/`\n` rejected and stripped), so you inspect and press `Enter` yourself for `sudo` or interactive commands.
 - **Cross-harness handoff (`desk switch`)**:
-  - Hand a stream cleanly between `claude`, `codex`, and `agy` with a generated handoff summary and optional note (`Alt+s`).
+  - Hand a stream cleanly between `claude`, `codex`, `agy`, and custom `claude_like` harnesses with a generated handoff summary and optional note (`Alt+s`).
 - **Per-harness consumption & limits (`desk usage` / `Alt+u`)**:
-  - Live usage table and top-bar pills across harnesses, plus optional exclusive local-GPU slot tracking via `config.json`.
+  - Live usage table and top-bar pills across harnesses, plus optional exclusive local-GPU slot tracking and HTTP `health_url` liveness/model probing via `config.json`.
 - **Bundled agent skill (`skills/desk/`)**:
   - Teaches your coding agents how to request a companion terminal, inspect sibling streams, check usage limits, and coordinate multi-stream workflows.
 - **Terminal polish**:
@@ -117,7 +117,7 @@ desk ui
 | `Alt+u` / `Ctrl+Space u` | Harness Consumption & Limits modal |
 | `Alt+n` / `Alt+N` | New stream modal / New project modal |
 | `Alt+r` / `F2` | Rename current stream live (zero agent restart) |
-| `Alt+s` | Switch harness (`claude` <-> `codex` <-> `agy`) with handoff |
+| `Alt+s` | Switch harness (`claude` <-> `codex` <-> `agy` <-> custom `claude_like`) with handoff |
 | `Alt+g` / `Ctrl+Space b` | Broadcast directive to stream, project, or all live streams |
 | `Alt+x` | Close modal (Park / Remove / End / Move) |
 | `Alt+Enter` | Escape hatch to raw `tmux attach` |
@@ -167,6 +167,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
       "worktree": true,
       "native_bidi": true,
       "exclusive_slot": "gpu",
+      "health_url": "http://127.0.0.1:8080/health",
       "label": "Local GPU",
       "tag": "lg"
     }
@@ -176,7 +177,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 
 - **`owner`**: Name used in handoff notes (defaults to `"User"`).
 - **`project_colors`**: Optional palette overrides (`mint`, `blue`, `rose`, `amber`, `coral`, or `#RRGGBB`). Unlisted projects get a deterministic accent color.
-- **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or register custom harnesses (for example a local-GPU LLM wrapper with `"exclusive_slot": "gpu"` so only one stream holds your GPU at a time).
+- **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or register custom harnesses (for example a local-GPU LLM wrapper with `"exclusive_slot": "gpu"` so only one stream holds your GPU at a time, and an optional `"health_url"` probed with a short timeout to display live online/offline status, context window, and loaded model name in `desk usage` and `desk-ui`).
 - **Safe by default**: Agents never launch with permission-bypass flags unless you explicitly pass `--yolo` on `desk new` or add flags to `extra_args` in your own `config.json`.
 
 ## Security & Privacy

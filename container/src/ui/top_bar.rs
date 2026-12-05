@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::config;
-use crate::model::{AppState, ClickTarget, HitRegion, WorkspaceMode};
+use crate::model::{AppState, ClickTarget, HitRegion, WorkspaceMode, short_model_name};
 use crate::theme;
 
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -121,17 +121,34 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
 
     let show_gpu = config::has_gpu_harness()
+        || state.fleet.has_usage_gpu_harness()
         || state.fleet.gpu_holder().is_some()
         || state.fleet.usage.gpu_holder.is_some();
     if area.width >= 130 && show_gpu {
-        if let Some(holder) = state
+        let holder = state
             .fleet
             .gpu_holder()
-            .or(state.fleet.usage.gpu_holder.as_deref())
+            .or(state.fleet.usage.gpu_holder.as_deref());
+        let health = state.fleet.gpu_health();
+        if health.is_some_and(|h| !h.online) {
+            let label = match holder {
+                Some(h) => format!("GPU:{h}(off) "),
+                None => "GPU:off ".to_string(),
+            };
+            right.push(Span::styled(label, Style::default().fg(theme::CORAL)));
+        } else if let Some(h) = holder {
+            right.push(Span::styled(
+                format!("GPU:{h} "),
+                Style::default().fg(theme::AMBER),
+            ));
+        } else if health.is_some_and(|h| h.loaded == Some(false)) {
+            right.push(Span::styled("GPU:idle ", Style::default().fg(theme::MUTED)));
+        } else if let Some(model) = health.and_then(|h| h.model.as_deref())
+            && area.width >= 155
         {
             right.push(Span::styled(
-                format!("GPU:{holder} "),
-                Style::default().fg(theme::AMBER),
+                format!("GPU:{} ", short_model_name(model)),
+                Style::default().fg(theme::MINT),
             ));
         } else {
             right.push(Span::styled("GPU:free ", Style::default().fg(theme::MINT)));

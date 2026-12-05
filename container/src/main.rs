@@ -555,7 +555,7 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) {
         SyncEvent::StreamChanged(s) => state.fleet.upsert_stream(s),
         SyncEvent::StreamGone(id) => state.fleet.remove_stream(&id),
         SyncEvent::RequestChanged(r) => state.fleet.upsert_request(r),
-        SyncEvent::UsageChanged(u) => state.fleet.usage = u,
+        SyncEvent::UsageChanged(u) => state.fleet.apply_usage(u),
         SyncEvent::AlarmChanged(a) => state.fleet.alarm = a,
         SyncEvent::DirectivesChanged(n) => state.fleet.directives_open = n,
         SyncEvent::DeskConnected(ok) => state.fleet.desk_connected = ok,
@@ -885,9 +885,10 @@ fn open_switch_modal(state: &mut AppState) {
         if let Some(form) = SwitchForm::from_stream(&s) {
             state.modal = Some(ModalState::SwitchHarness(form));
         } else {
-            state.toast = Some(Toast::info(
-                "Harness switch supports tmux streams on claude, codex, or agy.",
-            ));
+            let allowed = config::switchable_agents().join(", ");
+            state.toast = Some(Toast::info(format!(
+                "Harness switch supports tmux streams on {allowed}."
+            )));
         }
     }
 }
@@ -1478,8 +1479,13 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Esc => return,
             KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 4,
             KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 3) % 4,
-            KeyCode::Left | KeyCode::Right if f.field == 0 && !f.targets.is_empty() => {
+            KeyCode::Left if f.field == 0 && !f.targets.is_empty() => {
+                f.target_idx = (f.target_idx + f.targets.len() - 1) % f.targets.len();
+                f.error = None;
+            }
+            KeyCode::Right if f.field == 0 && !f.targets.is_empty() => {
                 f.target_idx = (f.target_idx + 1) % f.targets.len();
+                f.error = None;
             }
             KeyCode::Char(' ') if f.field == 2 => f.now = !f.now,
             KeyCode::Char(' ') if f.field == 3 => f.wait_only = !f.wait_only,
@@ -1487,21 +1493,24 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 f.note.pop();
             }
             KeyCode::Char(c) if f.field == 1 => f.note.push(c),
-            KeyCode::Enter => {
-                let to = f.selected_target().to_string();
-                state.toast = Some(Toast::working(format!(
-                    "Switching {} → {to} (writing handoff)…",
-                    f.stream_id
-                )));
-                let _ = workers.action_tx.try_send(ActionCmd::SwitchHarness {
-                    id: f.stream_id.clone(),
-                    to,
-                    note: f.note.clone(),
-                    now: f.now,
-                    wait: Some(f.wait_only),
-                });
-                return;
-            }
+            KeyCode::Enter => match f.validate(state) {
+                Ok(()) => {
+                    let to = f.selected_target().to_string();
+                    state.toast = Some(Toast::working(format!(
+                        "Switching {} → {to} (writing handoff)…",
+                        f.stream_id
+                    )));
+                    let _ = workers.action_tx.try_send(ActionCmd::SwitchHarness {
+                        id: f.stream_id.clone(),
+                        to,
+                        note: f.note.clone(),
+                        now: f.now,
+                        wait: Some(f.wait_only),
+                    });
+                    return;
+                }
+                Err(e) => f.error = Some(e),
+            },
             _ => {}
         },
         ModalState::Directive(f) => match key.code {
@@ -4246,5 +4255,119 @@ mod tests {
         assert_eq!(st.focus, FocusTarget::Stage(0));
         assert_eq!(st.rail_preview_candidate(), None);
         assert_eq!(st.fleet.streams["desk/improve"].finished_mins_ago(), None);
+    }
+
+    #[test]
+    fn custom_harness_health_renders_online_offline_and_switch_form_enforces_gpu_slot() {
+        use crate::model::{HarnessHealth, HarnessUsageRow, format_context_len, short_model_name};
+
+        assert_eq!(short_model_name("demo-35b-a3b-ud-q4_k_xl"), "demo-35b-a3b");
+        assert_eq!(short_model_name("org/my-coder-q8_0.gguf"), "my-coder");
+        assert_eq!(format_context_len(Some(262_144)).as_deref(), Some("256k ctx"));
+
+        let mut st = sample_state();
+        st.fleet.usage.harnesses = vec![HarnessUsageRow {
+            id: "local-gpu".into(),
+            name: "Local GPU".into(),
+            plan_id: None,
+            peak_used: None,
+            streams_live: 0,
+            streams_working: 0,
+            streams_parked: 0,
+            streams_stopped: 0,
+            gpu_holder: None,
+            exclusive_slot: Some("gpu".into()),
+            health: Some(HarnessHealth {
+                online: false,
+                loaded: None,
+                model: None,
+                max_context: None,
+            }),
+        }];
+
+        let render_screen = |st: &mut AppState, w: u16, h: u16| -> String {
+            let (p_tx, _p_rx) = bounded(4);
+            let mut pool = PtyPool::new(2, None, p_tx);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| {
+                ui::draw(f, st, &mut pool);
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let mut out = String::new();
+            for y in 0..h {
+                for x in 0..w {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        // 1) Offline GPU server: top bar shows GPU:off, Alt+u shows offline + server offline.
+        st.modal = Some(ModalState::Usage);
+        let off_screen = render_screen(&mut st, 160, 40);
+        assert!(off_screen.contains("GPU:off"), "top bar should show GPU:off when offline:\n{off_screen}");
+        assert!(off_screen.contains("server offline"), "Alt+u should show server offline");
+
+        // 2) Online GPU server with model & 256k context: top bar shows compact model, Alt+u shows full model + 256k ctx.
+        st.fleet.usage.harnesses[0].health = Some(HarnessHealth {
+            online: true,
+            loaded: Some(true),
+            model: Some("demo-35b-a3b-ud-q4_k_xl".into()),
+            max_context: Some(262_144),
+        });
+        let on_screen = render_screen(&mut st, 160, 40);
+        assert!(on_screen.contains("GPU:demo-35b-a3b"), "top bar should show compact model name:\n{on_screen}");
+        assert!(on_screen.contains("256k ctx"), "Alt+u should show 256k ctx");
+        assert!(on_screen.contains("demo-35b-a3b-ud-q4_k_xl"), "Alt+u should show loaded model name");
+
+        // 3) Alt+n shows live model / offline hint on custom local-gpu agent.
+        let mut new_form = NewStreamForm::for_state(&st, None);
+        new_form.agents.push("local-gpu".into());
+        new_form.agent_idx = new_form.agents.len() - 1;
+        st.modal = Some(ModalState::NewStream(new_form));
+        let new_on = render_screen(&mut st, 140, 40);
+        assert!(new_on.contains("GPU free · demo-35b-a3b"), "Alt+n should show loaded model hint");
+
+        st.fleet.usage.harnesses[0].health = Some(HarnessHealth {
+            online: false,
+            loaded: None,
+            model: None,
+            max_context: None,
+        });
+        let new_off = render_screen(&mut st, 140, 40);
+        assert!(new_off.contains("⚠ server offline"), "Alt+n should warn when server is offline");
+
+        // 4) SwitchForm supports custom claude_like harnesses and blocks busy GPU target.
+        let switchable = vec![
+            "claude".into(),
+            "codex".into(),
+            "agy".into(),
+            "local-gpu".into(),
+        ];
+        let claude_stream = st.fleet.streams["acme/watch"].clone();
+        let mut sw = SwitchForm::from_stream_with_agents(&claude_stream, &switchable).unwrap();
+        assert!(sw.targets.contains(&"local-gpu".to_string()));
+        sw.target_idx = sw.targets.iter().position(|t| t == "local-gpu").unwrap();
+        assert!(sw.validate(&st).is_ok());
+
+        st.fleet.usage.gpu_holder = Some("desk/other".into());
+        let err = sw.validate(&st).unwrap_err();
+        assert!(err.contains("desk/other"), "SwitchForm should block switching onto busy GPU slot");
+
+        // 5) Server SSE UsageChanged without harness rows preserves probed local health.
+        st.fleet.apply_usage(crate::model::UsageState {
+            plans: vec![],
+            alerts: vec![],
+            harnesses: vec![],
+            gpu_holder: None,
+            source: Some("sse".into()),
+            generated_at: None,
+        });
+        assert!(
+            st.fleet.gpu_health().is_some(),
+            "SSE usage update without harnesses must preserve probed local health"
+        );
     }
 }

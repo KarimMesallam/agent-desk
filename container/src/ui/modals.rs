@@ -9,7 +9,9 @@ use crate::modals::{
     ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
     PaletteState, RenameForm, SwitchForm,
 };
-use crate::model::{AppState, format_reset_countdown};
+use crate::model::{
+    AppState, format_context_len, format_reset_countdown, short_model_name,
+};
 use crate::theme;
 
 pub fn render(frame: &mut Frame, state: &AppState) {
@@ -23,7 +25,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         ModalState::Rename(f) => render_rename(frame, area, f),
         ModalState::Close(c) => render_close(frame, area, c),
         ModalState::MoveTab(f) => render_move_tab(frame, area, f),
-        ModalState::SwitchHarness(f) => render_switch(frame, area, f),
+        ModalState::SwitchHarness(f) => render_switch(frame, area, state, f),
         ModalState::Directive(f) => render_directive(frame, area, state, f),
         ModalState::Usage => render_usage(frame, area, state),
         ModalState::Palette(p) => render_palette(frame, area, state, p),
@@ -80,6 +82,37 @@ fn field_line(label: &str, value: String, focused: bool, hint: &str) -> Line<'st
     Line::from(spans)
 }
 
+fn agent_status_hint(state: &AppState, agent: &str, self_stream: Option<&str>) -> String {
+    let is_gpu = state.fleet.harness_is_gpu_slot(agent);
+    let holder = state
+        .fleet
+        .gpu_holder()
+        .or(state.fleet.usage.gpu_holder.as_deref())
+        .filter(|h| self_stream != Some(*h));
+    let health = state.fleet.harness_health(agent);
+
+    if is_gpu && let Some(h) = holder {
+        return format!("⚠ GPU busy: {h}");
+    }
+    if let Some(hl) = health {
+        if !hl.online {
+            return "⚠ server offline".into();
+        }
+        if hl.loaded == Some(false) {
+            return "standby (no model loaded)".into();
+        }
+        if let Some(model) = hl.model.as_deref() {
+            let prefix = if is_gpu { "GPU free" } else { "online" };
+            return format!("{prefix} · {}", short_model_name(model));
+        }
+        return if is_gpu { "GPU free".into() } else { "online".into() };
+    }
+    if is_gpu {
+        return "GPU free".into();
+    }
+    "←/→ cycle".into()
+}
+
 fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStreamForm) {
     let rect = centered(area, 76, 17);
     frame.render_widget(Clear, rect);
@@ -120,16 +153,7 @@ fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStr
             "Agent",
             f.selected_agent().to_string(),
             f.field == 2,
-            if config::harness_is_gpu_slot(f.selected_agent()) {
-                state
-                    .fleet
-                    .gpu_holder()
-                    .map(|h| format!("⚠ GPU busy: {h}"))
-                    .unwrap_or_else(|| "GPU free".into())
-            } else {
-                "←/→ cycle".into()
-            }
-            .as_str(),
+            agent_status_hint(state, f.selected_agent(), None).as_str(),
         ),
         field_line(
             "Worktree",
@@ -260,7 +284,7 @@ fn pct_color(pct: Option<i64>, pace_word: Option<&str>) -> ratatui::style::Color
 }
 
 fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
-    let rect = centered(area, 96, 26);
+    let rect = centered(area, 106, 26);
     frame.render_widget(Clear, rect);
     let src_tag = state
         .fleet
@@ -281,8 +305,8 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(format!(" {:<11}", "WINDOW"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
         Span::styled(format!(" {:>5}", "USED"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
         Span::styled(format!("  {:<12}", "METER"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" {:<14}", "RESETS"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" {:<18}", "PACE / STATUS"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {:<12}", "RESETS"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {:<24}", "PACE / STATUS"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
         Span::styled(" STREAMS", Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
     ]));
     lines.push(Line::from(Span::styled(
@@ -340,8 +364,8 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
                     Span::styled(format!(" {:<11}", "—"), Style::default().fg(theme::MUTED)),
                     Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
                     Span::styled(format!("  {:<12}", usage_bar(None, 10)), Style::default().fg(theme::MUTED)),
-                    Span::styled(format!(" {:<14}", "no reading"), Style::default().fg(theme::MUTED)),
-                    Span::styled(format!(" {:<18}", "—"), Style::default().fg(theme::MUTED)),
+                    Span::styled(format!(" {:<12}", "no reading"), Style::default().fg(theme::MUTED)),
+                    Span::styled(format!(" {:<24}", "—"), Style::default().fg(theme::MUTED)),
                     Span::styled(format!(" {streams_col}"), Style::default().fg(theme::QUIET)),
                 ]));
                 continue;
@@ -363,7 +387,7 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
                     .as_deref()
                     .or(pace_word)
                     .unwrap_or("—");
-                let status_short: String = status_txt.chars().take(18).collect();
+                let status_short: String = status_txt.chars().take(24).collect();
                 let name_col = if idx == 0 {
                     plan.name.clone()
                 } else {
@@ -385,8 +409,8 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
                         Style::default().fg(color).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("  {:<12}", usage_bar(effective_used, 10)), Style::default().fg(color)),
-                    Span::styled(format!(" {:<14}", resets_txt), Style::default().fg(theme::TEXT)),
-                    Span::styled(format!(" {:<18}", status_short), Style::default().fg(color)),
+                    Span::styled(format!(" {:<12}", resets_txt), Style::default().fg(theme::TEXT)),
+                    Span::styled(format!(" {:<24}", status_short), Style::default().fg(color)),
                     Span::styled(format!(" {sc_col}"), Style::default().fg(theme::QUIET)),
                 ]));
             }
@@ -409,21 +433,122 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
     if gpu_rows.is_empty() && gpu_holder.is_some() {
         gpu_rows.push(("gpu".to_string(), "Local GPU".to_string()));
     }
-    for (agent_id, label) in gpu_rows {
-        let (gpu_bar, gpu_color, gpu_status) = match gpu_holder {
-            Some(h) => (format!("busy: {h}"), theme::AMBER, "1-slot lock"),
-            None => ("free".to_string(), theme::MINT, "Slot available"),
+    for (agent_id, label) in &gpu_rows {
+        let health = state.fleet.harness_health(agent_id);
+        let (gpu_bar, gpu_color, gpu_resets, gpu_status) = if health.is_some_and(|h| !h.online) {
+            (
+                gpu_holder
+                    .map(|h| format!("busy: {h}"))
+                    .unwrap_or_else(|| "offline".into()),
+                theme::CORAL,
+                "—".to_string(),
+                "server offline".to_string(),
+            )
+        } else if health.is_some_and(|h| h.loaded == Some(false)) {
+            (
+                gpu_holder
+                    .map(|h| format!("busy: {h}"))
+                    .unwrap_or_else(|| "standby".into()),
+                if gpu_holder.is_some() {
+                    theme::AMBER
+                } else {
+                    theme::MUTED
+                },
+                format_context_len(health.and_then(|h| h.max_context))
+                    .unwrap_or_else(|| "—".into()),
+                "no model loaded".to_string(),
+            )
+        } else {
+            let bar = gpu_holder
+                .map(|h| format!("busy: {h}"))
+                .unwrap_or_else(|| "free".into());
+            let color = if gpu_holder.is_some() {
+                theme::AMBER
+            } else {
+                theme::MINT
+            };
+            let ctx = format_context_len(health.and_then(|h| h.max_context))
+                .unwrap_or_else(|| "—".into());
+            let status = health
+                .and_then(|h| h.model.clone())
+                .unwrap_or_else(|| {
+                    if health.is_some() {
+                        "online".into()
+                    } else if gpu_holder.is_some() {
+                        "1-slot lock".into()
+                    } else {
+                        "Slot available".into()
+                    }
+                });
+            (bar, color, ctx, status)
         };
         let gpu_bar_short: String = gpu_bar.chars().take(12).collect();
         let label_short: String = label.chars().take(16).collect();
+        let status_short: String = gpu_status.chars().take(24).collect();
         lines.push(Line::from(vec![
             Span::styled(format!(" {:<16}", label_short), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {:<11}", "local GPU"), Style::default().fg(theme::QUIET)),
             Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
             Span::styled(format!("  {:<12}", gpu_bar_short), Style::default().fg(gpu_color)),
-            Span::styled(format!(" {:<14}", "—"), Style::default().fg(theme::MUTED)),
-            Span::styled(format!(" {:<18}", gpu_status), Style::default().fg(gpu_color)),
-            Span::styled(format!(" {}", stream_summary(&agent_id)), Style::default().fg(theme::QUIET)),
+            Span::styled(
+                format!(" {:<12}", gpu_resets),
+                Style::default().fg(if gpu_resets == "—" { theme::MUTED } else { theme::TEXT }),
+            ),
+            Span::styled(format!(" {:<24}", status_short), Style::default().fg(gpu_color)),
+            Span::styled(format!(" {}", stream_summary(agent_id)), Style::default().fg(theme::QUIET)),
+        ]));
+    }
+    for h in &state.fleet.usage.harnesses {
+        if h.plan_id.is_some()
+            || h.exclusive_slot.as_deref() == Some("gpu")
+            || h.id == "opencode"
+            || gpu_rows.iter().any(|(id, _)| id == &h.id)
+        {
+            continue;
+        }
+        let (window, meter, color, resets, status) = match &h.health {
+            Some(hl) if !hl.online => (
+                "endpoint",
+                "offline".to_string(),
+                theme::CORAL,
+                "—".to_string(),
+                "server offline".to_string(),
+            ),
+            Some(hl) if hl.loaded == Some(false) => (
+                "endpoint",
+                "standby".to_string(),
+                theme::MUTED,
+                format_context_len(hl.max_context).unwrap_or_else(|| "—".into()),
+                "no model loaded".to_string(),
+            ),
+            Some(hl) => (
+                "endpoint",
+                "online".to_string(),
+                theme::MINT,
+                format_context_len(hl.max_context).unwrap_or_else(|| "—".into()),
+                hl.model.clone().unwrap_or_else(|| "online".into()),
+            ),
+            None => (
+                "—",
+                usage_bar(None, 10),
+                theme::MUTED,
+                "—".to_string(),
+                "no plan meter".to_string(),
+            ),
+        };
+        let label_short: String = h.name.chars().take(16).collect();
+        let status_short: String = status.chars().take(24).collect();
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<16}", label_short), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {:<11}", window), Style::default().fg(theme::QUIET)),
+            Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
+            Span::styled(format!("  {:<12}", meter), Style::default().fg(color)),
+            Span::styled(
+                format!(" {:<12}", resets),
+                Style::default().fg(if resets == "—" { theme::MUTED } else { theme::TEXT }),
+            ),
+            Span::styled(format!(" {:<24}", status_short), Style::default().fg(color)),
+            Span::styled(format!(" {}", stream_summary(&h.id)), Style::default().fg(theme::QUIET)),
         ]));
     }
     lines.push(Line::from(vec![
@@ -431,8 +556,8 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(format!(" {:<11}", "—"), Style::default().fg(theme::MUTED)),
         Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
         Span::styled(format!("  {:<12}", usage_bar(None, 10)), Style::default().fg(theme::MUTED)),
-        Span::styled(format!(" {:<14}", "—"), Style::default().fg(theme::MUTED)),
-        Span::styled(format!(" {:<18}", "no plan meter"), Style::default().fg(theme::MUTED)),
+        Span::styled(format!(" {:<12}", "—"), Style::default().fg(theme::MUTED)),
+        Span::styled(format!(" {:<24}", "no plan meter"), Style::default().fg(theme::MUTED)),
         Span::styled(format!(" {}", stream_summary("opencode")), Style::default().fg(theme::QUIET)),
     ]));
 
@@ -580,21 +705,22 @@ fn render_move_tab(frame: &mut Frame, area: Rect, f: &MoveTabForm) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_switch(frame: &mut Frame, area: Rect, f: &SwitchForm) {
-    let rect = centered(area, 72, 13);
+fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm) {
+    let rect = centered(area, 76, 15);
     frame.render_widget(Clear, rect);
     let block = modal_block("Switch Harness (writes handoff & starts new harness)");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let lines = vec![
+    let target_hint = agent_status_hint(state, f.selected_target(), Some(&f.stream_id));
+    let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
             format!(" Stream: {}  (currently {})", f.stream_id, f.from_agent),
             Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        field_line("Target", f.selected_target().to_string(), f.field == 0, "←/→ cycle"),
+        field_line("Target", f.selected_target().to_string(), f.field == 0, &target_hint),
         field_line("Note", f.note.clone(), f.field == 1, "(optional note in handoff)"),
         field_line(
             "Interrupt",
@@ -608,10 +734,21 @@ fn render_switch(frame: &mut Frame, area: Rect, f: &SwitchForm) {
             f.field == 3,
             "Space",
         ),
-        Line::from(""),
-        Line::from(Span::styled(" Enter: start handoff (takes up to a minute) · Esc: cancel", Style::default().fg(theme::MUTED))),
     ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    if let Some(err) = &f.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" ✕ {err}"),
+            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Enter: start handoff (takes up to a minute) · Esc: cancel",
+            Style::default().fg(theme::MUTED),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_directive(frame: &mut Frame, area: Rect, state: &AppState, f: &DirectiveForm) {
@@ -741,7 +878,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Alt+n / Alt+N", "New stream modal / New project modal (Ctrl+Space P)"),
         ("Alt+r / F2 / Ctrl+Space $", "Rename current stream live (zero agent restart)"),
         ("Alt+x / Ctrl+Space X", "Close modal (Park / Remove / End / Move)"),
-        ("Alt+s", "Switch harness (claude ↔ codex ↔ agy with handoff)"),
+        ("Alt+s", "Switch harness (claude ↔ codex ↔ agy ↔ local claude-like)"),
         ("Alt+g / Ctrl+Space b", "Broadcast directive (stream, project, or all)"),
         ("Alt+Enter / Alt+Shift+Q", "Raw tmux escape hatch / Quit container (streams stay alive)"),
         ("Reserved for agents", "Alt+m (agy), Ctrl+C/D/B/R/O, Shift+Enter, Shift+Tab, Esc"),
