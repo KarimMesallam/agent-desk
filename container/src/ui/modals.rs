@@ -1909,9 +1909,7 @@ fn render_settings(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "~/.config/desk/config.json".into());
             let path_budget = w.saturating_sub(24).max(12);
-            let explicit_url = std::env::var("DESK_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let explicit_url = crate::desk_api::explicit_desk_url();
             let mut sync_spans = vec![
                 Span::styled(" Mode: ", Style::default().fg(theme::MUTED)),
                 Span::styled(conn_lbl.0, Style::default().fg(conn_lbl.1).add_modifier(Modifier::BOLD)),

@@ -34,8 +34,15 @@ pub enum SyncEvent {
     DeskConnected(bool),
 }
 
+pub fn explicit_desk_url() -> Option<String> {
+    std::env::var("DESK_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn desk_url() -> String {
-    std::env::var("DESK_URL").unwrap_or_else(|_| "http://127.0.0.1:4475".to_string())
+    explicit_desk_url().unwrap_or_else(|| "http://127.0.0.1:4475".to_string())
 }
 
 pub fn desk_home() -> PathBuf {

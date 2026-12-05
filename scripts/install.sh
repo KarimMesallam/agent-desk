@@ -64,10 +64,12 @@ else
 
     asset="agent-desk-${target}.tar.gz"
     if [[ "$VERSION" == "latest" ]]; then
-        url="https://github.com/${REPO_SLUG}/releases/latest/download/${asset}"
+        base_url="https://github.com/${REPO_SLUG}/releases/latest/download"
     else
-        url="https://github.com/${REPO_SLUG}/releases/download/${VERSION}/${asset}"
+        base_url="https://github.com/${REPO_SLUG}/releases/download/${VERSION}"
     fi
+    url="${base_url}/${asset}"
+    sums_url="${base_url}/SHA256SUMS"
 
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
@@ -77,9 +79,44 @@ else
         echo "Build from source instead: git clone https://github.com/${REPO_SLUG}.git && cd agent-desk && ./scripts/install.sh" >&2
         exit 1
     fi
+    echo "Verifying SHA256 checksum..."
+    if ! curl -fsSL "$sums_url" -o "$tmp/SHA256SUMS"; then
+        echo "agent-desk install: failed to download SHA256SUMS (${sums_url})." >&2
+        exit 1
+    fi
+    expected_sha="$(awk -v f="$asset" '$2 == f || $2 == ("*" f) { print $1; exit }' "$tmp/SHA256SUMS")"
+    if [[ -z "$expected_sha" ]]; then
+        echo "agent-desk install: ${asset} not found in SHA256SUMS." >&2
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha="$(sha256sum "$tmp/$asset" | awk '{ print $1 }')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual_sha="$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')"
+    else
+        echo "agent-desk install: missing sha256sum/shasum to verify download." >&2
+        exit 1
+    fi
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+        echo "agent-desk install: SHA256 mismatch for ${asset}!" >&2
+        echo "  expected: $expected_sha" >&2
+        echo "  actual:   $actual_sha" >&2
+        exit 1
+    fi
+    mkdir -p "$tmp/extracted"
+    tar -xzf "$tmp/$asset" -C "$tmp/extracted" --strip-components=1
     mkdir -p "$INSTALL_DIR"
-    rm -rf "${INSTALL_DIR:?}/bin" "${INSTALL_DIR:?}/tmux" "${INSTALL_DIR:?}/skills"
-    tar -xzf "$tmp/$asset" -C "$INSTALL_DIR" --strip-components=1
+    for sub in bin tmux skills; do
+        if [[ -d "$tmp/extracted/$sub" ]]; then
+            rm -rf "${INSTALL_DIR:?}/$sub"
+            mv "$tmp/extracted/$sub" "$INSTALL_DIR/$sub"
+        fi
+    done
+    for meta in LICENSE README.md; do
+        if [[ -f "$tmp/extracted/$meta" ]]; then
+            mv -f "$tmp/extracted/$meta" "$INSTALL_DIR/$meta"
+        fi
+    done
     link_bins "$INSTALL_DIR/bin"
 fi
 
