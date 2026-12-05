@@ -690,6 +690,7 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
             }
         }
         SyncEvent::ProjectsChanged(mut projects) => {
+            let _ = config::reload_from_disk();
             projects.sort_by(|a, b| config::compare_projects(&a.name, &b.name));
             state.fleet.projects = projects;
             state.fleet.sync_numbers_for_project_order();
@@ -1108,6 +1109,14 @@ fn open_close_modal(state: &mut AppState) {
 }
 
 fn open_remove_project_modal(state: &mut AppState, preferred: Option<&str>) {
+    if let Some(wanted) = preferred
+        && !state.fleet.projects.iter().any(|p| p.name == wanted)
+    {
+        state.toast = Some(Toast::info(format!(
+            "Project '{wanted}' is not registered in projects.json."
+        )));
+        return;
+    }
     let fallback = state
         .active_stream()
         .filter(|s| s.in_desk)
@@ -1132,14 +1141,14 @@ fn sync_fleet_projects_from_settings(state: &mut AppState, f: &SettingsForm) {
 }
 
 fn reorder_rail_project(state: &mut AppState, rows: &[RailRow], delta: isize) {
-    if !state.rail_filter.is_empty() {
-        state.toast = Some(Toast::info("Clear Rail filter (Esc) before reordering projects."));
-        return;
-    }
     let project_name = match rows.get(state.rail_cursor) {
         Some(RailRow::ProjectHeader { name, .. }) => name.clone(),
         _ => return,
     };
+    if !state.rail_filter.is_empty() {
+        state.toast = Some(Toast::info("Clear Rail filter (Esc) before reordering projects."));
+        return;
+    }
     let visible: Vec<String> = rows
         .iter()
         .filter_map(|r| match r {
@@ -7248,12 +7257,20 @@ mod tests {
             .map(|s| s.project.clone())
             .collect();
         assert_eq!(form.delete_selected_project(&active_projects).unwrap(), "zeta");
+        let projects_after: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&std::fs::read_to_string(&proj_path).unwrap()).unwrap();
+        assert!(!projects_after.contains_key("zeta"));
         let runners_after: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(&runners_path).unwrap()).unwrap();
         assert!(!runners_after.contains_key("zeta"));
         let cfg_after = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert!(!cfg_after.project_colors.contains_key("zeta"));
         assert!(!cfg_after.project_order.iter().any(|p| p == "zeta"));
+        // Boundary move on top project is a clean no-op returning Ok(None).
+        assert_eq!(
+            config::move_project_in_order(&["beta".into(), "acme".into()], "beta", -1).unwrap(),
+            None
+        );
 
         config::set_test_config_path(None);
         config::set_test_projects_path(None);

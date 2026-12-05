@@ -138,6 +138,7 @@ Keys reserved for the active agent (never intercepted): `Ctrl+C`, `Ctrl+D`, `Ctr
 desk init [--project NAME DIR] [--no-agy-hooks] [--no-skill]  # First-time setup
 desk uninstall [--dry-run] [--purge] [--keep-bins]            # Surgical uninstall
 desk project NAME DIR [--mkdir]                               # Register a project folder
+desk project NAME --remove                                    # Unregister a project from Desk (files untouched)
 desk new PROJECT STREAM [--agent claude] [--worktree] [--yolo] [-- <prompt>]
 desk chats [PROJECT] [--agent claude|agy|codex] [--json]      # List saved past conversations
 desk adopt ID PROJECT [STREAM] [--agent claude|agy|codex]     # Resume a past chat into Desk

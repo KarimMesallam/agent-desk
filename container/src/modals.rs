@@ -1192,16 +1192,8 @@ impl SettingsForm {
             },
         )?;
         config::remove_project_runner(&name);
-        if self.cfg.project_colors.contains_key(&name)
-            || self.cfg.project_order.iter().any(|p| p == &name)
-        {
-            if let Ok(fresh_cfg) = config::mutate_and_save(|cfg| {
-                cfg.project_colors.remove(&name);
-                cfg.project_order.retain(|p| p != &name);
-                Ok(())
-            }) {
-                self.cfg = fresh_cfg;
-            }
+        if let Some(fresh_cfg) = config::remove_project_metadata(&name) {
+            self.cfg = fresh_cfg;
         }
         self.sync_projects_from_map(&updated, None);
         if self.row >= self.projects.len() && self.row > 0 {

@@ -718,6 +718,36 @@ pub fn compare_projects(a: &str, b: &str) -> std::cmp::Ordering {
     with_config(|c| c.compare_projects(a, b))
 }
 
+fn compute_reordered_projects(
+    visible_projects: &[String],
+    cfg: &UserConfig,
+    name: &str,
+    delta: isize,
+) -> Option<Vec<String>> {
+    if delta == 0 || visible_projects.len() < 2 {
+        return None;
+    }
+    let mut visible: Vec<String> = Vec::with_capacity(visible_projects.len());
+    for p in visible_projects {
+        if !visible.iter().any(|x| x == p) {
+            visible.push(p.clone());
+        }
+    }
+    visible.sort_by(|a, b| cfg.compare_projects(a, b));
+    let pos = visible.iter().position(|p| p == name)?;
+    let target = pos as isize + delta;
+    if target < 0 || target >= visible.len() as isize {
+        return None;
+    }
+    visible.swap(pos, target as usize);
+    for existing in &cfg.project_order {
+        if !visible.iter().any(|p| p == existing) {
+            visible.push(existing.clone());
+        }
+    }
+    Some(visible)
+}
+
 /// Move `name` up (`delta < 0`) or down (`delta > 0`) among `visible_projects`, persisting
 /// `project_order` in `config.json`. Returns `Ok(None)` if already at the boundary or not found.
 pub fn move_project_in_order(
@@ -725,53 +755,36 @@ pub fn move_project_in_order(
     name: &str,
     delta: isize,
 ) -> Result<Option<UserConfig>, String> {
-    if delta == 0 || visible_projects.len() < 2 {
+    if compute_reordered_projects(visible_projects, &snapshot(), name, delta).is_none() {
         return Ok(None);
     }
-    let cur = snapshot();
-    let mut preview: Vec<String> = Vec::with_capacity(visible_projects.len());
-    for p in visible_projects {
-        if !preview.iter().any(|x| x == p) {
-            preview.push(p.clone());
-        }
-    }
-    preview.sort_by(|a, b| cur.compare_projects(a, b));
-    let Some(pos) = preview.iter().position(|p| p == name) else {
-        return Ok(None);
-    };
-    let target = pos as isize + delta;
-    if target < 0 || target >= preview.len() as isize {
-        return Ok(None);
-    }
-
     let mut moved = false;
     let saved = mutate_and_save(|cfg| {
-        let mut visible: Vec<String> = Vec::with_capacity(visible_projects.len());
-        for p in visible_projects {
-            if !visible.iter().any(|x| x == p) {
-                visible.push(p.clone());
-            }
+        if let Some(next_order) = compute_reordered_projects(visible_projects, cfg, name, delta) {
+            cfg.project_order = next_order;
+            moved = true;
         }
-        visible.sort_by(|a, b| cfg.compare_projects(a, b));
-        let Some(pos) = visible.iter().position(|p| p == name) else {
-            return Ok(());
-        };
-        let target = pos as isize + delta;
-        if target < 0 || target >= visible.len() as isize {
-            return Ok(());
-        }
-        visible.swap(pos, target as usize);
-        let mut next_order = visible;
-        for existing in &cfg.project_order {
-            if !next_order.iter().any(|p| p == existing) {
-                next_order.push(existing.clone());
-            }
-        }
-        cfg.project_order = next_order;
-        moved = true;
         Ok(())
     })?;
     Ok(if moved { Some(saved) } else { None })
+}
+
+/// Best-effort cleanup of a removed project's color and order entries from `config.json`.
+pub fn remove_project_metadata(name: &str) -> Option<UserConfig> {
+    if let Some(path) = config_file() {
+        let disk = read_disk_config(&path).ok().flatten()?;
+        if !disk.project_colors.contains_key(name)
+            && !disk.project_order.iter().any(|p| p == name)
+        {
+            return Some(disk);
+        }
+    }
+    mutate_and_save(|cfg| {
+        cfg.project_colors.remove(name);
+        cfg.project_order.retain(|p| p != name);
+        Ok(())
+    })
+    .ok()
 }
 
 /// Best-effort cleanup of a removed project's entry in `runners.json` (beside `projects.json`).
