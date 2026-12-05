@@ -10,6 +10,7 @@ pub const RUNNERS: [&str; 2] = ["tmux", "aoe"];
 pub enum ModalState {
     NewStream(NewStreamForm),
     NewProject(NewProjectForm),
+    RemoveProject(RemoveProjectForm),
     ResumeChat(ResumeChatForm),
     Rename(RenameForm),
     Close(ClosePrompt),
@@ -85,6 +86,60 @@ impl NewProjectForm {
 }
 
 #[derive(Debug, Clone)]
+pub struct RemoveProjectForm {
+    pub projects: Vec<(String, String)>,
+    pub idx: usize,
+}
+
+impl RemoveProjectForm {
+    pub fn for_state(state: &AppState, preferred_project: Option<&str>) -> Option<Self> {
+        let mut projects: Vec<(String, String)> = state
+            .fleet
+            .projects
+            .iter()
+            .map(|p| (p.name.clone(), p.dir.clone()))
+            .collect();
+        if projects.is_empty() {
+            return None;
+        }
+        projects.sort_by(|a, b| config::compare_projects(&a.0, &b.0));
+        let idx = preferred_project
+            .and_then(|wanted| projects.iter().position(|(n, _)| n == wanted))
+            .unwrap_or(0);
+        Some(Self { projects, idx })
+    }
+
+    pub fn selected(&self) -> Option<(&str, &str)> {
+        self.projects
+            .get(self.idx)
+            .map(|(n, d)| (n.as_str(), d.as_str()))
+    }
+
+    pub fn cycle(&mut self, delta: isize) {
+        if self.projects.is_empty() {
+            return;
+        }
+        let len = self.projects.len() as isize;
+        self.idx = ((self.idx as isize + delta).rem_euclid(len)) as usize;
+    }
+
+    pub fn blocking_streams(&self, state: &AppState) -> Vec<String> {
+        let Some((name, _)) = self.selected() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = state
+            .fleet
+            .streams
+            .values()
+            .filter(|s| s.in_desk && s.project == name)
+            .map(|s| s.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct NewStreamForm {
     pub projects: Vec<String>,
     pub project_idx: usize,
@@ -109,8 +164,8 @@ impl NewStreamForm {
                     projects.push(s.project.clone());
                 }
             }
-            projects.sort();
         }
+        projects.sort_by(|a, b| config::compare_projects(a, b));
         let wanted = preferred_project
             .or_else(|| state.active_stream().map(|s| s.project.as_str()));
         let project_idx = wanted
@@ -291,7 +346,8 @@ pub struct MoveTabForm {
 
 impl MoveTabForm {
     pub fn from_stream(state: &AppState, s: &StreamInfo) -> Self {
-        let projects: Vec<String> = state.fleet.projects.iter().map(|p| p.name.clone()).collect();
+        let mut projects: Vec<String> = state.fleet.projects.iter().map(|p| p.name.clone()).collect();
+        projects.sort_by(|a, b| config::compare_projects(a, b));
         let project_idx = projects
             .iter()
             .position(|p| p == &s.project)
@@ -453,7 +509,7 @@ impl DirectiveForm {
                 project_names.push(s.project.clone());
             }
         }
-        project_names.sort();
+        project_names.sort_by(|a, b| config::compare_projects(a, b));
         project_names.dedup();
 
         if let Some(cp) = &cur_project
@@ -568,8 +624,8 @@ impl ResumeChatForm {
                     target_projects.push(s.project.clone());
                 }
             }
-            target_projects.sort();
         }
+        target_projects.sort_by(|a, b| config::compare_projects(a, b));
         let mut projects = vec!["all".to_string()];
         projects.extend(target_projects.iter().cloned());
 
@@ -832,7 +888,7 @@ impl SettingsForm {
             .iter()
             .map(|p| (p.name.clone(), p.dir.clone()))
             .collect();
-        projects.sort_by(|a, b| a.0.cmp(&b.0));
+        projects.sort_by(|a, b| cfg.compare_projects(&a.0, &b.0));
 
         Self {
             tab: SettingsTab::General,
@@ -1092,6 +1148,32 @@ impl SettingsForm {
         })
     }
 
+    pub fn move_selected_project(&mut self, delta: isize) -> Result<bool, String> {
+        let Some((name, _)) = self.projects.get(self.row).cloned() else {
+            return Ok(false);
+        };
+        self.confirm_delete_project = None;
+        let visible: Vec<String> = self.projects.iter().map(|(n, _)| n.clone()).collect();
+        match config::move_project_in_order(&visible, &name, delta) {
+            Ok(Some(fresh_cfg)) => {
+                self.cfg = fresh_cfg;
+                self.projects
+                    .sort_by(|a, b| self.cfg.compare_projects(&a.0, &b.0));
+                if let Some(idx) = self.projects.iter().position(|(n, _)| n == &name) {
+                    self.row = idx;
+                }
+                let dir_word = if delta < 0 { "up" } else { "down" };
+                self.status_msg = Some((format!("✓ Moved '{name}' {dir_word}"), false));
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => {
+                self.status_msg = Some((format!("✕ {e}"), true));
+                Err(e)
+            }
+        }
+    }
+
     pub fn delete_selected_project(&mut self, projects_with_streams: &[String]) -> Result<String, String> {
         let Some((name, _)) = self.projects.get(self.row).cloned() else {
             return Err("No project selected.".into());
@@ -1109,6 +1191,18 @@ impl SettingsForm {
                 Ok(())
             },
         )?;
+        config::remove_project_runner(&name);
+        if self.cfg.project_colors.contains_key(&name)
+            || self.cfg.project_order.iter().any(|p| p == &name)
+        {
+            if let Ok(fresh_cfg) = config::mutate_and_save(|cfg| {
+                cfg.project_colors.remove(&name);
+                cfg.project_order.retain(|p| p != &name);
+                Ok(())
+            }) {
+                self.cfg = fresh_cfg;
+            }
+        }
         self.sync_projects_from_map(&updated, None);
         if self.row >= self.projects.len() && self.row > 0 {
             self.row -= 1;
@@ -1142,6 +1236,8 @@ impl SettingsForm {
         select_name: Option<&str>,
     ) {
         self.projects = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.projects
+            .sort_by(|a, b| self.cfg.compare_projects(&a.0, &b.0));
         if let Some(target) = select_name
             && let Some(idx) = self.projects.iter().position(|(k, _)| k == target)
         {
@@ -1169,6 +1265,7 @@ pub enum PaletteAction {
     OpenStream(String),
     NewStream,
     NewProject,
+    RemoveProject,
     ResumeChat,
     RenameStream,
     CloseStream,
@@ -1233,6 +1330,7 @@ impl PaletteState {
             ("New stream".into(), "Alt+n · add stream to a project", PaletteAction::NewStream),
             ("Resume past chat".into(), "Alt+o / Ctrl+Space o · adopt saved Claude/agy/Codex chat", PaletteAction::ResumeChat),
             ("New project".into(), "Alt+N / Ctrl+Space P · register a project folder", PaletteAction::NewProject),
+            ("Remove project".into(), "x on Rail project header · unregister project from Desk (files untouched)", PaletteAction::RemoveProject),
             ("Harness consumption & limits".into(), "Alt+u / Ctrl+Space u · Claude, Gemini, Codex, local harnesses", PaletteAction::ShowUsage),
             ("Settings".into(), "Alt+, / Ctrl+Space , · default harness, sound, BiDi, files, colors", PaletteAction::ShowSettings),
             ("Rename stream".into(), "Alt+r · live rename current stream", PaletteAction::RenameStream),

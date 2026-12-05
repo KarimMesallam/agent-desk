@@ -41,8 +41,8 @@ use crate::git::{GitQuery, GitSnapshot, spawn_git_worker};
 use crate::layout::{ShellAreas, wall_grid};
 use crate::modals::{
     ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
-    PaletteAction, PaletteState, RUNNERS, RenameForm, ResumeChatForm, SettingsForm, SettingsTab,
-    SwitchForm,
+    PaletteAction, PaletteState, RUNNERS, RemoveProjectForm, RenameForm, ResumeChatForm,
+    SettingsForm, SettingsTab, SwitchForm,
 };
 use crate::model::{
     AppState, ClickTarget, FocusTarget, InspectorTab, RailRow, ResizeDrag, StreamInfo,
@@ -439,14 +439,23 @@ fn apply_action_outcome(
         state.fleet.remove_stream(removed_id);
         state.restoring_streams.remove(removed_id);
     }
+    if let Some(removed_proj) = &outcome.removed_project {
+        state.fleet.projects.retain(|p| p.name != *removed_proj);
+        state.collapsed_projects.remove(removed_proj);
+        let _ = config::reload_from_disk();
+    }
     if let Some(usage) = outcome.usage {
         state.fleet.usage = usage;
     }
     let (snap, _) = read_local_snapshot(tmux);
+    let snap_projects_empty = snap.projects.is_empty();
     if !state.fleet.desk_connected {
         state.fleet.apply_snapshot(snap);
+        if snap_projects_empty && outcome.removed_project.is_some() {
+            state.fleet.projects.clear();
+        }
     } else {
-        if !snap.projects.is_empty() {
+        if !snap_projects_empty || outcome.removed_project.is_some() {
             state.fleet.projects = snap.projects;
         }
         for local in snap.streams {
@@ -475,6 +484,7 @@ fn apply_action_outcome(
                 state.fleet.streams.insert(local.id.clone(), local);
             }
         }
+        state.fleet.sync_numbers_for_project_order();
     }
     if let Some((id, target)) = outcome.open_stream {
         let should_focus = if outcome.only_focus_if_still_active {
@@ -679,8 +689,10 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
                 }
             }
         }
-        SyncEvent::ProjectsChanged(projects) => {
+        SyncEvent::ProjectsChanged(mut projects) => {
+            projects.sort_by(|a, b| config::compare_projects(&a.name, &b.name));
             state.fleet.projects = projects;
+            state.fleet.sync_numbers_for_project_order();
         }
         SyncEvent::ShellRequests(reqs) => {
             let mut next_pending = HashMap::new();
@@ -1092,6 +1104,67 @@ fn open_rename_modal(state: &mut AppState) {
 fn open_close_modal(state: &mut AppState) {
     if let Some(s) = target_stream_for_action(state) {
         state.modal = Some(ModalState::Close(ClosePrompt::from_state(state, &s)));
+    }
+}
+
+fn open_remove_project_modal(state: &mut AppState, preferred: Option<&str>) {
+    let fallback = state
+        .active_stream()
+        .filter(|s| s.in_desk)
+        .map(|s| s.project.as_str());
+    if let Some(form) = RemoveProjectForm::for_state(state, preferred.or(fallback)) {
+        state.modal = Some(ModalState::RemoveProject(form));
+    } else {
+        state.toast = Some(Toast::info("No registered projects to remove."));
+    }
+}
+
+fn sync_fleet_projects_from_settings(state: &mut AppState, f: &SettingsForm) {
+    state.fleet.projects = f
+        .projects
+        .iter()
+        .map(|(n, d)| crate::model::ProjectInfo {
+            name: n.clone(),
+            dir: d.clone(),
+        })
+        .collect();
+    state.fleet.sync_numbers_for_project_order();
+}
+
+fn reorder_rail_project(state: &mut AppState, rows: &[RailRow], delta: isize) {
+    if !state.rail_filter.is_empty() {
+        state.toast = Some(Toast::info("Clear Rail filter (Esc) before reordering projects."));
+        return;
+    }
+    let project_name = match rows.get(state.rail_cursor) {
+        Some(RailRow::ProjectHeader { name, .. }) => name.clone(),
+        _ => return,
+    };
+    let visible: Vec<String> = rows
+        .iter()
+        .filter_map(|r| match r {
+            RailRow::ProjectHeader { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    match config::move_project_in_order(&visible, &project_name, delta) {
+        Ok(Some(_)) => {
+            state
+                .fleet
+                .projects
+                .sort_by(|a, b| config::compare_projects(&a.name, &b.name));
+            state.fleet.sync_numbers_for_project_order();
+            let target = RailRow::ProjectHeader {
+                name: project_name,
+                count: 0,
+                collapsed: false,
+            };
+            state.sync_rail_cursor_to_row(Some(&target));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            state.toast = Some(Toast::error(e));
+        }
     }
 }
 
@@ -1748,6 +1821,28 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             },
             _ => {}
         },
+        ModalState::RemoveProject(f) => match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Left | KeyCode::Up | KeyCode::Char('h') | KeyCode::Char('k') => f.cycle(-1),
+            KeyCode::Right | KeyCode::Down | KeyCode::Char('l') | KeyCode::Char('j') => f.cycle(1),
+            KeyCode::Enter | KeyCode::Char('d') => {
+                if let Some((name, _)) = f.selected()
+                    && f.blocking_streams(state).is_empty()
+                {
+                    let name = name.to_string();
+                    if workers
+                        .action_tx
+                        .try_send(ActionCmd::RemoveProject { name: name.clone() })
+                        .is_ok()
+                    {
+                        state.toast = Some(Toast::working(format!("Removing project {name}…")));
+                        return;
+                    }
+                    state.toast = Some(Toast::error("Action queue busy — try again"));
+                }
+            }
+            _ => {}
+        },
         ModalState::ResumeChat(f) => match key.code {
             KeyCode::Esc => return,
             KeyCode::Tab => f.field = (f.field + 1) % 3,
@@ -2193,6 +2288,9 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
         PaletteAction::NewProject => {
             state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
         }
+        PaletteAction::RemoveProject => {
+            open_remove_project_modal(state, None);
+        }
         PaletteAction::ResumeChat => open_resume_chat_modal(state, workers, None),
         PaletteAction::ShowUsage => open_usage_modal(state, workers),
         PaletteAction::ShowSettings => {
@@ -2602,9 +2700,23 @@ fn handle_rail_key(
             open_resume_chat_modal(state, workers, proj.as_deref());
         }
         KeyCode::Char('R') => open_rename_modal(state),
-        KeyCode::Char('x') => open_close_modal(state),
+        KeyCode::Char('x') => {
+            if let Some(RailRow::ProjectHeader { name, .. }) = rows.get(state.rail_cursor) {
+                open_remove_project_modal(state, Some(name));
+            } else {
+                open_close_modal(state);
+            }
+        }
         KeyCode::Char('<') => adjust_rail_width(state, areas, -4),
         KeyCode::Char('>') => adjust_rail_width(state, areas, 4),
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            reorder_rail_project(state, &rows, -1);
+        }
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            reorder_rail_project(state, &rows, 1);
+        }
+        KeyCode::Char('K') => reorder_rail_project(state, &rows, -1),
+        KeyCode::Char('J') => reorder_rail_project(state, &rows, 1),
         KeyCode::Down | KeyCode::Char('j') => state.move_rail_cursor(1),
         KeyCode::Up | KeyCode::Char('k') => state.move_rail_cursor(-1),
         KeyCode::Char(' ') => {
@@ -3422,6 +3534,26 @@ fn handle_settings_key(
         KeyCode::Char('4') => f.switch_tab(SettingsTab::Projects),
         KeyCode::Tab | KeyCode::Char(']') => f.switch_tab(f.tab.next()),
         KeyCode::BackTab | KeyCode::Char('[') => f.switch_tab(f.tab.prev()),
+        KeyCode::Up if f.tab == SettingsTab::Projects && key.modifiers.contains(KeyModifiers::SHIFT) => {
+            if f.move_selected_project(-1).unwrap_or(false) {
+                sync_fleet_projects_from_settings(state, f);
+            }
+        }
+        KeyCode::Down if f.tab == SettingsTab::Projects && key.modifiers.contains(KeyModifiers::SHIFT) => {
+            if f.move_selected_project(1).unwrap_or(false) {
+                sync_fleet_projects_from_settings(state, f);
+            }
+        }
+        KeyCode::Char('K') if f.tab == SettingsTab::Projects => {
+            if f.move_selected_project(-1).unwrap_or(false) {
+                sync_fleet_projects_from_settings(state, f);
+            }
+        }
+        KeyCode::Char('J') if f.tab == SettingsTab::Projects => {
+            if f.move_selected_project(1).unwrap_or(false) {
+                sync_fleet_projects_from_settings(state, f);
+            }
+        }
         KeyCode::Down | KeyCode::Char('j') => f.move_row(1),
         KeyCode::Up | KeyCode::Char('k') => f.move_row(-1),
         KeyCode::Char('t') if f.tab == SettingsTab::General => {
@@ -3462,15 +3594,9 @@ fn handle_settings_key(
                         .filter(|s| s.in_desk)
                         .map(|s| s.project.clone())
                         .collect();
-                    if f.delete_selected_project(&active_projects).is_ok() {
-                        state.fleet.projects = f
-                            .projects
-                            .iter()
-                            .map(|(n, d)| crate::model::ProjectInfo {
-                                name: n.clone(),
-                                dir: d.clone(),
-                            })
-                            .collect();
+                    if let Ok(removed) = f.delete_selected_project(&active_projects) {
+                        state.collapsed_projects.remove(&removed);
+                        sync_fleet_projects_from_settings(state, f);
                     }
                 } else {
                     f.confirm_delete_project = Some(name);
@@ -6978,5 +7104,160 @@ mod tests {
         handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), &mut st, &mut pool, &workers, None);
         handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
         assert_eq!(st.active_stream_id(), Some("billing/s5"));
+    }
+
+    #[test]
+    fn rail_x_on_project_header_opens_remove_project_modal_and_guards_active_streams() {
+        config::apply_in_memory(config::UserConfig::default());
+        let mut st = sample_state();
+        st.fleet.projects.push(ProjectInfo {
+            name: "empty-proj".into(),
+            dir: "/tmp/empty-proj".into(),
+        });
+        st.fleet
+            .projects
+            .sort_by(|a, b| config::compare_projects(&a.name, &b.name));
+        st.focus = FocusTarget::Rail;
+
+        let rows = st.fleet.rail_rows(&st.rail_filter, &st.collapsed_projects);
+        let acme_hdr = rows
+            .iter()
+            .position(|r| matches!(r, RailRow::ProjectHeader { name, .. } if name == "acme"))
+            .expect("acme project header present");
+        st.rail_cursor = acme_hdr;
+
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        // Pressing x on a ProjectHeader opens RemoveProject (NOT ClosePrompt for active Stage stream!).
+        handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(matches!(
+            &st.modal,
+            Some(ModalState::RemoveProject(f)) if f.selected().map(|(n, _)| n) == Some("acme")
+        ));
+
+        // Render blocked state cleanly; pressing Enter must NOT dispatch RemoveProject while acme has streams.
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| ui::modals::render(f, &mut st)).unwrap();
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        assert!(a_rx.try_recv().is_err(), "cannot remove project with streams");
+        assert!(matches!(st.modal, Some(ModalState::RemoveProject(_))));
+
+        // Cycle to empty-proj, render, and press Enter -> dispatches ActionCmd::RemoveProject.
+        loop {
+            let cur = match &st.modal {
+                Some(ModalState::RemoveProject(f)) => f.selected().map(|(n, _)| n.to_string()),
+                _ => None,
+            };
+            if cur.as_deref() == Some("empty-proj") {
+                break;
+            }
+            handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &workers);
+        }
+        term.draw(|f| ui::modals::render(f, &mut st)).unwrap();
+        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        match a_rx.try_recv().expect("RemoveProject dispatched") {
+            ActionCmd::RemoveProject { name } => assert_eq!(name, "empty-proj"),
+            other => panic!("expected RemoveProject, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reordering_projects_in_rail_and_settings_persists_order_and_updates_stream_numbers() {
+        let dir = std::env::temp_dir().join(format!("desk-proj-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let proj_path = dir.join("projects.json");
+        let runners_path = dir.join("runners.json");
+        std::fs::write(&cfg_path, "{\"project_colors\": {\"zeta\": \"mint\"}}\n").unwrap();
+        std::fs::write(
+            &proj_path,
+            "{\"acme\": \"/tmp/acme\", \"beta\": \"/tmp/beta\", \"zeta\": \"/tmp/zeta\"}\n",
+        )
+        .unwrap();
+        std::fs::write(&runners_path, "{\"zeta\": \"aoe\", \"acme\": \"tmux\"}\n").unwrap();
+
+        config::set_test_config_path(Some(cfg_path.clone()));
+        config::set_test_projects_path(Some(proj_path.clone()));
+        let _ = config::reload_from_disk();
+
+        let mut st = sample_state();
+        st.fleet.projects = vec![
+            ProjectInfo { name: "acme".into(), dir: "/tmp/acme".into() },
+            ProjectInfo { name: "beta".into(), dir: "/tmp/beta".into() },
+            ProjectInfo { name: "zeta".into(), dir: "/tmp/zeta".into() },
+        ];
+        let mut beta_s = make_stream("beta/api", "beta", "api", "claude", "idle", false);
+        beta_s.number = Some(10);
+        st.fleet.streams.insert(beta_s.id.clone(), beta_s);
+        st.focus = FocusTarget::Rail;
+
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        // Position Rail cursor on `beta` project header and press K (move up above `acme`).
+        let rows = st.fleet.rail_rows(&st.rail_filter, &st.collapsed_projects);
+        let beta_hdr = rows
+            .iter()
+            .position(|r| matches!(r, RailRow::ProjectHeader { name, .. } if name == "beta"))
+            .unwrap();
+        st.rail_cursor = beta_hdr;
+        handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT), &mut st, &mut pool, &workers, None);
+
+        // `beta` is now first in Rail, config.json persisted `project_order`, and `beta/api` became #1!
+        let next_rows = st.fleet.rail_rows(&st.rail_filter, &st.collapsed_projects);
+        let headers: Vec<&str> = next_rows
+            .iter()
+            .filter_map(|r| match r {
+                RailRow::ProjectHeader { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers[0], "beta");
+        assert!(matches!(
+            next_rows.get(st.rail_cursor),
+            Some(RailRow::ProjectHeader { name, .. }) if name == "beta"
+        ));
+        assert_eq!(st.fleet.streams.get("beta/api").and_then(|s| s.number), Some(1));
+        let disk_cfg = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk_cfg.project_order[0], "beta");
+
+        // In Settings -> Projects tab, move `zeta` up via Shift+Up and then delete `zeta` (0 streams) ->
+        // removes from projects.json, runners.json, project_colors, and project_order!
+        let mut form = SettingsForm::for_state(&st);
+        form.switch_tab(SettingsTab::Projects);
+        let zeta_row = form.projects.iter().position(|(n, _)| n == "zeta").unwrap();
+        form.row = zeta_row;
+        assert!(form.move_selected_project(-1).unwrap());
+        assert_eq!(form.selected_project().map(|(n, _)| n.as_str()), Some("zeta"));
+        let active_projects: Vec<String> = st
+            .fleet
+            .streams
+            .values()
+            .filter(|s| s.in_desk)
+            .map(|s| s.project.clone())
+            .collect();
+        assert_eq!(form.delete_selected_project(&active_projects).unwrap(), "zeta");
+        let runners_after: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&std::fs::read_to_string(&runners_path).unwrap()).unwrap();
+        assert!(!runners_after.contains_key("zeta"));
+        let cfg_after = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(!cfg_after.project_colors.contains_key("zeta"));
+        assert!(!cfg_after.project_order.iter().any(|p| p == "zeta"));
+
+        config::set_test_config_path(None);
+        config::set_test_projects_path(None);
+        config::apply_in_memory(config::UserConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

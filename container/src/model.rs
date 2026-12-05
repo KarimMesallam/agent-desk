@@ -464,6 +464,9 @@ impl Fleet {
         if !snap.projects.is_empty() {
             self.projects = snap.projects;
         }
+        self.projects
+            .sort_by(|a, b| crate::config::compare_projects(&a.name, &b.name));
+        self.sync_numbers_for_project_order();
         self.requests = snap
             .requests
             .into_iter()
@@ -632,6 +635,38 @@ impl Fleet {
         self.streams.values().find(|s| s.number == Some(num))
     }
 
+    /// Re-number in-desk streams to match `config::project_order()` when configured, preserving
+    /// relative order within each project.
+    pub fn sync_numbers_for_project_order(&mut self) {
+        if crate::config::project_order().is_empty() {
+            return;
+        }
+        let mut keys: Vec<(usize, String, usize, String)> = self
+            .streams
+            .values()
+            .filter(|s| s.in_desk)
+            .map(|s| {
+                (
+                    crate::config::project_rank(&s.project),
+                    s.project.clone(),
+                    s.number.unwrap_or(usize::MAX),
+                    s.id.clone(),
+                )
+            })
+            .collect();
+        keys.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        for (idx, (_, _, _, id)) in keys.into_iter().enumerate() {
+            if let Some(s) = self.streams.get_mut(&id) {
+                s.number = Some(idx + 1);
+            }
+        }
+    }
+
     pub fn ranked_streams(&self, filter: &str, active_only: bool, project_filter: Option<&str>) -> Vec<&StreamInfo> {
         let q = filter.trim().to_lowercase();
         let mut list: Vec<&StreamInfo> = self
@@ -718,7 +753,10 @@ impl Fleet {
             }
         }
 
-        for (proj_idx, (project, mut list)) in by_project.into_iter().enumerate() {
+        let mut ordered_projects: Vec<(String, Vec<&StreamInfo>)> = by_project.into_iter().collect();
+        ordered_projects.sort_by(|a, b| crate::config::compare_projects(&a.0, &b.0));
+
+        for (proj_idx, (project, mut list)) in ordered_projects.into_iter().enumerate() {
             if proj_idx > 0 {
                 rows.push(RailRow::Spacer);
             }
@@ -1325,6 +1363,14 @@ impl AppState {
             .rail_rows(&self.rail_filter, &self.collapsed_projects);
         if let Some(wanted) = target {
             if let Some(idx) = rows.iter().position(|r| r == wanted) {
+                self.rail_cursor = idx;
+                return;
+            }
+            if let RailRow::ProjectHeader { name, .. } = wanted
+                && let Some(idx) = rows
+                    .iter()
+                    .position(|r| matches!(r, RailRow::ProjectHeader { name: n, .. } if n == name))
+            {
                 self.rail_cursor = idx;
                 return;
             }

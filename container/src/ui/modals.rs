@@ -7,7 +7,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use crate::config;
 use crate::modals::{
     ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
-    PaletteState, RenameForm, ResumeChatForm, SettingsForm, SettingsTab, SwitchForm,
+    PaletteState, RemoveProjectForm, RenameForm, ResumeChatForm, SettingsForm, SettingsTab,
+    SwitchForm,
 };
 use crate::model::{
     AppState, ClickTarget, HitRegion, format_context_len, format_reset_countdown, short_model_name,
@@ -21,6 +22,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
         match modal {
             ModalState::NewStream(f) => render_new_stream(frame, area, state, f),
             ModalState::NewProject(f) => render_new_project(frame, area, state, f),
+            ModalState::RemoveProject(f) => render_remove_project(frame, area, state, f),
             ModalState::ResumeChat(f) => render_resume_chat(frame, area, state, f),
             ModalState::Rename(f) => render_rename(frame, area, f),
             ModalState::Close(c) => render_close(frame, area, c),
@@ -219,6 +221,68 @@ fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStr
             format!(" ✕ {err}"),
             Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
         )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_remove_project(frame: &mut Frame, area: Rect, state: &AppState, f: &RemoveProjectForm) {
+    let blocking = f.blocking_streams(state);
+    let rect = centered(area, 74, if blocking.is_empty() { 12 } else { 14 });
+    frame.render_widget(Clear, rect);
+    let block = modal_block("Remove Project from Desk");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let (name, dir) = f.selected().unwrap_or(("", ""));
+    let cycle_hint = if f.projects.len() > 1 {
+        "←/→ switch project"
+    } else {
+        ""
+    };
+    let mut lines = vec![
+        Line::from(""),
+        field_line("Project", name.to_string(), true, cycle_hint),
+        Line::from(vec![
+            Span::styled(" Folder:  ", Style::default().fg(theme::MUTED)),
+            Span::styled(dir.to_string(), Style::default().fg(theme::QUIET)),
+        ]),
+        Line::from(Span::styled(
+            " Only unregisters from Desk — files on disk are never deleted.",
+            Style::default().fg(theme::MUTED),
+        )),
+        Line::from(""),
+    ];
+
+    if !blocking.is_empty() {
+        let preview = if blocking.len() <= 4 {
+            blocking.join(", ")
+        } else {
+            format!("{}, +{} more", blocking[..4].join(", "), blocking.len() - 4)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                " ✕ Cannot remove '{name}' while it has {} stream(s): {preview}",
+                blocking.len()
+            ),
+            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            " Remove its streams first (x → d), then remove the project.  [Esc] Close",
+            Style::default().fg(theme::MUTED),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "  [Enter / d] ",
+                Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("Unregister '{name}' from Desk"),
+                Style::default().fg(theme::TEXT),
+            ),
+            Span::styled("   [Esc] Cancel", Style::default().fg(theme::MUTED)),
+        ]));
     }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -1902,8 +1966,8 @@ fn render_settings(
             SettingsTab::Interface => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · Esc close",
             SettingsTab::Harnesses if is_narrow => "1-4 tab · ↑↓ · ←→ · a add · d del",
             SettingsTab::Harnesses => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · a add · d del",
-            SettingsTab::Projects if is_narrow => "←→ color · Enter dir · a add · o cfg",
-            SettingsTab::Projects => "←→ cycle color · Enter edit folder · a add project · d remove · o open config",
+            SettingsTab::Projects if is_narrow => "←→ color · J/K order · Enter dir · d del",
+            SettingsTab::Projects => "←→ color · J/K or Shift+↑↓ reorder · Enter dir · a add · d remove · o cfg",
         };
         Line::from(Span::styled(
             format!(" {}", fit_head(&format!("{hint}{scroll_hint}"), w.saturating_sub(2))),
@@ -1930,7 +1994,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Alt+1..99 / Ctrl+Space 1..99", "Jump to stream #1..#99 (hold Alt & tap two digits, or Ctrl+Space + digits)"),
         ("r / A (in Rail/Wall)", "Restore stopped stream in background / Restore all stopped streams"),
         ("Alt+a / Ctrl+Space a", "Next stream needing you (shell request → question → finished)"),
-        ("Alt+b / Ctrl+Space s", "Focus Fleet Rail (↑↓ skim preview, Enter open, Esc back, P project)"),
+        ("Alt+b / Ctrl+Space s", "Focus Fleet Rail (↑↓ skim, J/K or Shift+↑↓ reorder project, x remove)"),
         ("Alt+\\ / Alt+-", "Split 2–3 live harnesses side-by-side / top-bottom"),
         ("Alt+h / Alt+l / Alt+q", "Move focus between splits / close active split slot"),
         ("Alt+z / Ctrl+Space z", "Zen Zoom full-screen on active harness"),

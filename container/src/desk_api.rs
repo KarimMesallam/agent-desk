@@ -75,7 +75,7 @@ pub fn read_local_projects() -> Vec<ProjectInfo> {
         .into_iter()
         .map(|(name, dir)| ProjectInfo { name, dir })
         .collect();
-    projects.sort_by(|a, b| a.name.cmp(&b.name));
+    projects.sort_by(|a, b| crate::config::compare_projects(&a.name, &b.name));
     projects
 }
 
@@ -249,7 +249,17 @@ fn read_local_snapshot_with_screens(
     };
 
     let mut ordered_keys: Vec<(&String, &RegistryEntry)> = reg_map.iter().collect();
-    ordered_keys.sort_by(|a, b| a.1.created.cmp(&b.1.created).then(a.0.cmp(b.0)));
+    if !crate::config::project_order().is_empty() {
+        ordered_keys.sort_by(|a, b| {
+            crate::config::project_rank(&a.1.project)
+                .cmp(&crate::config::project_rank(&b.1.project))
+                .then_with(|| a.1.project.cmp(&b.1.project))
+                .then_with(|| a.1.created.cmp(&b.1.created))
+                .then_with(|| a.0.cmp(b.0))
+        });
+    } else {
+        ordered_keys.sort_by(|a, b| a.1.created.cmp(&b.1.created).then(a.0.cmp(b.0)));
+    }
     let numbers: HashMap<&str, usize> = ordered_keys
         .iter()
         .enumerate()

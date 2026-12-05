@@ -25,6 +25,9 @@ pub enum ActionCmd {
         mkdir: bool,
         runner: String,
     },
+    RemoveProject {
+        name: String,
+    },
     RenameStream {
         old_id: String,
         new_name: String,
@@ -119,6 +122,7 @@ pub struct ActionOutcome {
     pub renamed: Option<(String, String)>,
     pub detach_session: Option<String>,
     pub removed_stream: Option<String>,
+    pub removed_project: Option<String>,
     pub finished_restores: Vec<String>,
     pub usage: Option<UsageState>,
     pub saved_chats: Option<Vec<SavedChat>>,
@@ -259,6 +263,17 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
             }
             match run_desk(bin, &args) {
                 Ok(_) => ok_outcome(format!("Registered project {name} ({dir}) — Alt+n to add a stream")),
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::RemoveProject { name } => {
+            match run_desk(bin, &["project".into(), name.clone(), "--remove".into()]) {
+                Ok(_) => ActionOutcome {
+                    ok: true,
+                    message: format!("Removed project {name} from Desk (files untouched)"),
+                    removed_project: Some(name),
+                    ..Default::default()
+                },
                 Err(e) => err_outcome(e),
             }
         }

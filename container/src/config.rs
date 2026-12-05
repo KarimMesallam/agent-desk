@@ -274,6 +274,8 @@ pub struct UserConfig {
     pub bidi: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_colors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_order: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harnesses: BTreeMap<String, HarnessConfig>,
     #[serde(default, skip_serializing_if = "SoundConfig::is_default")]
@@ -413,6 +415,13 @@ fn cleanup_for_save(cfg: &mut UserConfig) {
         .retain(|k, v| !k.trim().is_empty() && (!DEFAULT_AGENTS.contains(&k.as_str()) || !v.is_empty()));
     cfg.project_colors
         .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty() && v.trim() != "auto");
+    let mut seen_order = std::collections::HashSet::new();
+    cfg.project_order = cfg
+        .project_order
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_order.insert(s.clone()))
+        .collect();
 }
 
 /// Read the latest `config.json` from disk, apply a targeted mutation, write atomically, and
@@ -535,6 +544,19 @@ impl UserConfig {
     pub fn project_color_override(&self, project: &str) -> Option<Color> {
         let raw = self.project_colors.get(project)?.trim();
         parse_color(raw)
+    }
+
+    pub fn project_rank(&self, project: &str) -> usize {
+        self.project_order
+            .iter()
+            .position(|p| p == project)
+            .unwrap_or(usize::MAX)
+    }
+
+    pub fn compare_projects(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        self.project_rank(a)
+            .cmp(&self.project_rank(b))
+            .then_with(|| a.cmp(b))
     }
 
     pub fn harness_supports_worktree(&self, agent: &str) -> bool {
@@ -682,6 +704,91 @@ pub fn switchable_agents() -> Vec<String> {
 
 pub fn project_color_override(project: &str) -> Option<Color> {
     with_config(|c| c.project_color_override(project))
+}
+
+pub fn project_order() -> Vec<String> {
+    with_config(|c| c.project_order.clone())
+}
+
+pub fn project_rank(project: &str) -> usize {
+    with_config(|c| c.project_rank(project))
+}
+
+pub fn compare_projects(a: &str, b: &str) -> std::cmp::Ordering {
+    with_config(|c| c.compare_projects(a, b))
+}
+
+/// Move `name` up (`delta < 0`) or down (`delta > 0`) among `visible_projects`, persisting
+/// `project_order` in `config.json`. Returns `Ok(None)` if already at the boundary or not found.
+pub fn move_project_in_order(
+    visible_projects: &[String],
+    name: &str,
+    delta: isize,
+) -> Result<Option<UserConfig>, String> {
+    if delta == 0 || visible_projects.len() < 2 {
+        return Ok(None);
+    }
+    let cur = snapshot();
+    let mut preview: Vec<String> = Vec::with_capacity(visible_projects.len());
+    for p in visible_projects {
+        if !preview.iter().any(|x| x == p) {
+            preview.push(p.clone());
+        }
+    }
+    preview.sort_by(|a, b| cur.compare_projects(a, b));
+    let Some(pos) = preview.iter().position(|p| p == name) else {
+        return Ok(None);
+    };
+    let target = pos as isize + delta;
+    if target < 0 || target >= preview.len() as isize {
+        return Ok(None);
+    }
+
+    let mut moved = false;
+    let saved = mutate_and_save(|cfg| {
+        let mut visible: Vec<String> = Vec::with_capacity(visible_projects.len());
+        for p in visible_projects {
+            if !visible.iter().any(|x| x == p) {
+                visible.push(p.clone());
+            }
+        }
+        visible.sort_by(|a, b| cfg.compare_projects(a, b));
+        let Some(pos) = visible.iter().position(|p| p == name) else {
+            return Ok(());
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target >= visible.len() as isize {
+            return Ok(());
+        }
+        visible.swap(pos, target as usize);
+        let mut next_order = visible;
+        for existing in &cfg.project_order {
+            if !next_order.iter().any(|p| p == existing) {
+                next_order.push(existing.clone());
+            }
+        }
+        cfg.project_order = next_order;
+        moved = true;
+        Ok(())
+    })?;
+    Ok(if moved { Some(saved) } else { None })
+}
+
+/// Best-effort cleanup of a removed project's entry in `runners.json` (beside `projects.json`).
+pub fn remove_project_runner(name: &str) {
+    let Some(proj_path) = projects_target_file() else {
+        return;
+    };
+    let runners_path = proj_path.with_file_name("runners.json");
+    let Ok(raw) = std::fs::read_to_string(&runners_path) else {
+        return;
+    };
+    let Ok(mut map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) else {
+        return;
+    };
+    if map.remove(name).is_some() {
+        let _ = write_json_atomic(&runners_path, &map);
+    }
 }
 
 pub fn harness_supports_worktree(agent: &str) -> bool {

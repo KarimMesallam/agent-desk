@@ -3354,3 +3354,101 @@ class ContainerIntegration(unittest.TestCase):
             self.assertEqual(killed, [], "exited GPU session must not be killed when skipped offline")
             saved = desk.read_json(state / "streams.json")
             self.assertEqual(saved["webapp/aoe-s"].get("aoe"), "aoe-new-id-99")
+
+    def test_project_remove_unregisters_safely_and_cleans_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            alpha = root / "alpha"
+            beta = root / "beta"
+            state.mkdir()
+            alpha.mkdir()
+            beta.mkdir()
+            sentinel = alpha / "keep-me.txt"
+            sentinel.write_text("important")
+
+            desk.write_json(state / "projects.json", {"alpha": str(alpha), "beta": str(beta)})
+            desk.write_json(state / "runners.json", {"alpha": "aoe", "beta": "tmux"})
+            desk.write_json(
+                state / "config.json",
+                {
+                    "project_colors": {"alpha": "mint", "beta": "rose"},
+                    "project_order": ["beta", "alpha"],
+                },
+            )
+            desk.write_json(
+                state / "streams.json",
+                {
+                    "alpha/parked-one": {
+                        "id": "alpha/parked-one",
+                        "project": "alpha",
+                        "stream": "parked-one",
+                        "dir": str(alpha),
+                        "parked": True,
+                        "history": [desk.segment("claude", "11111111-1111-1111-1111-111111111111")],
+                    }
+                },
+            )
+
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False):
+                # Refuses missing name, conflicting args, unknown project, and projects with streams.
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertNotEqual(desk.main(["project", "--remove"]), 0)
+                    self.assertIn("usage:", err.getvalue())
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertNotEqual(desk.main(["project", "alpha", str(alpha), "--remove"]), 0)
+                    self.assertIn("cannot be combined", err.getvalue())
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertNotEqual(desk.main(["project", "ghost", "--remove"]), 0)
+                    self.assertIn("no project", err.getvalue())
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertNotEqual(desk.main(["project", "alpha", "--remove"]), 0)
+                    self.assertIn("still has streams", err.getvalue())
+                self.assertIn("alpha", desk.read_json(state / "projects.json"))
+
+                # Once alpha has no streams, --remove unregisters it and cleans runners + config, leaving disk untouched.
+                desk.write_json(state / "streams.json", {})
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(desk.main(["project", "alpha", "--remove"]), 0)
+                    self.assertIn("removed project alpha", out.getvalue())
+
+            self.assertEqual(desk.read_json(state / "projects.json"), {"beta": str(beta)})
+            self.assertEqual(desk.read_json(state / "runners.json"), {"beta": "tmux"})
+            cfg = desk.read_json(state / "config.json")
+            self.assertEqual(cfg.get("project_colors"), {"beta": "rose"})
+            self.assertEqual(cfg.get("project_order"), ["beta"])
+            self.assertTrue(sentinel.exists(), "files on disk must never be deleted")
+
+    def test_project_order_controls_project_listing_and_stream_numbers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            for p in ("alpha", "beta", "gamma"):
+                (root / p).mkdir()
+            desk.write_json(
+                state / "projects.json",
+                {p: str(root / p) for p in ("alpha", "beta", "gamma")},
+            )
+            registry = {
+                "alpha/first": {"project": "alpha", "stream": "first", "created": 10},
+                "gamma/second": {"project": "gamma", "stream": "second", "created": 20},
+                "beta/third": {"project": "beta", "stream": "third", "created": 30},
+                "gamma/fourth": {"project": "gamma", "stream": "fourth", "created": 40},
+            }
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False):
+                # Without project_order: creation time order.
+                self.assertEqual(
+                    desk.numbers(registry),
+                    {"alpha/first": 1, "gamma/second": 2, "beta/third": 3, "gamma/fourth": 4},
+                )
+                # With project_order ["gamma", "beta"]: gamma streams come first (in creation order), then beta, then alpha.
+                desk.write_json(state / "config.json", {"project_order": ["gamma", "beta"]})
+                self.assertEqual(
+                    desk.numbers(registry),
+                    {"gamma/second": 1, "gamma/fourth": 2, "beta/third": 3, "alpha/first": 4},
+                )
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(desk.main(["project"]), 0)
+                listed = [line.split()[0] for line in out.getvalue().strip().splitlines()]
+                self.assertEqual(listed, ["gamma", "beta", "alpha"])
