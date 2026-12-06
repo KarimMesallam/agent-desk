@@ -170,15 +170,22 @@ fn map_color(color: VteColor) -> Color {
     }
 }
 
+/// Snapshot of a CLI harness's bottom prompt box inside `alacritty_terminal::Term`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptBoxState {
+    pub has_draft: bool,
+    /// Number of inner lines inside the prompt box (`bot - top - 1`).
+    pub inner_lines: usize,
+    /// 0-based line index of the terminal cursor inside the prompt box, when inside it.
+    pub cursor_line_in_box: Option<usize>,
+    /// Fast FNV-1a hash of visible non-placeholder characters inside the prompt box.
+    pub content_hash: u64,
+}
+
 /// Inspect the live bottom prompt box of an embedded CLI harness (`claude`, `agy`, `codex`, etc.)
 /// inside `alacritty_terminal::Term` to detect unsent user input without false positives from dim
 /// placeholders or selection menus.
-///
-/// Returns:
-/// - `Some(true)`  -> recognized prompt box contains non-placeholder typed text (unsent draft)
-/// - `Some(false)` -> recognized prompt box is empty (or contains dim/gray placeholder text only)
-/// - `None`        -> no recognizable prompt box is visible (fall back to keystroke tracker)
-pub fn detect_prompt_draft<T: EventListener>(term: &Term<T>) -> Option<bool> {
+pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxState> {
     let screen_lines = term.screen_lines();
     let cols = term.columns();
     if screen_lines < 4 || cols < 16 {
@@ -197,8 +204,8 @@ pub fn detect_prompt_draft<T: EventListener>(term: &Term<T>) -> Option<bool> {
         rule_chars >= 16 && rule_chars * 2 >= cols.min(32)
     };
 
-    // Scan bottom half of the viewport for the prompt box's horizontal rules.
-    let search_start = screen_lines.saturating_sub(24);
+    // Scan bottom section of the viewport for the prompt box's horizontal rules (supports tall multiline drafts).
+    let search_start = screen_lines.saturating_sub(36);
     let rule_rows: Vec<usize> = (search_start..screen_lines)
         .filter(|&r| is_rule_row(r))
         .collect();
@@ -206,11 +213,11 @@ pub fn detect_prompt_draft<T: EventListener>(term: &Term<T>) -> Option<bool> {
         return None;
     }
 
-    // Check pairs from the bottom up (prompt box sits near the bottom with 1..=12 inner rows).
+    // Check pairs from the bottom up (prompt box sits near the bottom with 1..=28 inner rows).
     for pair in rule_rows.windows(2).rev() {
         let top = pair[0];
         let bot = pair[1];
-        if bot <= top + 1 || bot - top > 13 || screen_lines - bot > 10 {
+        if bot <= top + 1 || bot - top > 29 || screen_lines - bot > 10 {
             continue;
         }
         let first_row = &grid[Line((top + 1) as i32)];
@@ -239,6 +246,8 @@ pub fn detect_prompt_draft<T: EventListener>(term: &Term<T>) -> Option<bool> {
         }
 
         // Any non-whitespace, non-dim/non-placeholder cell inside the box is a real unsent draft.
+        let mut has_draft = false;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for row_idx in (top + 1)..bot {
             let r = &grid[Line(row_idx as i32)];
             let start_c = if row_idx == top + 1 { pcol + 1 } else { 0 };
@@ -254,14 +263,35 @@ pub fn detect_prompt_draft<T: EventListener>(term: &Term<T>) -> Option<bool> {
                     continue;
                 }
                 if !is_placeholder_cell(cell.flags, cell.fg) {
-                    return Some(true);
+                    has_draft = true;
+                    hash ^= (row_idx as u64).wrapping_mul(31) ^ (ch as u64);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
                 }
             }
         }
-        return Some(false);
+        let cursor_row = grid.cursor.point.line.0;
+        let cursor_line_in_box = if cursor_row >= (top + 1) as i32 && cursor_row < bot as i32 {
+            Some((cursor_row as usize) - (top + 1))
+        } else {
+            None
+        };
+        return Some(PromptBoxState {
+            has_draft,
+            inner_lines: bot - top - 1,
+            cursor_line_in_box,
+            content_hash: hash,
+        });
     }
 
     None
+}
+
+/// Returns:
+/// - `Some(true)`  -> recognized prompt box contains non-placeholder typed text (unsent draft)
+/// - `Some(false)` -> recognized prompt box is empty (or contains dim/gray placeholder text only)
+/// - `None`        -> no recognizable prompt box is visible (fall back to keystroke tracker)
+pub fn detect_prompt_draft<T: EventListener>(term: &Term<T>) -> Option<bool> {
+    inspect_prompt_box(term).map(|p| p.has_draft)
 }
 
 fn looks_like_numbered_choice(
@@ -382,5 +412,16 @@ mod tests {
         let menu = format!("\x1b[5;1H{rule}\r\n❯ 1. Yes\r\n  2. No\r\n{rule}");
         p.advance(&mut t5, menu.as_bytes());
         assert_eq!(detect_prompt_draft(&t5), None);
+
+        // 6) Multiline draft reports exact inner_lines and cursor_line_in_box
+        let mut t6 = Term::new(Config::default(), &SimpleDims(60, 14), VoidListener);
+        let multi = format!(
+            "\x1b[4;1H{rule}\r\n❯ line one\r\n  line two\r\n  line three\r\n{rule}\x1b[6;6H"
+        );
+        p.advance(&mut t6, multi.as_bytes());
+        let box_st = inspect_prompt_box(&t6).expect("multiline box detected");
+        assert!(box_st.has_draft);
+        assert_eq!(box_st.inner_lines, 3);
+        assert_eq!(box_st.cursor_line_in_box, Some(1));
     }
 }

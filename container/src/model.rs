@@ -962,6 +962,19 @@ pub struct HitRegion {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingPromptClear {
+    pub stream_id: String,
+    pub session_key: String,
+    pub started_at: Instant,
+    pub last_step_at: Instant,
+    pub fallback_steps: usize,
+    pub max_fallback_steps: usize,
+    pub moved_to_bottom: bool,
+    pub last_hash: Option<u64>,
+    pub stalled_steps: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct TextSelection {
     /// Inner pane rect that bounds this selection (never bleeds across panel borders).
     pub pane: Rect,
@@ -1110,6 +1123,10 @@ pub struct AppState {
     pub draft_streams: HashSet<String>,
     /// Keystroke/paste draft fallback for panes without a standard boxed prompt.
     pub typed_draft_streams: HashSet<String>,
+    /// Active non-blocking multiline prompt clear state (`Alt+c` / `Ctrl+Space c`).
+    pub pending_prompt_clear: Option<PendingPromptClear>,
+    /// One-shot trigger set by Command Palette `ClearPrompt` and flushed immediately with PTY access.
+    pub pending_clear_prompt_trigger: bool,
     /// Active agent-requested terminal banners shown above each stream's companion shell.
     pub active_shell_banners: HashMap<String, ShellRequest>,
     /// Optional per-stream cwd override requested via `desk shell --cwd`.
@@ -1192,6 +1209,8 @@ impl AppState {
             restoring_streams: HashSet::new(),
             draft_streams: HashSet::new(),
             typed_draft_streams: HashSet::new(),
+            pending_prompt_clear: None,
+            pending_clear_prompt_trigger: false,
             active_shell_banners: HashMap::new(),
             shell_cwd_overrides: HashMap::new(),
             pending_shell_stage: HashMap::new(),

@@ -1272,6 +1272,7 @@ pub enum PaletteAction {
     SplitHorizontal,
     ToggleGitDiff,
     ToggleShell,
+    ClearPrompt,
     ToggleSound,
     ToggleZen,
     NextUrgent,
@@ -1336,6 +1337,7 @@ impl PaletteState {
             ("Split top / bottom".into(), "Alt+- · 2 stacked live harnesses", PaletteAction::SplitHorizontal),
             ("Toggle Live Git Diff".into(), "Alt+d · status, diff, commits", PaletteAction::ToggleGitDiff),
             ("Toggle Companion Shell".into(), "Alt+t · shell in stream folder", PaletteAction::ToggleShell),
+            ("Clear prompt safely".into(), "Alt+c / Ctrl+Space c · clear multiline draft without exiting agent", PaletteAction::ClearPrompt),
             (
                 if state.sound_muted {
                     "Unmute notification bell".into()

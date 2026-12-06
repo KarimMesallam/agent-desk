@@ -128,6 +128,7 @@ desk ui
 | `Alt+z` | Zen zoom active harness |
 | `Alt+i` / `Alt+d` | Toggle Right Inspector / Live Git Diff |
 | `Alt+t` / `Ctrl+Space t` | Toggle Companion Shell (`Alt+y` pastes staged agent command) |
+| `Alt+c` / `Ctrl+Space c` | Clear current prompt safely (multiline-aware; never exits an empty agent) |
 | `Alt+u` / `Ctrl+Space u` | Harness Consumption & Limits modal |
 | `Alt+,` / `Ctrl+Space ,` | Settings modal (default harness, sound, BiDi, file opener, harnesses, project colors) |
 | `Alt+n` / `Alt+N` | New stream modal / New project modal |

@@ -271,6 +271,9 @@ fn main() -> io::Result<()> {
                     if need_draw {
                         dirty = true;
                     }
+                    if tick_pending_prompt_clear(&mut state, &pty_pool) {
+                        dirty = true;
+                    }
                 }
             }
             idx if idx == s_idx => {
@@ -316,6 +319,9 @@ fn main() -> io::Result<()> {
             idx if idx == t_idx => {
                 let _ = oper.recv(&anim_tick);
                 if flush_pending_shell_stage(&mut state, &pty_pool) {
+                    dirty = true;
+                }
+                if tick_pending_prompt_clear(&mut state, &pty_pool) {
                     dirty = true;
                 }
                 if let Some((prefix, since)) = state.leader_num_prefix
@@ -887,6 +893,186 @@ fn paste_active_shell_cmd(state: &mut AppState, pty_pool: &PtyPool) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PromptClearAction {
+    Done,
+    Send(Vec<u8>),
+    Stalled,
+}
+
+fn next_prompt_clear_action(
+    box_state: vt_render::PromptBoxState,
+    pending: &mut crate::model::PendingPromptClear,
+) -> PromptClearAction {
+    if !box_state.has_draft {
+        return PromptClearAction::Done;
+    }
+    if pending.fallback_steps >= pending.max_fallback_steps {
+        return PromptClearAction::Stalled;
+    }
+    if !pending.moved_to_bottom
+        && let Some(cur_line) = box_state.cursor_line_in_box
+    {
+        let last_line = box_state.inner_lines.saturating_sub(1);
+        if cur_line < last_line {
+            let down_count = last_line - cur_line;
+            let mut bytes = Vec::with_capacity(down_count * 3);
+            for _ in 0..down_count {
+                bytes.extend_from_slice(b"\x1b[B");
+            }
+            pending.moved_to_bottom = true;
+            pending.fallback_steps += 1;
+            pending.last_hash = None;
+            return PromptClearAction::Send(bytes);
+        }
+    }
+    pending.moved_to_bottom = true;
+    if pending.fallback_steps > 0 && pending.last_hash == Some(box_state.content_hash) {
+        pending.stalled_steps += 1;
+        if pending.stalled_steps >= 2 {
+            return PromptClearAction::Stalled;
+        }
+    } else {
+        pending.stalled_steps = 0;
+    }
+    pending.last_hash = Some(box_state.content_hash);
+    pending.fallback_steps += 1;
+    let mut bytes = Vec::with_capacity(3);
+    bytes.extend_from_slice(b"\x05\x15");
+    if box_state.inner_lines > 1 {
+        bytes.push(0x7f);
+    }
+    PromptClearAction::Send(bytes)
+}
+
+fn clear_active_prompt(state: &mut AppState, pty_pool: &PtyPool, from_palette: bool) {
+    state.pending_prompt_clear = None;
+    if !from_palette && state.focus == FocusTarget::CompanionShell {
+        if let Some(pty) = focused_pty(state, pty_pool) {
+            pty.write_bytes(b"\x05\x15");
+            state.toast = Some(Toast::info("Cleared shell line"));
+        }
+        return;
+    }
+    if !from_palette && !matches!(state.focus, FocusTarget::Stage(_)) {
+        return;
+    }
+    let Some(stream) = state.active_stream().cloned() else {
+        state.toast = Some(Toast::info("No active terminal to clear"));
+        return;
+    };
+    if !stream.is_open_live() {
+        state.toast = Some(Toast::info("No active terminal to clear"));
+        return;
+    }
+    if matches!(stream.normalized_label(), "Working" | "Needs you") {
+        state.toast = Some(Toast::info(
+            "Agent is busy or waiting on a dialog — use Esc or Ctrl+C directly",
+        ));
+        return;
+    }
+    let Some(session_key) = stream.session_target() else {
+        return;
+    };
+    let Some(pty) = pty_pool.get_existing(&session_key) else {
+        state.toast = Some(Toast::info("Terminal not attached yet"));
+        return;
+    };
+    let box_state = pty
+        .term
+        .lock()
+        .ok()
+        .and_then(|t| vt_render::inspect_prompt_box(&*t));
+    match box_state {
+        Some(b) if !b.has_draft => {
+            state.draft_streams.remove(&stream.id);
+            state.typed_draft_streams.remove(&stream.id);
+            state.toast = Some(Toast::info("Prompt is already empty"));
+        }
+        Some(b) => {
+            pty.write_bytes(b"\x03");
+            let now = Instant::now();
+            state.pending_prompt_clear = Some(crate::model::PendingPromptClear {
+                stream_id: stream.id.clone(),
+                session_key,
+                started_at: now,
+                last_step_at: now,
+                fallback_steps: 0,
+                max_fallback_steps: (b.inner_lines + 4).min(40),
+                moved_to_bottom: false,
+                last_hash: None,
+                stalled_steps: 0,
+            });
+            state.toast = Some(Toast::info("Clearing prompt…"));
+        }
+        None => {
+            if state.typed_draft_streams.contains(&stream.id) {
+                pty.write_bytes(b"\x03");
+                state.draft_streams.remove(&stream.id);
+                state.typed_draft_streams.remove(&stream.id);
+                state.toast = Some(Toast::info("Cleared prompt"));
+            } else {
+                state.toast = Some(Toast::info("No prompt draft detected"));
+            }
+        }
+    }
+}
+
+fn tick_pending_prompt_clear(state: &mut AppState, pty_pool: &PtyPool) -> bool {
+    let Some(mut pending) = state.pending_prompt_clear.take() else {
+        return false;
+    };
+    if pending.started_at.elapsed() > Duration::from_secs(4) {
+        return false;
+    }
+    let still_active = state.active_stream_id() == Some(pending.stream_id.as_str())
+        && state.fleet.streams.get(&pending.stream_id).is_some_and(|s| {
+            s.is_open_live() && !matches!(s.normalized_label(), "Working" | "Needs you")
+        });
+    if !still_active {
+        return false;
+    }
+    let Some(pty) = pty_pool.get_existing(&pending.session_key) else {
+        return false;
+    };
+    let box_state = pty
+        .term
+        .lock()
+        .ok()
+        .and_then(|t| vt_render::inspect_prompt_box(&*t));
+    let Some(b) = box_state else {
+        return false;
+    };
+    if !b.has_draft {
+        state.draft_streams.remove(&pending.stream_id);
+        state.typed_draft_streams.remove(&pending.stream_id);
+        state.toast = Some(Toast::info("Cleared prompt"));
+        return true;
+    }
+    if pending.last_step_at.elapsed() < Duration::from_millis(85) {
+        state.pending_prompt_clear = Some(pending);
+        return false;
+    }
+    match next_prompt_clear_action(b, &mut pending) {
+        PromptClearAction::Done => {
+            state.draft_streams.remove(&pending.stream_id);
+            state.typed_draft_streams.remove(&pending.stream_id);
+            state.toast = Some(Toast::info("Cleared prompt"));
+            true
+        }
+        PromptClearAction::Send(bytes) => {
+            pty.write_bytes(&bytes);
+            pending.last_step_at = Instant::now();
+            state.pending_prompt_clear = Some(pending);
+            false
+        }
+        PromptClearAction::Stalled => {
+            state.toast = Some(Toast::info("Could not clear prompt — try Ctrl+G"));
+            true
+        }
+    }
+}
+
 fn refresh_stream_draft(stream_id: &str, state: &mut AppState, pty_pool: &PtyPool) {
     let Some(stream) = state.fleet.streams.get(stream_id) else {
         state.draft_streams.remove(stream_id);
@@ -1271,12 +1457,18 @@ fn handle_key(
     workers: &Workers,
     areas: Option<&ShellAreas>,
 ) {
-    // Any keyboard action dismisses an existing drag-selection highlight cleanly.
+    // Any keyboard action dismisses an existing drag-selection highlight cleanly and cancels
+    // any in-flight automated prompt clear so we never fight the user's typing.
     state.selection = None;
+    state.pending_prompt_clear = None;
 
     // 0) Active modal consumes all keys
     if state.modal.is_some() {
         handle_modal_key(key, state, workers);
+        if state.pending_clear_prompt_trigger {
+            state.pending_clear_prompt_trigger = false;
+            clear_active_prompt(state, pty_pool, true);
+        }
         return;
     }
 
@@ -1320,6 +1512,7 @@ fn handle_key(
             KeyCode::Char('"') => state.add_split(WorkspaceMode::SplitHorizontal),
             KeyCode::Char('z') => state.toggle_zen(),
             KeyCode::Char('t') => toggle_shell(state),
+            KeyCode::Char('c') => clear_active_prompt(state, pty_pool, false),
             KeyCode::Char('n') => {
                 state.modal = Some(ModalState::NewStream(NewStreamForm::for_state(state, None)));
             }
@@ -1480,6 +1673,10 @@ fn handle_key(
             }
             KeyCode::Char('t') => {
                 toggle_shell(state);
+                return;
+            }
+            KeyCode::Char('c') => {
+                clear_active_prompt(state, pty_pool, false);
                 return;
             }
             KeyCode::Char('b') => {
@@ -2332,6 +2529,9 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
             }
         }
         PaletteAction::ToggleShell => toggle_shell(state),
+        PaletteAction::ClearPrompt => {
+            state.pending_clear_prompt_trigger = true;
+        }
         PaletteAction::ToggleSound => {
             state.sound_muted = !state.sound_muted;
             if state.sound_muted {
@@ -7276,5 +7476,119 @@ mod tests {
         config::set_test_projects_path(None);
         config::apply_in_memory(config::UserConfig::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_prompt_multiline_fallback_and_safety_guards() {
+        let now = Instant::now();
+        let mut pending = crate::model::PendingPromptClear {
+            stream_id: "acme/auth".into(),
+            session_key: "acme/auth".into(),
+            started_at: now,
+            last_step_at: now,
+            fallback_steps: 0,
+            max_fallback_steps: 10,
+            moved_to_bottom: false,
+            last_hash: None,
+            stalled_steps: 0,
+        };
+
+        // 1) Cursor on line 1 of a 4-line prompt moves down 2 lines to bottom first (without overshooting).
+        let a1 = next_prompt_clear_action(
+            vt_render::PromptBoxState {
+                has_draft: true,
+                inner_lines: 4,
+                cursor_line_in_box: Some(1),
+                content_hash: 111,
+            },
+            &mut pending,
+        );
+        assert_eq!(a1, PromptClearAction::Send(b"\x1b[B\x1b[B".to_vec()));
+
+        // 2) At bottom of multiline prompt (>1 line): sends Ctrl+E + Ctrl+U + Backspace.
+        let a2 = next_prompt_clear_action(
+            vt_render::PromptBoxState {
+                has_draft: true,
+                inner_lines: 4,
+                cursor_line_in_box: Some(3),
+                content_hash: 111,
+            },
+            &mut pending,
+        );
+        assert_eq!(a2, PromptClearAction::Send(b"\x05\x15\x7f".to_vec()));
+
+        // 3) Single remaining line sends Ctrl+E + Ctrl+U (no extra Backspace).
+        let a3 = next_prompt_clear_action(
+            vt_render::PromptBoxState {
+                has_draft: true,
+                inner_lines: 1,
+                cursor_line_in_box: Some(0),
+                content_hash: 222,
+            },
+            &mut pending,
+        );
+        assert_eq!(a3, PromptClearAction::Send(b"\x05\x15".to_vec()));
+
+        // 4) Once empty, completes immediately.
+        let a4 = next_prompt_clear_action(
+            vt_render::PromptBoxState {
+                has_draft: false,
+                inner_lines: 1,
+                cursor_line_in_box: Some(0),
+                content_hash: 0,
+            },
+            &mut pending,
+        );
+        assert_eq!(a4, PromptClearAction::Done);
+
+        // 5) If content hash stalls across consecutive steps, bails out cleanly without looping.
+        let mut stalled = crate::model::PendingPromptClear {
+            stream_id: "acme/auth".into(),
+            session_key: "acme/auth".into(),
+            started_at: now,
+            last_step_at: now,
+            fallback_steps: 0,
+            max_fallback_steps: 10,
+            moved_to_bottom: true,
+            last_hash: None,
+            stalled_steps: 0,
+        };
+        let stuck = vt_render::PromptBoxState {
+            has_draft: true,
+            inner_lines: 2,
+            cursor_line_in_box: Some(1),
+            content_hash: 999,
+        };
+        assert!(matches!(next_prompt_clear_action(stuck, &mut stalled), PromptClearAction::Send(_)));
+        assert!(matches!(next_prompt_clear_action(stuck, &mut stalled), PromptClearAction::Send(_)));
+        assert_eq!(next_prompt_clear_action(stuck, &mut stalled), PromptClearAction::Stalled);
+
+        // 6) Alt+c refuses while agent is Working or Needs you (never interrupts a run or menu).
+        let mut st = sample_state();
+        st.focus = FocusTarget::Stage(0);
+        let active_id = st.active_stream_id().expect("sample_state active stream").to_string();
+        st.fleet.streams.get_mut(&active_id).unwrap().state = "busy".into();
+        st.fleet.streams.get_mut(&active_id).unwrap().state_label = "Working".into();
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert!(st.pending_prompt_clear.is_none());
+        assert!(
+            st.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("busy or waiting")),
+            "expected safety toast, got {:?}",
+            st.toast
+        );
+
+        // 7) Alt+c while focused on Rail does nothing to the Stage stream.
+        st.toast = None;
+        st.focus = FocusTarget::Rail;
+        handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert!(st.toast.is_none());
+        assert!(st.pending_prompt_clear.is_none());
     }
 }

@@ -1989,7 +1989,7 @@ fn render_settings(
 }
 
 fn render_help(frame: &mut Frame, area: Rect) {
-    let rect = centered(area, 88, 31);
+    let rect = centered(area, 88, 32);
     frame.render_widget(Clear, rect);
     let block = modal_block("Desk Harness Container — Shortcuts (Esc or ? to close)");
     let inner = block.inner(rect);
@@ -2016,6 +2016,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Alt+u / Ctrl+Space u", "Harness Consumption & Limits (Claude, Gemini, Codex, local)"),
         ("Alt+, / Ctrl+Space ,", "Settings (default harness, sound, BiDi, file opener, colors)"),
         ("Alt+t / Ctrl+Space t", "Toggle per-stream Companion Shell (Alt+y pastes agent cmd)"),
+        ("Alt+c / Ctrl+Space c", "Clear prompt safely (multiline-aware; never exits empty agent)"),
         ("Alt+n / Alt+N", "New stream modal / New project modal (Ctrl+Space P)"),
         ("Alt+o / Ctrl+Space o", "Resume past chat (Claude, agy, Codex) into a Desk stream"),
         ("Alt+r / F2 / Ctrl+Space $", "Rename current stream live (zero agent restart)"),
