@@ -3290,6 +3290,166 @@ class ContainerIntegration(unittest.TestCase):
                     "busy",
                 )
 
+    def test_claude_idle_compaction_and_interrupt_without_mid_turn_flapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) Compaction + >100 KB of attachments + frame-link + informational/pr-link/
+            # queue-operation/local-command housekeeping appended AFTER turn_duration must
+            # expand past the 16 KB fast-path and read idle.
+            tr = root / "compacted.jsonl"
+            big_payload = "x" * 60_000
+            tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "assistant", "timestamp": "2026-12-05T10:00:00Z", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}}),
+                        json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": "2026-12-05T10:00:01Z"}),
+                        json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-05T11:00:00Z"}),
+                        json.dumps({"type": "user", "isCompactSummary": True, "timestamp": "2026-12-05T11:00:00Z", "message": {"content": "This session is being continued"}}),
+                        json.dumps({"type": "attachment", "timestamp": "2026-12-05T11:00:01Z", "attachment": {"type": "skill_listing", "data": big_payload}}),
+                        json.dumps({"type": "attachment", "timestamp": "2026-12-05T11:00:01Z", "attachment": {"type": "deferred_tools_delta", "data": big_payload}}),
+                        json.dumps({"type": "system", "subtype": "informational", "timestamp": "2026-12-05T11:00:02Z"}),
+                        json.dumps({"type": "frame-link", "timestamp": "2026-12-05T11:00:02Z"}),
+                        json.dumps({"type": "pr-link", "timestamp": "2026-12-05T11:00:03Z"}),
+                        json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-05T11:00:04Z"}),
+                        json.dumps({"type": "user", "isMeta": True, "timestamp": "2026-12-05T11:00:05Z", "message": {"role": "user", "content": "<local-command-caveat>...</local-command-caveat>"}}),
+                        json.dumps({"type": "user", "timestamp": "2026-12-05T11:00:05Z", "message": {"role": "user", "content": "<command-name>/model</command-name>"}}),
+                        json.dumps({"type": "user", "timestamp": "2026-12-05T11:00:05Z", "message": {"role": "user", "content": "<local-command-stdout>Set model</local-command-stdout>"}}),
+                        json.dumps({"type": "bridge-session"}),
+                    ]
+                )
+                + "\n"
+            )
+            with mock.patch.object(desk, "transcript_of", return_value=str(tr)):
+                self.assertEqual(desk._claude_effective_status("sid-compact", {"status": "busy"}), "idle")
+
+            # 2) Long active LLM/tool wait (`api-request` + trailing `frame-link` 24s ago) MUST
+            # stay busy rather than demoting on age.
+            tr_working = root / "working.jsonl"
+            tr_working.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:00Z", "message": {"content": "build the layout"}}),
+                        json.dumps({"type": "api-request", "timestamp": "2026-12-05T10:00:01Z"}),
+                        json.dumps({"type": "frame-link", "timestamp": "2026-12-05T10:00:02Z"}),
+                    ]
+                )
+                + "\n"
+            )
+            with (
+                mock.patch.object(desk, "transcript_of", return_value=str(tr_working)),
+                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:00:25Z")),
+            ):
+                self.assertEqual(desk._claude_effective_status("sid-work", {"status": "busy"}), "busy")
+
+            # 3) Cross-session message (`isMeta: true` user record after old turn_duration) starts
+            # a real turn and MUST stay busy (never walk past it to the old turn_duration).
+            tr_cross = root / "cross-session.jsonl"
+            tr_cross.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": "2026-12-05T10:00:01Z"}),
+                        json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-05T10:01:00Z"}),
+                        json.dumps({"type": "pr-link", "timestamp": "2026-12-05T10:01:01Z"}),
+                        json.dumps({"type": "user", "isMeta": True, "timestamp": "2026-12-05T10:01:02Z", "message": {"role": "user", "content": "Another Claude session sent a message:\n<agent-message>check this</agent-message>"}}),
+                    ]
+                )
+                + "\n"
+            )
+            with (
+                mock.patch.object(desk, "transcript_of", return_value=str(tr_cross)),
+                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:01:15Z")),
+            ):
+                self.assertEqual(desk._claude_effective_status("sid-cross", {"status": "busy"}), "busy")
+
+            # 4) Thinking block stamped with `stop_reason: "end_turn"` 12s before text/turn_duration
+            # MUST stay busy.
+            tr_thinking = root / "thinking-end-turn.jsonl"
+            tr_thinking.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:00Z", "message": {"content": "review this"}}),
+                        json.dumps({"type": "assistant", "timestamp": "2026-12-05T10:01:00Z", "message": {"stop_reason": "end_turn", "content": [{"type": "thinking", "thinking": "..."}]}}),
+                    ]
+                )
+                + "\n"
+            )
+            with (
+                mock.patch.object(desk, "transcript_of", return_value=str(tr_thinking)),
+                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:01:12Z")),
+            ):
+                self.assertEqual(desk._claude_effective_status("sid-think", {"status": "busy"}), "busy")
+
+            # 5) `stop_hook_summary` that injected a directive or hook error continues the turn
+            # and MUST stay busy; a clean `stop_hook_summary` with no errors/context reads idle.
+            for idx, extra in enumerate(
+                [
+                    {"hookErrors": ["directive: keep going"], "hookAdditionalContext": [], "preventedContinuation": False},
+                    {"hookErrors": [], "hookAdditionalContext": ["directive: second step"], "preventedContinuation": False},
+                    {"hookErrors": [], "hookAdditionalContext": [], "preventedContinuation": True},
+                ]
+            ):
+                tr_cont = root / f"stop-hook-cont-{idx}.jsonl"
+                tr_cont.write_text(
+                    json.dumps({"type": "system", "subtype": "stop_hook_summary", "timestamp": "2026-12-05T10:00:00Z", **extra})
+                    + "\n"
+                )
+                with (
+                    mock.patch.object(desk, "transcript_of", return_value=str(tr_cont)),
+                    mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:00:10Z")),
+                ):
+                    self.assertEqual(desk._claude_effective_status(f"sid-cont-{idx}", {"status": "busy"}), "busy")
+
+            tr_clean_stop = root / "stop-hook-clean.jsonl"
+            tr_clean_stop.write_text(
+                json.dumps(
+                    {
+                        "type": "system",
+                        "subtype": "stop_hook_summary",
+                        "timestamp": "2026-12-05T10:00:00Z",
+                        "hookErrors": [],
+                        "hookAdditionalContext": [],
+                        "preventedContinuation": False,
+                        "hasOutput": True,
+                    }
+                )
+                + "\n"
+            )
+            with (
+                mock.patch.object(desk, "transcript_of", return_value=str(tr_clean_stop)),
+                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:00:10Z")),
+            ):
+                self.assertEqual(desk._claude_effective_status("sid-clean-stop", {"status": "busy"}), "idle")
+
+            # 6) Esc-interrupted turn with a background shell: exact `[Request interrupted by user...]`
+            # >= 2s ago reads idle, while a user prompt merely quoting that text stays busy.
+            tr_esc = root / "esc-interrupted.jsonl"
+            tr_esc.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:00Z", "message": {"content": "run server"}}),
+                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:10Z", "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}}),
+                    ]
+                )
+                + "\n"
+            )
+            with (
+                mock.patch.object(desk, "transcript_of", return_value=str(tr_esc)),
+                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:00:15Z")),
+            ):
+                self.assertEqual(desk._claude_effective_status("sid-esc", {"status": "busy"}), "idle")
+
+            tr_quoted = root / "quoted-interrupt.jsonl"
+            tr_quoted.write_text(
+                json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:00Z", "message": {"role": "user", "content": "Why did I see [Request interrupted by user] earlier?"}})
+                + "\n"
+            )
+            with (
+                mock.patch.object(desk, "transcript_of", return_value=str(tr_quoted)),
+                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:00:15Z")),
+            ):
+                self.assertEqual(desk._claude_effective_status("sid-quote", {"status": "busy"}), "busy")
+
     def test_restore_does_not_kill_exited_pane_when_local_server_offline_and_persists_aoe_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3753,140 +3913,3 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertIn("updated git checkout", out.getvalue())
             self.assertTrue(any("pull" in c and "--ff-only" in c for c in seen_git_cmds))
             self.assertTrue(any(str(build_sh) in c for c in seen_git_cmds))
-
-    def test_claude_idle_compaction_and_interrupt_without_mid_turn_flapping(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state = root / "state"
-            state.mkdir()
-
-            # 1) Compaction + >100 KB of attachments + informational/pr-link/queue/local-command
-            # housekeeping appended AFTER turn_duration must still read idle.
-            tr = root / "compacted.jsonl"
-            big_payload = "x" * 60_000
-            tr.write_text(
-                "\n".join(
-                    [
-                        json.dumps({"type": "assistant", "timestamp": "2026-12-05T10:00:00Z", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}}),
-                        json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": "2026-12-05T10:00:01Z"}),
-                        json.dumps({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-05T11:00:00Z"}),
-                        json.dumps({"type": "user", "isCompactSummary": True, "timestamp": "2026-12-05T11:00:00Z", "message": {"content": "This session is being continued"}}),
-                        json.dumps({"type": "attachment", "timestamp": "2026-12-05T11:00:01Z", "attachment": {"type": "skill_listing", "data": big_payload}}),
-                        json.dumps({"type": "attachment", "timestamp": "2026-12-05T11:00:01Z", "attachment": {"type": "deferred_tools_delta", "data": big_payload}}),
-                        json.dumps({"type": "system", "subtype": "informational", "timestamp": "2026-12-05T11:00:02Z"}),
-                        json.dumps({"type": "pr-link", "timestamp": "2026-12-05T11:00:03Z"}),
-                        json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-12-05T11:00:04Z"}),
-                        json.dumps({"type": "user", "timestamp": "2026-12-05T11:00:05Z", "message": {"role": "user", "content": "<command-name>/model</command-name>"}}),
-                        json.dumps({"type": "user", "timestamp": "2026-12-05T11:00:05Z", "message": {"role": "user", "content": "<local-command-stdout>Set model</local-command-stdout>"}}),
-                        json.dumps({"type": "bridge-session"}),
-                    ]
-                )
-                + "\n"
-            )
-            with (
-                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
-                mock.patch.object(desk, "transcript_of", return_value=str(tr)),
-            ):
-                self.assertEqual(desk._claude_effective_status("sid-compact", {"status": "busy"}), "idle")
-
-            # 2) REGRESSION (mid-turn flapping on fullscreen Claude TUI):
-            # In Claude Code fullscreen TUI, the `─── / ❯ / ───` prompt box stays visible while
-            # working AND the spinner (`* Ruminating… (3m 5s · ↓ 11.3k tokens)`) omits
-            # `esc to interrupt`. A long LLM/tool wait (>3s since last api-request) MUST stay busy!
-            rule = "─" * 40
-            fullscreen_working = (
-                "* Ruminating… (3m 5s · ↓ 11.3k tokens · still thinking with xhigh effort)\n"
-                f"{rule} acme/build ─\n"
-                "❯ \n"
-                f"{rule}\n"
-                "  INSERT ◐ Opus 4.6 1M · xhigh · think\n"
-            )
-            tr_working = root / "working.jsonl"
-            tr_working.write_text(
-                "\n".join(
-                    [
-                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:00Z", "message": {"content": "build the layout"}}),
-                        json.dumps({"type": "api-request", "timestamp": "2026-12-05T10:00:01Z"}),
-                    ]
-                )
-                + "\n"
-            )
-            with (
-                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
-                mock.patch.object(desk, "transcript_of", return_value=str(tr_working)),
-                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:00:25Z")),
-            ):
-                entry = {
-                    "id": "acme/build",
-                    "project": "acme",
-                    "stream": "build",
-                    "dir": "/tmp/acme",
-                    "history": [{"agent": "claude", "conversation": "sid-work"}],
-                }
-                open_sess = {
-                    "acme/build": {
-                        "attached": True,
-                        "pane": "%11",
-                        "command": "claude",
-                        "screen": fullscreen_working,
-                    }
-                }
-                self.assertEqual(
-                    desk.state_of(entry, open_sess, {"sid-work": {"status": "busy"}}),
-                    ("busy", "yes"),
-                )
-
-            # 3) REGRESSION (thinking-block premature Done):
-            # Claude writes `assistant` thinking blocks stamped with `stop_reason: "end_turn"`
-            # 10+ seconds before writing the final `text` block and `turn_duration`. MUST stay busy!
-            tr_thinking = root / "thinking-end-turn.jsonl"
-            tr_thinking.write_text(
-                "\n".join(
-                    [
-                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:00Z", "message": {"content": "review this"}}),
-                        json.dumps({"type": "assistant", "timestamp": "2026-12-05T10:01:00Z", "message": {"stop_reason": "end_turn", "content": [{"type": "thinking", "thinking": "..."}]}}),
-                    ]
-                )
-                + "\n"
-            )
-            with (
-                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
-                mock.patch.object(desk, "transcript_of", return_value=str(tr_thinking)),
-                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:01:12Z")),
-            ):
-                self.assertEqual(
-                    desk._claude_effective_status("sid-think", {"status": "busy"}),
-                    "busy",
-                )
-
-            # 4) Esc-interrupted turn with a background shell: positive `[Request interrupted by user]`
-            # record >= 2s ago marks idle; a follow-up user prompt after it flips back to busy;
-            # a user merely quoting `[Request interrupted by user]` in a prompt stays busy.
-            tr_esc = root / "esc-interrupted.jsonl"
-            tr_esc.write_text(
-                "\n".join(
-                    [
-                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:00Z", "message": {"content": "run server"}}),
-                        json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:10Z", "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}}),
-                    ]
-                )
-                + "\n"
-            )
-            with (
-                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
-                mock.patch.object(desk, "transcript_of", return_value=str(tr_esc)),
-                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:00:15Z")),
-            ):
-                self.assertEqual(desk._claude_effective_status("sid-esc", {"status": "busy"}), "idle")
-
-            tr_quoted = root / "quoted-interrupt.jsonl"
-            tr_quoted.write_text(
-                json.dumps({"type": "user", "timestamp": "2026-12-05T10:00:00Z", "message": {"role": "user", "content": "Why did I see [Request interrupted by user] earlier?"}})
-                + "\n"
-            )
-            with (
-                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
-                mock.patch.object(desk, "transcript_of", return_value=str(tr_quoted)),
-                mock.patch.object(desk.time, "time", return_value=desk.epoch("2026-12-05T10:00:15Z")),
-            ):
-                self.assertEqual(desk._claude_effective_status("sid-quote", {"status": "busy"}), "busy")

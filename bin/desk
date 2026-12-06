@@ -72,7 +72,9 @@ AGY_WORKING = re.compile(
     r"|^\s*● \[\d{2}:\d{2}:\d{2}\] ",
     re.MULTILINE,
 )
-CLAUDE_HOUSEKEEPING_TYPES = frozenset({"attachment", "pr-link", "queue-operation"})
+CLAUDE_HOUSEKEEPING_TYPES = frozenset(
+    {"attachment", "frame-link", "pr-link", "queue-operation"}
+)
 CLAUDE_HOUSEKEEPING_SYSTEM_SUBTYPES = frozenset(
     {
         "informational",
@@ -848,7 +850,7 @@ def busy_on_screen(harness: str, screen: str) -> bool:
 
 
 def _is_claude_housekeeping_user(rec: dict) -> bool:
-    if rec.get("isCompactSummary") is True or rec.get("isMeta") is True:
+    if rec.get("isCompactSummary") is True:
         return True
     msg = rec.get("message")
     if isinstance(msg, dict):
@@ -886,29 +888,13 @@ def _is_claude_interrupted_user(rec: dict) -> bool:
     )
 
 
-def _claude_turn_finished(session_id: str | None) -> bool:
-    """True only on positive transcript proof that a Claude turn ended >= 2 s ago.
-
-    Walks back up to 1 MB skipping non-turn housekeeping (compaction boundaries, compact
-    summaries, attachments, pr-links, queue operations, informational notices, local slash
-    commands). Never guesses idle from screen text or intermediate assistant blocks, so
-    long thinking/tool steps cannot flap Working -> Idle mid-turn.
-    """
-    if not session_id:
-        return False
-    transcript = transcript_of(session_id)
-    if not transcript:
-        return False
-    try:
-        with open(transcript, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - 1024 * 1024))
-            tail = fh.read().decode(errors="replace")
-    except OSError:
-        return False
-    now = time.time()
-    for line in reversed(tail.splitlines()):
+def _scan_claude_tail(tail: str, *, drop_first: bool, now: float) -> bool | None:
+    """Return True/False once a non-housekeeping timestamped record is found, or None if all
+    records in `tail` were housekeeping/untimestamped (so caller may widen the read window)."""
+    lines = tail.splitlines()
+    if drop_first and lines:
+        lines = lines[1:]
+    for line in reversed(lines):
         if not line.startswith("{"):
             continue
         try:
@@ -931,13 +917,52 @@ def _claude_turn_finished(session_id: str | None) -> bool:
             age = now - epoch(ts)
         except ValueError:
             return False
-        if rec_type == "system" and rec.get("subtype") in (
-            "turn_duration",
-            "stop_hook_summary",
-        ):
-            return age >= 2.0
+        if rec_type == "system":
+            subtype = rec.get("subtype")
+            if subtype == "turn_duration":
+                return age >= 2.0
+            if (
+                subtype == "stop_hook_summary"
+                and not rec.get("hookErrors")
+                and not rec.get("hookAdditionalContext")
+                and not rec.get("preventedContinuation")
+            ):
+                return age >= 2.0
+            return False
         if rec_type == "user" and _is_claude_interrupted_user(rec):
             return age >= 2.0
+        return False
+    return None
+
+
+def _claude_turn_finished(session_id: str | None) -> bool:
+    """True only on positive transcript proof that a Claude turn ended >= 2 s ago.
+
+    Fast-paths the last 16 KB and expands up to 1 MB only when the tail contains only
+    non-turn housekeeping (compaction boundaries, compact summaries, attachments, frame-links,
+    pr-links, queue operations, informational notices, local slash commands). Never guesses
+    idle from screen text, intermediate assistant blocks, or continuing Stop hooks.
+    """
+    if not session_id:
+        return False
+    transcript = transcript_of(session_id)
+    if not transcript:
+        return False
+    now = time.time()
+    try:
+        with open(transcript, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            for window in (16 * 1024, 1024 * 1024):
+                start = max(0, size - window)
+                fh.seek(start)
+                tail = fh.read(size - start).decode(errors="replace")
+                verdict = _scan_claude_tail(tail, drop_first=start > 0, now=now)
+                if verdict is not None:
+                    return verdict
+                if start == 0:
+                    return False
+    except OSError:
         return False
     return False
 
@@ -984,10 +1009,7 @@ def state_of(
     waiting = seen.get("waitingFor")
     if waiting:
         return (f"needs you: {waiting}", attached)
-    return (
-        _claude_effective_status(conversation_of(entry), seen),
-        attached,
-    )
+    return (_claude_effective_status(conversation_of(entry), seen), attached)
 
 
 def follow_clears(

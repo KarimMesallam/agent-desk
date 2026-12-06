@@ -384,9 +384,6 @@ fn read_local_snapshot_with_screens(
 
 fn claude_spinner_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("esc to interrupt") || lower.contains("ctrl+c to interrupt") {
-        return true;
-    }
     if lower.contains("· done ") {
         return false;
     }
@@ -407,7 +404,7 @@ fn claude_spinner_line(line: &str) -> bool {
     if !verb_start.is_ascii_uppercase() {
         return false;
     }
-    let Some(paren_idx) = rest.find(" (") else {
+    let Some(paren_idx) = rest.rfind(" (") else {
         return false;
     };
     let before_paren = &rest[..paren_idx];
@@ -415,6 +412,7 @@ fn claude_spinner_line(line: &str) -> bool {
         return false;
     }
     let inside = &rest[paren_idx + 2..];
+    let inside_lower = inside.to_ascii_lowercase();
     let starts_with_elapsed = {
         let digits: usize = inside.bytes().take_while(|b| b.is_ascii_digit()).count();
         digits > 0
@@ -425,8 +423,23 @@ fn claude_spinner_line(line: &str) -> bool {
     };
     starts_with_elapsed
         || inside.contains("↓ ")
-        || inside.to_ascii_lowercase().contains("tokens")
-        || inside.to_ascii_lowercase().contains("thinking")
+        || inside_lower.contains("tokens")
+        || inside_lower.contains("thinking")
+        || inside_lower.contains("esc to interrupt")
+        || inside_lower.contains("ctrl+c to interrupt")
+}
+
+fn claude_interrupt_footer_line(line: &str) -> bool {
+    let trimmed = line.trim().to_ascii_lowercase();
+    let stripped = trimmed
+        .strip_prefix("· ")
+        .or_else(|| trimmed.strip_prefix('('))
+        .unwrap_or(&trimmed)
+        .trim_end_matches(')');
+    stripped == "esc to interrupt"
+        || stripped == "ctrl+c to interrupt"
+        || stripped.starts_with("esc to interrupt ·")
+        || stripped.starts_with("ctrl+c to interrupt ·")
 }
 
 fn screen_looks_busy(agent: &str, screen: &str) -> bool {
@@ -439,7 +452,8 @@ fn screen_looks_busy(agent: &str, screen: &str) -> bool {
                 .rev()
                 .take(20)
                 .collect();
-            tail.into_iter().any(claude_spinner_line)
+            tail.iter().copied().any(claude_spinner_line)
+                || tail.iter().take(6).copied().any(claude_interrupt_footer_line)
         }
         "agy" => {
             if screen.contains("esc to cancel") {
@@ -864,6 +878,9 @@ mod tests {
     #[test]
     fn screen_looks_busy_detects_claude_and_custom_claude_like_interrupt_hint() {
         let busy_classic = "✽ Thinking… (4s · esc to interrupt)\n────────────────────\n❯ \n";
+        let busy_footer_hint = "────────────────────\n❯ \n────────────────────\n  · esc to interrupt · ctrl+t to hide tasks\n";
+        let busy_verb_with_parens =
+            "✽ Updating tests (unit)… (12s · ↓ 1k tokens)\n────────────────────\n❯ \n";
         let busy_fullscreen_thinking =
             "* Ruminating… (3m 5s · ↓ 11.3k tokens · still thinking with xhigh effort)\n\
              ──────────────────────────────── acme/build ─\n\
@@ -895,14 +912,23 @@ mod tests {
             "● Task still running in background\n────────────────────\n❯ \n  1 shell\n";
         let idle_markdown_bullet =
             "* Summary… (see appendix for notes)\n────────────────────\n❯ \n";
+        let idle_quoting_interrupt =
+            "● Updated matcher so \"esc to interrupt\" in a diff does not mark idle panes busy.\n\
+             +    assert!(line.contains(\"ctrl+c to interrupt\"));\n\
+             ──────────────────────────────── acme/build ─\n\
+             ❯ \n\
+             ──────────────────────────────────────────────────\n";
 
         assert!(screen_looks_busy("claude", busy_classic));
+        assert!(screen_looks_busy("claude", busy_footer_hint));
+        assert!(screen_looks_busy("claude", busy_verb_with_parens));
         assert!(screen_looks_busy("claude", busy_fullscreen_thinking));
         assert!(screen_looks_busy("claude", busy_fullscreen_tool));
         assert!(screen_looks_busy("claude", busy_fullscreen_subagents));
         assert!(!screen_looks_busy("claude", idle_done));
         assert!(!screen_looks_busy("claude", idle_bg_shell));
         assert!(!screen_looks_busy("claude", idle_markdown_bullet));
+        assert!(!screen_looks_busy("claude", idle_quoting_interrupt));
 
         let mut cfg = crate::config::UserConfig::default();
         cfg.harnesses.insert(
