@@ -945,53 +945,101 @@ fn next_prompt_clear_action(
     PromptClearAction::Send(bytes)
 }
 
-fn clear_active_prompt(state: &mut AppState, pty_pool: &PtyPool, from_palette: bool) {
-    state.pending_prompt_clear = None;
-    if !from_palette && state.focus == FocusTarget::CompanionShell {
-        if let Some(pty) = focused_pty(state, pty_pool) {
-            pty.write_bytes(b"\x05\x15");
-            state.toast = Some(Toast::info("Cleared shell line"));
+fn clear_prompt_outcome(
+    state: &mut AppState,
+    from_palette: bool,
+    shell_alt_screen: Option<bool>,
+    prompt_box: Option<vt_render::PromptBoxState>,
+    has_attached_pty: bool,
+) -> Option<(&'static str, Vec<u8>)> {
+    if state.mode == WorkspaceMode::Wall {
+        state.pending_prompt_clear = None;
+        if from_palette {
+            state.toast = Some(Toast::info("Open a stream first to clear its prompt"));
         }
-        return;
+        return None;
     }
-    if !from_palette && !matches!(state.focus, FocusTarget::Stage(_)) {
-        return;
+    if state.focus == FocusTarget::CompanionShell {
+        state.pending_prompt_clear = None;
+        match shell_alt_screen {
+            None => {
+                state.toast = Some(Toast::info("Companion shell not attached yet"));
+                return None;
+            }
+            Some(true) => {
+                state.toast = Some(Toast::info(
+                    "Fullscreen app open in shell — not clearing",
+                ));
+                return None;
+            }
+            Some(false) => {
+                let key = state.active_shell_key();
+                state.pending_shell_stage.remove(&key);
+                state.toast = Some(Toast::info("Cleared shell line"));
+                return Some(("shell", b"\x05\x15".to_vec()));
+            }
+        }
+    }
+    if !matches!(state.focus, FocusTarget::Stage(_)) {
+        state.pending_prompt_clear = None;
+        if from_palette {
+            state.toast = Some(Toast::info("Focus a terminal pane to clear its prompt"));
+        }
+        return None;
     }
     let Some(stream) = state.active_stream().cloned() else {
+        state.pending_prompt_clear = None;
         state.toast = Some(Toast::info("No active terminal to clear"));
-        return;
+        return None;
     };
     if !stream.is_open_live() {
+        state.pending_prompt_clear = None;
         state.toast = Some(Toast::info("No active terminal to clear"));
-        return;
+        return None;
     }
     if matches!(stream.normalized_label(), "Working" | "Needs you") {
+        state.pending_prompt_clear = None;
         state.toast = Some(Toast::info(
             "Agent is busy or waiting on a dialog — use Esc or Ctrl+C directly",
         ));
-        return;
+        return None;
     }
     let Some(session_key) = stream.session_target() else {
-        return;
+        state.pending_prompt_clear = None;
+        return None;
     };
-    let Some(pty) = pty_pool.get_existing(&session_key) else {
+    if !has_attached_pty {
+        state.pending_prompt_clear = None;
         state.toast = Some(Toast::info("Terminal not attached yet"));
-        return;
-    };
-    let box_state = pty
-        .term
-        .lock()
-        .ok()
-        .and_then(|t| vt_render::inspect_prompt_box(&*t));
-    match box_state {
+        return None;
+    }
+    // Debounce double-taps / auto-repeat so a second Ctrl+C can never land on an already-cleared prompt.
+    if state
+        .pending_prompt_clear
+        .as_ref()
+        .is_some_and(|p| p.stream_id == stream.id)
+    {
+        return None;
+    }
+    if state
+        .last_prompt_clear_at
+        .as_ref()
+        .is_some_and(|(id, t)| id == &stream.id && t.elapsed() < Duration::from_millis(1200))
+    {
+        return None;
+    }
+    state.pending_prompt_clear = None;
+
+    match prompt_box {
         Some(b) if !b.has_draft => {
             state.draft_streams.remove(&stream.id);
             state.typed_draft_streams.remove(&stream.id);
             state.toast = Some(Toast::info("Prompt is already empty"));
+            None
         }
         Some(b) => {
-            pty.write_bytes(b"\x03");
             let now = Instant::now();
+            state.last_prompt_clear_at = Some((stream.id.clone(), now));
             state.pending_prompt_clear = Some(crate::model::PendingPromptClear {
                 stream_id: stream.id.clone(),
                 session_key,
@@ -1004,73 +1052,149 @@ fn clear_active_prompt(state: &mut AppState, pty_pool: &PtyPool, from_palette: b
                 stalled_steps: 0,
             });
             state.toast = Some(Toast::info("Clearing prompt…"));
+            Some(("stage", b"\x03".to_vec()))
         }
         None => {
-            if state.typed_draft_streams.contains(&stream.id) {
-                pty.write_bytes(b"\x03");
-                state.draft_streams.remove(&stream.id);
-                state.typed_draft_streams.remove(&stream.id);
-                state.toast = Some(Toast::info("Cleared prompt"));
-            } else {
-                state.toast = Some(Toast::info("No prompt draft detected"));
-            }
+            // Never send a blind Ctrl+C when the prompt box isn't positively recognized
+            // (protects non-ruled harnesses like opencode and numbered choice menus).
+            state.toast = Some(Toast::info("Prompt box not detected — clear manually"));
+            None
         }
     }
 }
 
-fn tick_pending_prompt_clear(state: &mut AppState, pty_pool: &PtyPool) -> bool {
+fn clear_active_prompt(state: &mut AppState, pty_pool: &PtyPool, from_palette: bool) {
+    let shell_pty = if state.focus == FocusTarget::CompanionShell {
+        focused_pty(state, pty_pool)
+    } else {
+        None
+    };
+    let shell_alt_screen = shell_pty
+        .as_ref()
+        .map(|p| p.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN));
+
+    let stage_pty = if matches!(state.focus, FocusTarget::Stage(_)) {
+        state
+            .active_stream()
+            .and_then(|s| s.session_target())
+            .and_then(|sess| pty_pool.get_existing(&sess))
+    } else {
+        None
+    };
+    let prompt_box = stage_pty.as_ref().and_then(|pty| {
+        pty.term
+            .lock()
+            .ok()
+            .and_then(|t| vt_render::inspect_prompt_box(&*t))
+    });
+
+    if let Some((target, bytes)) = clear_prompt_outcome(
+        state,
+        from_palette,
+        shell_alt_screen,
+        prompt_box,
+        stage_pty.is_some(),
+    ) {
+        match target {
+            "shell" => {
+                if let Some(pty) = shell_pty {
+                    pty.write_bytes(&bytes);
+                }
+            }
+            "stage" => {
+                if let Some(pty) = stage_pty {
+                    pty.write_bytes(&bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dismiss_clearing_toast(state: &mut AppState) {
+    if state
+        .toast
+        .as_ref()
+        .is_some_and(|t| t.text == "Clearing prompt…")
+    {
+        state.toast = None;
+    }
+}
+
+fn tick_pending_prompt_clear_with_box(
+    state: &mut AppState,
+    box_state: Option<vt_render::PromptBoxState>,
+) -> (bool, Option<Vec<u8>>) {
     let Some(mut pending) = state.pending_prompt_clear.take() else {
-        return false;
+        return (false, None);
     };
     if pending.started_at.elapsed() > Duration::from_secs(4) {
-        return false;
+        dismiss_clearing_toast(state);
+        return (true, None);
     }
-    let still_active = state.active_stream_id() == Some(pending.stream_id.as_str())
+    let still_active = state.mode != WorkspaceMode::Wall
+        && matches!(state.focus, FocusTarget::Stage(_))
+        && state.active_stream_id() == Some(pending.stream_id.as_str())
         && state.fleet.streams.get(&pending.stream_id).is_some_and(|s| {
             s.is_open_live() && !matches!(s.normalized_label(), "Working" | "Needs you")
         });
     if !still_active {
-        return false;
+        dismiss_clearing_toast(state);
+        return (true, None);
     }
-    let Some(pty) = pty_pool.get_existing(&pending.session_key) else {
-        return false;
-    };
-    let box_state = pty
-        .term
-        .lock()
-        .ok()
-        .and_then(|t| vt_render::inspect_prompt_box(&*t));
     let Some(b) = box_state else {
-        return false;
+        dismiss_clearing_toast(state);
+        return (true, None);
     };
     if !b.has_draft {
         state.draft_streams.remove(&pending.stream_id);
         state.typed_draft_streams.remove(&pending.stream_id);
         state.toast = Some(Toast::info("Cleared prompt"));
-        return true;
+        return (true, None);
     }
     if pending.last_step_at.elapsed() < Duration::from_millis(85) {
         state.pending_prompt_clear = Some(pending);
-        return false;
+        return (false, None);
     }
     match next_prompt_clear_action(b, &mut pending) {
         PromptClearAction::Done => {
             state.draft_streams.remove(&pending.stream_id);
             state.typed_draft_streams.remove(&pending.stream_id);
             state.toast = Some(Toast::info("Cleared prompt"));
-            true
+            (true, None)
         }
         PromptClearAction::Send(bytes) => {
-            pty.write_bytes(&bytes);
             pending.last_step_at = Instant::now();
             state.pending_prompt_clear = Some(pending);
-            false
+            (false, Some(bytes))
         }
         PromptClearAction::Stalled => {
-            state.toast = Some(Toast::info("Could not clear prompt — try Ctrl+G"));
-            true
+            state.toast = Some(Toast::info("Could not clear prompt automatically"));
+            (true, None)
         }
     }
+}
+
+fn tick_pending_prompt_clear(state: &mut AppState, pty_pool: &PtyPool) -> bool {
+    let Some(session_key) = state
+        .pending_prompt_clear
+        .as_ref()
+        .map(|p| p.session_key.clone())
+    else {
+        return false;
+    };
+    let pty = pty_pool.get_existing(&session_key);
+    let box_state = pty.as_ref().and_then(|p| {
+        p.term
+            .lock()
+            .ok()
+            .and_then(|t| vt_render::inspect_prompt_box(&*t))
+    });
+    let (dirty, send_bytes) = tick_pending_prompt_clear_with_box(state, box_state);
+    if let (Some(bytes), Some(p)) = (send_bytes, pty) {
+        p.write_bytes(&bytes);
+    }
+    dirty
 }
 
 fn refresh_stream_draft(stream_id: &str, state: &mut AppState, pty_pool: &PtyPool) {
@@ -1140,6 +1264,9 @@ fn handle_input(
         }
         CEvent::Paste(text) => {
             state.terminal_focused = true;
+            if state.pending_prompt_clear.take().is_some() {
+                dismiss_clearing_toast(state);
+            }
             if let Some(modal) = &mut state.modal {
                 paste_into_modal(modal, text.trim());
                 return;
@@ -1458,9 +1585,15 @@ fn handle_key(
     areas: Option<&ShellAreas>,
 ) {
     // Any keyboard action dismisses an existing drag-selection highlight cleanly and cancels
-    // any in-flight automated prompt clear so we never fight the user's typing.
+    // any in-flight automated prompt clear (except a repeat Alt+c / leader c, which debounces).
     state.selection = None;
-    state.pending_prompt_clear = None;
+    let is_repeat_clear = (key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::ALT)
+        && !key.modifiers.contains(KeyModifiers::CONTROL))
+        || (state.leader_since.is_some() && key.code == KeyCode::Char('c'));
+    if !is_repeat_clear && state.pending_prompt_clear.take().is_some() {
+        dismiss_clearing_toast(state);
+    }
 
     // 0) Active modal consumes all keys
     if state.modal.is_some() {
@@ -7590,5 +7723,86 @@ mod tests {
         handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
         assert!(st.toast.is_none());
         assert!(st.pending_prompt_clear.is_none());
+
+        // 8) Verify exact byte output & safety invariants via clear_prompt_outcome + tick_pending_prompt_clear_with_box.
+        let mut st2 = sample_state();
+        let active2 = st2.active_stream_id().unwrap().to_string();
+        st2.fleet.streams.get_mut(&active2).unwrap().state = "idle".into();
+        st2.fleet.streams.get_mut(&active2).unwrap().state_label = "Idle".into();
+        st2.focus = FocusTarget::Stage(0);
+
+        // 8a) Empty recognized prompt box -> sends 0 bytes!
+        let empty_box = vt_render::PromptBoxState {
+            has_draft: false,
+            inner_lines: 1,
+            cursor_line_in_box: Some(0),
+            content_hash: 0,
+        };
+        assert_eq!(clear_prompt_outcome(&mut st2, false, None, Some(empty_box), true), None);
+        assert!(st2.toast.as_ref().is_some_and(|t| t.text.contains("already empty")));
+
+        // 8b) Unrecognized prompt box (None), EVEN when typed_draft_streams is set -> sends 0 bytes (never blind Ctrl+C!).
+        st2.typed_draft_streams.insert(active2.clone());
+        assert_eq!(clear_prompt_outcome(&mut st2, false, None, None, true), None);
+        assert!(st2.toast.as_ref().is_some_and(|t| t.text.contains("not detected")));
+
+        // 8c) Recognized non-empty draft -> sends single Ctrl+C (0x03) and arms pending clear;
+        // rapid second Alt+c within cooldown sends 0 bytes (no double-tap exit!).
+        let draft_box = vt_render::PromptBoxState {
+            has_draft: true,
+            inner_lines: 3,
+            cursor_line_in_box: Some(1),
+            content_hash: 4242,
+        };
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true),
+            Some(("stage", b"\x03".to_vec()))
+        );
+        assert!(st2.pending_prompt_clear.is_some());
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true),
+            None,
+            "repeat Alt+c while clearing must never send a second Ctrl+C"
+        );
+
+        // 8d) Tick sees empty box immediately -> finishes & removes draft markers.
+        let (dirty, bytes) = tick_pending_prompt_clear_with_box(&mut st2, Some(empty_box));
+        assert!(dirty);
+        assert_eq!(bytes, None);
+        assert!(st2.pending_prompt_clear.is_none());
+        assert!(!st2.typed_draft_streams.contains(&active2));
+        // Even right after completion, debounce prevents accidental repeat Ctrl+C within 1.2s.
+        assert_eq!(clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true), None);
+
+        // 8e) Tick handles vanished prompt box cleanly (clears "Clearing prompt…" toast).
+        st2.last_prompt_clear_at = None;
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true),
+            Some(("stage", b"\x03".to_vec()))
+        );
+        let (dirty_vanish, bytes_vanish) = tick_pending_prompt_clear_with_box(&mut st2, None);
+        assert!(dirty_vanish);
+        assert_eq!(bytes_vanish, None);
+        assert!(st2.toast.is_none());
+
+        // 8f) Wall mode refuses Alt+c (never touches hidden active-slot stream).
+        st2.last_prompt_clear_at = None;
+        st2.mode = WorkspaceMode::Wall;
+        assert_eq!(clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true), None);
+        assert_eq!(clear_prompt_outcome(&mut st2, true, None, Some(draft_box), true), None);
+        assert!(st2.toast.as_ref().is_some_and(|t| t.text.contains("Open a stream first")));
+
+        // 8g) Companion Shell: alt-screen app (vim/nano) refused; normal shell drops pending_shell_stage and sends Ctrl+E+Ctrl+U.
+        st2.mode = WorkspaceMode::Focus;
+        st2.focus = FocusTarget::CompanionShell;
+        let shell_key = st2.active_shell_key();
+        st2.pending_shell_stage.insert(shell_key.clone(), ("sudo ls".into(), Instant::now()));
+        assert_eq!(clear_prompt_outcome(&mut st2, false, Some(true), None, false), None);
+        assert!(st2.pending_shell_stage.contains_key(&shell_key), "alt-screen refusal keeps state");
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, true, Some(false), None, false),
+            Some(("shell", b"\x05\x15".to_vec()))
+        );
+        assert!(!st2.pending_shell_stage.contains_key(&shell_key));
     }
 }

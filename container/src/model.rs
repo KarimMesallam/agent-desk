@@ -1125,6 +1125,8 @@ pub struct AppState {
     pub typed_draft_streams: HashSet<String>,
     /// Active non-blocking multiline prompt clear state (`Alt+c` / `Ctrl+Space c`).
     pub pending_prompt_clear: Option<PendingPromptClear>,
+    /// Debounce timestamp of last `\x03` sent by safe prompt clear (prevents double-tap/repeat exits).
+    pub last_prompt_clear_at: Option<(String, Instant)>,
     /// One-shot trigger set by Command Palette `ClearPrompt` and flushed immediately with PTY access.
     pub pending_clear_prompt_trigger: bool,
     /// Active agent-requested terminal banners shown above each stream's companion shell.
@@ -1210,6 +1212,7 @@ impl AppState {
             draft_streams: HashSet::new(),
             typed_draft_streams: HashSet::new(),
             pending_prompt_clear: None,
+            last_prompt_clear_at: None,
             pending_clear_prompt_trigger: false,
             active_shell_banners: HashMap::new(),
             shell_cwd_overrides: HashMap::new(),
