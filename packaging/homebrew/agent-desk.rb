@@ -7,20 +7,20 @@ class AgentDesk < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/KarimMesallam/agent-desk/releases/download/v#{version}/agent-desk-aarch64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_MACOS_ARM64_SHA256"
+      sha256 "b16788f819e1d78f51576b92e7fc38773256b8d634653c6f4811cf08103862c2"
     else
       url "https://github.com/KarimMesallam/agent-desk/releases/download/v#{version}/agent-desk-x86_64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_MACOS_X86_64_SHA256"
+      sha256 "b97a97c384f6a5c53913595dca8356052ceda7f6549e96947cbd5a3b18c20bd1"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/KarimMesallam/agent-desk/releases/download/v#{version}/agent-desk-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_ARM64_SHA256"
+      sha256 "d3eebd942ce6fa71fdf5f43925ff965299fdd8fee28ab6d7e9a0ee015141756a"
     else
       url "https://github.com/KarimMesallam/agent-desk/releases/download/v#{version}/agent-desk-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_X86_64_SHA256"
+      sha256 "eb1a3f81242dafba5b3a7fd6955c11e096f7c599127f78f7f50bd581483019f8"
     end
   end
 
