@@ -72,6 +72,17 @@ AGY_WORKING = re.compile(
     r"|^\s*● \[\d{2}:\d{2}:\d{2}\] ",
     re.MULTILINE,
 )
+CLAUDE_HOUSEKEEPING_TYPES = frozenset({"attachment", "pr-link", "queue-operation"})
+CLAUDE_HOUSEKEEPING_SYSTEM_SUBTYPES = frozenset(
+    {
+        "informational",
+        "compact_boundary",
+        "microcompact_boundary",
+        "local_command",
+        "away_summary",
+    }
+)
+CLAUDE_LOCAL_COMMAND_PREFIXES = ("<local-command-", "<command-name>")
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -836,10 +847,53 @@ def busy_on_screen(harness: str, screen: str) -> bool:
     return harness == "agy" and bool(AGY_WORKING.search(foot))
 
 
+def _is_claude_housekeeping_user(rec: dict) -> bool:
+    if rec.get("isCompactSummary") is True or rec.get("isMeta") is True:
+        return True
+    msg = rec.get("message")
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        if isinstance(content, str) and content.lstrip().startswith(
+            CLAUDE_LOCAL_COMMAND_PREFIXES
+        ):
+            return True
+    return False
+
+
+def _is_claude_interrupted_user(rec: dict) -> bool:
+    """True only when a Claude `user` record is an exact Esc/Ctrl+C interrupt marker."""
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
+    if isinstance(content, str):
+        texts = [content.strip()]
+    elif isinstance(content, list):
+        texts = [
+            b.get("text", "").strip()
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        # Reject records carrying tool_result or non-text blocks alongside text.
+        if any(not isinstance(b, dict) or b.get("type") != "text" for b in content):
+            return False
+    else:
+        return False
+    non_empty = [t for t in texts if t]
+    return bool(non_empty) and all(
+        t.startswith("[Request interrupted by user") and t.endswith("]")
+        for t in non_empty
+    )
+
+
 def _claude_turn_finished(session_id: str | None) -> bool:
-    """True when a Claude transcript's last timestamped record marks a completed turn (`turn_duration` /
-    `stop_hook_summary`) at least 2 s ago. Claude Code keeps reporting `status: busy` while a background
-    command (like a dev server) is alive even after the agent's turn has ended."""
+    """True only on positive transcript proof that a Claude turn ended >= 2 s ago.
+
+    Walks back up to 1 MB skipping non-turn housekeeping (compaction boundaries, compact
+    summaries, attachments, pr-links, queue operations, informational notices, local slash
+    commands). Never guesses idle from screen text or intermediate assistant blocks, so
+    long thinking/tool steps cannot flap Working -> Idle mid-turn.
+    """
     if not session_id:
         return False
     transcript = transcript_of(session_id)
@@ -849,10 +903,11 @@ def _claude_turn_finished(session_id: str | None) -> bool:
         with open(transcript, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            fh.seek(max(0, size - 16 * 1024))
+            fh.seek(max(0, size - 1024 * 1024))
             tail = fh.read().decode(errors="replace")
     except OSError:
         return False
+    now = time.time()
     for line in reversed(tail.splitlines()):
         if not line.startswith("{"):
             continue
@@ -860,18 +915,29 @@ def _claude_turn_finished(session_id: str | None) -> bool:
             rec = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(rec, dict):
+            continue
         ts = rec.get("timestamp")
         if not isinstance(ts, str) or not ts:
             continue
-        if rec.get("type") == "system" and rec.get("subtype") in (
+        rec_type = rec.get("type")
+        if rec_type in CLAUDE_HOUSEKEEPING_TYPES:
+            continue
+        if rec_type == "system" and rec.get("subtype") in CLAUDE_HOUSEKEEPING_SYSTEM_SUBTYPES:
+            continue
+        if rec_type == "user" and _is_claude_housekeeping_user(rec):
+            continue
+        try:
+            age = now - epoch(ts)
+        except ValueError:
+            return False
+        if rec_type == "system" and rec.get("subtype") in (
             "turn_duration",
             "stop_hook_summary",
-            "away_summary",
         ):
-            try:
-                return (time.time() - epoch(ts)) >= 2.0
-            except ValueError:
-                return False
+            return age >= 2.0
+        if rec_type == "user" and _is_claude_interrupted_user(rec):
+            return age >= 2.0
         return False
     return False
 
@@ -918,7 +984,10 @@ def state_of(
     waiting = seen.get("waitingFor")
     if waiting:
         return (f"needs you: {waiting}", attached)
-    return (_claude_effective_status(conversation_of(entry), seen), attached)
+    return (
+        _claude_effective_status(conversation_of(entry), seen),
+        attached,
+    )
 
 
 def follow_clears(

@@ -229,8 +229,8 @@ fn read_local_snapshot_with_screens(
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-    // In standalone fallback polling, batch-capture live `agy` / `codex` panes that have no
-    // explicit `@desk` mark so their working spinner stays accurate without Phoenix.
+    // In standalone fallback polling, batch-capture live `agy`, `codex`, and `claude_like` panes
+    // that have no explicit `@desk` mark so their working spinner stays accurate without Phoenix.
     let screen_captures: HashMap<String, String> = if probe_screens {
         let targets: Vec<(String, String)> = reg_map
             .values()
@@ -240,7 +240,8 @@ fn read_local_snapshot_with_screens(
                     .last()
                     .map(|h| h.agent.as_str())
                     .unwrap_or("claude");
-                if !matches!(agent, "agy" | "codex") {
+                let is_claude_like = agent == "claude" || crate::config::harness_is_claude_like(agent);
+                if !matches!(agent, "agy" | "codex") && !is_claude_like {
                     return None;
                 }
                 let sess_name = resolve_session_name(entry, &sessions)?;
@@ -381,9 +382,65 @@ fn read_local_snapshot_with_screens(
     )
 }
 
+fn claude_spinner_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("esc to interrupt") || lower.contains("ctrl+c to interrupt") {
+        return true;
+    }
+    if lower.contains("· done ") {
+        return false;
+    }
+    let trimmed = line.trim_start();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let is_spinner = matches!(first, '·' | '*' | '✢' | '✳' | '✶' | '✻' | '✽')
+        || ('\u{2800}'..='\u{28FF}').contains(&first);
+    if !is_spinner || chars.next() != Some(' ') {
+        return false;
+    }
+    let rest = chars.as_str();
+    let Some(verb_start) = rest.chars().next() else {
+        return false;
+    };
+    if !verb_start.is_ascii_uppercase() {
+        return false;
+    }
+    let Some(paren_idx) = rest.find(" (") else {
+        return false;
+    };
+    let before_paren = &rest[..paren_idx];
+    if !(before_paren.ends_with('…') || before_paren.ends_with("...")) {
+        return false;
+    }
+    let inside = &rest[paren_idx + 2..];
+    let starts_with_elapsed = {
+        let digits: usize = inside.bytes().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0
+            && inside
+                .as_bytes()
+                .get(digits)
+                .is_some_and(|b| matches!(b, b's' | b'm' | b'h'))
+    };
+    starts_with_elapsed
+        || inside.contains("↓ ")
+        || inside.to_ascii_lowercase().contains("tokens")
+        || inside.to_ascii_lowercase().contains("thinking")
+}
+
 fn screen_looks_busy(agent: &str, screen: &str) -> bool {
     match agent {
         "codex" => screen.contains("esc to interrupt"),
+        a if a == "claude" || crate::config::harness_is_claude_like(a) => {
+            let tail: Vec<&str> = screen
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .rev()
+                .take(20)
+                .collect();
+            tail.into_iter().any(claude_spinner_line)
+        }
         "agy" => {
             if screen.contains("esc to cancel") {
                 return true;
@@ -798,4 +855,66 @@ pub fn spawn_update_check_once(tx: Sender<SyncEvent>) {
             let _ = tx.try_send(SyncEvent::UpdateAvailable(Some(latest.trim().to_string())));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_looks_busy_detects_claude_and_custom_claude_like_interrupt_hint() {
+        let busy_classic = "✽ Thinking… (4s · esc to interrupt)\n────────────────────\n❯ \n";
+        let busy_fullscreen_thinking =
+            "* Ruminating… (3m 5s · ↓ 11.3k tokens · still thinking with xhigh effort)\n\
+             ──────────────────────────────── acme/build ─\n\
+             ❯ \n\
+             ──────────────────────────────────────────────────\n\
+             INSERT ◐ Opus 4.6 1M · xhigh · think\n";
+        let busy_fullscreen_tool =
+            "● Bash\n\n· Ruminating… (52s · ↓ 2.9k tokens)\n\
+             ──────────────────────────────── acme/build ─\n\
+             ❯ \n\
+             ──────────────────────────────────────────────────\n";
+        let busy_fullscreen_subagents =
+            "✽ Orchestrating… (1m 29s · ↓ 6.2k tokens)\n\
+             ──────────────────────────────── acme/check ─\n\
+             ❯ \n\
+             ──────────────────────────────────────────────\n\
+             INSERT ◐ Sonnet 4.6\n\
+             ██░░ 22%\n\
+             7d ░░ 8%\n\
+             bypass permissions\n\
+             ● main\n\
+             ◯ Explore Reading nginx  35s · ↓ 71.7k tokens\n";
+        let idle_done =
+            "✻ Baked for 5m 30s · done 3:57 PM\n\
+             ──────────────────────────────── acme/build ─\n\
+             ❯ \n\
+             ──────────────────────────────────────────────────\n";
+        let idle_bg_shell =
+            "● Task still running in background\n────────────────────\n❯ \n  1 shell\n";
+        let idle_markdown_bullet =
+            "* Summary… (see appendix for notes)\n────────────────────\n❯ \n";
+
+        assert!(screen_looks_busy("claude", busy_classic));
+        assert!(screen_looks_busy("claude", busy_fullscreen_thinking));
+        assert!(screen_looks_busy("claude", busy_fullscreen_tool));
+        assert!(screen_looks_busy("claude", busy_fullscreen_subagents));
+        assert!(!screen_looks_busy("claude", idle_done));
+        assert!(!screen_looks_busy("claude", idle_bg_shell));
+        assert!(!screen_looks_busy("claude", idle_markdown_bullet));
+
+        let mut cfg = crate::config::UserConfig::default();
+        cfg.harnesses.insert(
+            "local-gpu".into(),
+            crate::config::HarnessConfig {
+                claude_like: Some(true),
+                ..Default::default()
+            },
+        );
+        crate::config::apply_in_memory(cfg);
+        assert!(screen_looks_busy("local-gpu", busy_fullscreen_thinking));
+        assert!(!screen_looks_busy("local-gpu", idle_done));
+        crate::config::apply_in_memory(crate::config::UserConfig::default());
+    }
 }
