@@ -29,6 +29,7 @@ class AgentDesk < Formula
 
   def install
     libexec.install "bin", "tmux", "skills"
+    libexec.install "VERSION" if File.exist?("VERSION")
     %w[desk desk-ui desk-mcp desk-stop desk-ask desk-agy-hook].each do |cmd|
       bin.install_symlink libexec/"bin"/cmd
     end

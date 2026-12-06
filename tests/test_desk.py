@@ -3460,10 +3460,11 @@ class ContainerIntegration(unittest.TestCase):
             state = root / "state"
             state.mkdir()
 
-            # Install kind detection
-            brew_dir = root / "opt" / "homebrew" / "Cellar" / "agent-desk" / "0.1.0" / "libexec"
+            # Install kind detection + Homebrew Cellar version fallback
+            brew_dir = root / "opt" / "homebrew" / "Cellar" / "agent-desk" / "0.1.3" / "libexec"
             brew_dir.mkdir(parents=True)
             self.assertEqual(desk.detect_install_kind(brew_dir), "homebrew")
+            self.assertEqual(desk.desk_version(brew_dir), "0.1.3")
 
             git_dir = root / "src-clone"
             (git_dir / ".git").mkdir(parents=True)
@@ -3508,6 +3509,18 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertEqual(len(fetch_calls), 1, "24h cache must prevent repeated network calls")
 
             # Opt-out via config.json or DESK_NO_UPDATE_CHECK=1 makes zero network calls.
+            # Corrupt or future-dated cache recovers silently without crashing --check --cached.
+            (state / "update-check.json").write_text("{corrupt json")
+            desk.write_json(state / "config.json", {"update_check": True})
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "fetch_latest_release", side_effect=fake_fetch),
+            ):
+                os.environ.pop("DESK_NO_UPDATE_CHECK", None)
+                recovered = desk.check_for_update(cached=True, repo=tar_dir)
+                self.assertTrue(recovered["update_available"])
+                self.assertEqual(recovered["latest"], "0.1.2")
+
             desk.write_json(state / "config.json", {"update_check": False})
             with (
                 mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
@@ -3563,18 +3576,33 @@ class ContainerIntegration(unittest.TestCase):
             target = "x86_64-unknown-linux-gnu"
             asset = f"agent-desk-{target}.tar.gz"
 
-            # 1) Path traversal or symlink entries are rejected cleanly.
+            # 1) Path traversal, absolute path, symlink, and hardlink entries are rejected cleanly.
             bad_tar = root / "bad.tar.gz"
             build_tar(bad_tar, {"agent-desk-x86_64-unknown-linux-gnu/../../pwn": b"x"})
             with self.assertRaises(desk.Refused):
                 desk._safe_extract_tarball(bad_tar, root / "out-bad")
+
+            abs_tar = root / "abs.tar.gz"
+            build_tar(abs_tar, {"/etc/evil": b"x"})
+            with self.assertRaises(desk.Refused):
+                desk._safe_extract_tarball(abs_tar, root / "out-abs")
 
             sym_tar = root / "sym.tar.gz"
             build_tar(sym_tar, {"agent-desk-x86_64-unknown-linux-gnu/VERSION": b"0.1.1\n"}, bad_symlink=True)
             with self.assertRaises(desk.Refused):
                 desk._safe_extract_tarball(sym_tar, root / "out-sym")
 
-            # 2) Valid release tarball built for v0.1.1
+            hl_tar = root / "hl.tar.gz"
+            with tarfile.open(hl_tar, "w:gz") as tf:
+                hl = tarfile.TarInfo(name="agent-desk-x86_64-unknown-linux-gnu/bin/hl")
+                hl.type = tarfile.LNKTYPE
+                hl.linkname = "/etc/passwd"
+                tf.addfile(hl)
+            with self.assertRaises(desk.Refused):
+                desk._safe_extract_tarball(hl_tar, root / "out-hl")
+
+            # 2) Valid release tarball built for v0.1.1 (includes managed `desk-ask`; user's regular file `desk-mcp` is preserved).
+            (bin_dir / "desk-mcp").write_text("user custom script")
             good_tar = root / asset
             build_tar(
                 good_tar,
@@ -3582,7 +3610,8 @@ class ContainerIntegration(unittest.TestCase):
                     f"agent-desk-{target}/VERSION": b"0.1.1\n",
                     f"agent-desk-{target}/bin/desk": b"#!/bin/sh\necho new-desk\n",
                     f"agent-desk-{target}/bin/desk-ui": b"new-ui-binary",
-                    f"agent-desk-{target}/bin/desk-newtool": b"#!/bin/sh\necho hi\n",
+                    f"agent-desk-{target}/bin/desk-ask": b"#!/bin/sh\necho ask\n",
+                    f"agent-desk-{target}/bin/desk-mcp": b"#!/bin/sh\necho mcp\n",
                     f"agent-desk-{target}/tmux/desk.conf": b"# new conf\n",
                     f"agent-desk-{target}/skills/desk/SKILL.md": b"# skill\n",
                 },
@@ -3645,11 +3674,43 @@ class ContainerIntegration(unittest.TestCase):
             self.assertEqual(desk.desk_version(install), "0.1.1")
             self.assertEqual((install / "bin" / "desk-ui").read_text(), "new-ui-binary")
             self.assertEqual((install / "tmux" / "desk.conf").read_text(), "# new conf\n")
-            self.assertTrue((bin_dir / "desk-newtool").is_symlink())
+            self.assertTrue((bin_dir / "desk-ask").is_symlink())
+            self.assertFalse((bin_dir / "desk-mcp").is_symlink(), "must not clobber non-symlink user file")
+            self.assertEqual((bin_dir / "desk-mcp").read_text(), "user custom script")
             leftovers = [p for p in root.iterdir() if p.name.startswith(".agent-desk-update-")]
             self.assertEqual(leftovers, [], "staging directory must be cleaned up")
 
-            # 3) Homebrew and dirty git checkouts refuse cleanly.
+            # 2c) Pinned --version on an older tarball without VERSION still writes fallback VERSION and clears cache.
+            legacy_tar = root / "legacy.tar.gz"
+            build_tar(
+                legacy_tar,
+                {
+                    f"agent-desk-{target}/bin/desk": b"#!/bin/sh\necho v010\n",
+                    f"agent-desk-{target}/bin/desk-ui": b"v010-ui",
+                },
+            )
+            legacy_bytes = legacy_tar.read_bytes()
+            legacy_sums = f"{desk.hashlib.sha256(legacy_bytes).hexdigest()}  {asset}\n".encode()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"DESK_HOME": str(state), "AGENT_DESK_BIN_DIR": str(bin_dir)},
+                    clear=False,
+                ),
+                mock.patch.object(desk, "REPO", install),
+                mock.patch.object(desk, "platform_target", return_value=target),
+                mock.patch.object(
+                    desk,
+                    "_download_bytes",
+                    side_effect=lambda u, **kw: legacy_sums if u.endswith("SHA256SUMS") else legacy_bytes,
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(desk.main(["update", "--version", "v0.1.0"]), 0)
+            self.assertEqual(desk.desk_version(install), "0.1.0")
+            self.assertFalse((state / "update-check.json").exists(), "pinned --version must not poison latest cache")
+
+            # 3) Homebrew and dirty git checkouts refuse cleanly; clean git checkout pulls and rebuilds.
             brew_dir = root / "opt" / "homebrew" / "Cellar" / "agent-desk" / "0.1.0" / "libexec"
             brew_dir.mkdir(parents=True)
             with (
@@ -3658,3 +3719,37 @@ class ContainerIntegration(unittest.TestCase):
             ):
                 self.assertNotEqual(desk.main(["update"]), 0)
                 self.assertIn("brew upgrade agent-desk", err.getvalue())
+
+            git_dir = root / "git-repo"
+            (git_dir / ".git").mkdir(parents=True)
+            (git_dir / "scripts").mkdir(parents=True)
+            build_sh = git_dir / "scripts" / "build-ui.sh"
+            build_sh.write_text("#!/bin/sh\nexit 0\n")
+            os.chmod(build_sh, 0o755)
+            with (
+                mock.patch.object(desk, "REPO", git_dir),
+                mock.patch.object(
+                    subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=0, stdout=" M bin/desk\n"),
+                ),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertNotEqual(desk.main(["update"]), 0)
+                self.assertIn("uncommitted changes", err.getvalue())
+
+            seen_git_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kw):
+                seen_git_cmds.append(list(cmd))
+                return mock.Mock(returncode=0, stdout="")
+
+            with (
+                mock.patch.object(desk, "REPO", git_dir),
+                mock.patch.object(subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(desk.main(["update"]), 0)
+                self.assertIn("updated git checkout", out.getvalue())
+            self.assertTrue(any("pull" in c and "--ff-only" in c for c in seen_git_cmds))
+            self.assertTrue(any(str(build_sh) in c for c in seen_git_cmds))

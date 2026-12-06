@@ -1433,11 +1433,25 @@ fn render_settings(
                 },
                 SettingRow {
                     label: "Update check".into(),
-                    value: if f.cfg.effective_update_check() { "On".into() } else { "Off".into() },
-                    value_color: if f.cfg.effective_update_check() { theme::MINT } else { theme::QUIET },
-                    hint: match state.fleet.update_available.as_deref() {
-                        Some(v) => format!("↑ v{v} available — run `desk update`"),
-                        None => "Space/←→ · cached 24h check (never auto-installs)".into(),
+                    value: if config::UserConfig::update_check_env_disabled() {
+                        "Off (env)".into()
+                    } else if f.cfg.update_check_pref() {
+                        "On".into()
+                    } else {
+                        "Off".into()
+                    },
+                    value_color: if f.cfg.effective_update_check() {
+                        theme::MINT
+                    } else {
+                        theme::QUIET
+                    },
+                    hint: if config::UserConfig::update_check_env_disabled() {
+                        "Disabled by DESK_NO_UPDATE_CHECK env var".into()
+                    } else {
+                        match state.fleet.update_available.as_deref() {
+                            Some(v) => format!("↑ v{v} available — run `desk update`"),
+                            None => "Space/←→ · cached 24h check (never auto-installs)".into(),
+                        }
                     },
                     swatch: None,
                 },

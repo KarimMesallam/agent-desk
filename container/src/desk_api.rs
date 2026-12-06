@@ -771,7 +771,6 @@ pub fn post_directive(text: &str, streams: &[String], mode: &str, to: &str) -> R
     }
 }
 
-
 /// One-shot background check via `desk update --check --cached --json` (24h cached, silent offline,
 /// opt-out via `config.json` `"update_check": false` or `DESK_NO_UPDATE_CHECK=1`).
 pub fn spawn_update_check_once(tx: Sender<SyncEvent>) {

@@ -4070,16 +4070,23 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             }
         }
         (SettingsTab::General, 6) => {
-            let next = !f.cfg.effective_update_check();
-            let lbl = if next { "On" } else { "Off" };
-            if f.apply_cfg_mutation(&format!("Update check → {lbl}"), None, |cfg| {
-                cfg.update_check = Some(next);
-                Ok(())
-            })
-            .is_ok()
-                && !next
-            {
-                state.fleet.update_available = None;
+            if config::UserConfig::update_check_env_disabled() {
+                f.status_msg = Some((
+                    "✕ Disabled via DESK_NO_UPDATE_CHECK environment variable".into(),
+                    true,
+                ));
+            } else {
+                let next = !f.cfg.update_check_pref();
+                let lbl = if next { "On" } else { "Off" };
+                if f.apply_cfg_mutation(&format!("Update check → {lbl}"), None, |cfg| {
+                    cfg.update_check = Some(next);
+                    Ok(())
+                })
+                .is_ok()
+                    && !next
+                {
+                    state.fleet.update_available = None;
+                }
             }
         }
 

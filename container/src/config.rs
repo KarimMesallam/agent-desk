@@ -673,13 +673,18 @@ impl UserConfig {
             .unwrap_or(DEFAULT_EDITOR_CMD)
     }
 
-    pub fn effective_update_check(&self) -> bool {
-        if let Ok(raw) = std::env::var("DESK_NO_UPDATE_CHECK")
-            && matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-        {
-            return false;
-        }
+    pub fn update_check_pref(&self) -> bool {
         self.update_check != Some(false)
+    }
+
+    pub fn update_check_env_disabled() -> bool {
+        std::env::var("DESK_NO_UPDATE_CHECK").ok().is_some_and(|raw| {
+            matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        })
+    }
+
+    pub fn effective_update_check(&self) -> bool {
+        !Self::update_check_env_disabled() && self.update_check_pref()
     }
 }
 

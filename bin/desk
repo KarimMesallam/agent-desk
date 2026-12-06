@@ -16,6 +16,7 @@ import fcntl
 import glob
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import platform
@@ -39,7 +40,7 @@ NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 VERSION_FALLBACK = "0.1.0"
 DEFAULT_REPO_SLUG = "KarimMesallam/agent-desk"
 UPDATE_CHECK_TTL_SECS = 24 * 3600
-REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 RELEASE_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 AGENTS = ("claude", "codex", "agy", "opencode")
 DEFAULT_HARNESSES: dict[str, dict] = {
@@ -5378,14 +5379,21 @@ def cmd_doctor(_: argparse.Namespace) -> None:
 
 
 def desk_version(repo: Path | None = None) -> str:
-    """Installed agent-desk version (from `VERSION` beside `bin/desk`, else fallback)."""
-    ver_file = (repo or REPO) / "VERSION"
+    """Installed agent-desk version (from `VERSION` beside `bin/desk`, Homebrew Cellar dir, else fallback)."""
+    root = repo or REPO
+    ver_file = root / "VERSION"
     try:
         raw = ver_file.read_text().strip().lstrip("v")
         if raw:
             return raw
     except OSError:
         pass
+    # Homebrew installs under .../Cellar/agent-desk/<version>/libexec
+    resolved = root.resolve()
+    parts = resolved.parts
+    for i, part in enumerate(parts):
+        if part == "Cellar" and i + 2 < len(parts) and parse_semver(parts[i + 2]):
+            return parts[i + 2].lstrip("v")
     return VERSION_FALLBACK
 
 
@@ -5486,12 +5494,17 @@ def check_for_update(*, cached: bool = False, repo: Path | None = None) -> dict:
     cache_path = update_cache_file()
     now = int(time.time())
     if cached:
-        raw = read_json(cache_path)
+        try:
+            raw = read_json(cache_path)
+        except (OSError, ValueError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
         checked_at = raw.get("checked_at")
         cached_latest = raw.get("latest")
         if (
             isinstance(checked_at, (int, float))
-            and (now - checked_at) < UPDATE_CHECK_TTL_SECS
+            and 0 <= (now - checked_at) < UPDATE_CHECK_TTL_SECS
             and isinstance(cached_latest, str)
             and parse_semver(cached_latest)
         ):
@@ -5506,7 +5519,7 @@ def check_for_update(*, cached: bool = False, repo: Path | None = None) -> dict:
     try:
         slug = _repo_slug()
         rel = fetch_latest_release(slug, timeout=2.5 if cached else 8.0)
-    except (OSError, ValueError, urllib.error.URLError, Refused) as why:
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException, Refused) as why:
         if cached:
             return {
                 "current": current,
@@ -5606,7 +5619,9 @@ def _atomic_copy_file(src: Path, dst: Path, mode: int | None = None) -> None:
                 tmp.unlink()
 
 
-def _install_staged_tarball(staged_dir: Path, target_repo: Path) -> None:
+def _install_staged_tarball(
+    staged_dir: Path, target_repo: Path, fallback_version: str | None = None
+) -> None:
     if not (staged_dir / "bin" / "desk").is_file() or not (
         staged_dir / "bin" / "desk-ui"
     ).is_file():
@@ -5645,7 +5660,16 @@ def _install_staged_tarball(staged_dir: Path, target_repo: Path) -> None:
         src_meta = staged_dir / meta
         if src_meta.is_file():
             _atomic_copy_file(src_meta, target_repo / meta, mode=0o644)
-    # Refresh ~/.local/bin symlinks if any existing desk symlink targets this install dir.
+    if not (staged_dir / "VERSION").is_file() and fallback_version:
+        tmp_ver = target_repo / f".VERSION.update.{os.getpid()}"
+        try:
+            tmp_ver.write_text(f"{fallback_version.lstrip('v')}\n")
+            os.replace(tmp_ver, target_repo / "VERSION")
+        finally:
+            if tmp_ver.exists():
+                with contextlib.suppress(OSError):
+                    tmp_ver.unlink()
+    # Refresh ~/.local/bin symlinks for managed binaries when this install owns those symlinks.
     bin_dir = Path(
         os.environ.get("AGENT_DESK_BIN_DIR") or (Path.home() / ".local" / "bin")
     )
@@ -5657,13 +5681,21 @@ def _install_staged_tarball(staged_dir: Path, target_repo: Path) -> None:
             for name in ("desk", "desk-ui")
         )
         if links_here:
-            for src in sorted(bin_dst.iterdir()):
-                if src.is_file():
-                    link = bin_dir / src.name
-                    tmp_link = bin_dir / f".{src.name}.link.{os.getpid()}"
-                    with contextlib.suppress(OSError):
-                        tmp_link.symlink_to(src)
-                        os.replace(tmp_link, link)
+            for name in MANAGED_BINS:
+                src = bin_dst / name
+                if not src.is_file():
+                    continue
+                link = bin_dir / name
+                if link.exists() and not link.is_symlink():
+                    continue
+                tmp_link = bin_dir / f".{name}.link.{os.getpid()}"
+                try:
+                    tmp_link.symlink_to(src)
+                    os.replace(tmp_link, link)
+                except OSError:
+                    if tmp_link.exists() or tmp_link.is_symlink():
+                        with contextlib.suppress(OSError):
+                            tmp_link.unlink()
 
 
 def cmd_update(args: argparse.Namespace) -> None:
@@ -5755,26 +5787,43 @@ def cmd_update(args: argparse.Namespace) -> None:
     base_url = f"https://github.com/{slug}/releases/download/{tag}"
     staging = REPO.parent / f".agent-desk-update-{os.getpid()}"
     try:
-        staging.mkdir(parents=True, exist_ok=True)
-        tar_path = staging / asset
         try:
+            staging.mkdir(parents=True, exist_ok=True)
+            tar_path = staging / asset
             tar_path.write_bytes(_download_bytes(f"{base_url}/{asset}"))
             sums_text = _download_bytes(f"{base_url}/SHA256SUMS").decode()
-        except (OSError, urllib.error.URLError) as why:
+        except (
+            OSError,
+            UnicodeDecodeError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+        ) as why:
             raise Refused(f"download failed for {tag}/{asset}: {why}") from why
         _verify_sha256(tar_path, sums_text, asset)
         extracted = staging / "extracted"
-        _safe_extract_tarball(tar_path, extracted)
-        _install_staged_tarball(extracted, REPO)
-        with contextlib.suppress(OSError):
-            write_json(
-                update_cache_file(),
-                {"latest": target_ver, "url": release_url, "checked_at": int(time.time())},
-            )
+        try:
+            _safe_extract_tarball(tar_path, extracted)
+            _install_staged_tarball(extracted, REPO, fallback_version=target_ver)
+        except (OSError, tarfile.TarError) as why:
+            raise Refused(f"update install failed: {why}") from why
+        # Only cache `latest` when we actually fetched the latest release; for pinned `--version`,
+        # clear stale cache so the next check resolves the real latest release.
+        if args.version:
+            with contextlib.suppress(OSError):
+                update_cache_file().unlink()
+        else:
+            with contextlib.suppress(OSError):
+                write_json(
+                    update_cache_file(),
+                    {"latest": target_ver, "url": release_url, "checked_at": int(time.time())},
+                )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+    skill_note = ""
+    if (Path.home() / ".agents" / "skills" / "desk").exists():
+        skill_note = " Run `desk init --force` to refresh the installed agent skill if needed."
     print(
-        f"updated agent-desk v{current} -> v{target_ver}. Restart `desk ui` to load the new TUI (your tmux streams stay alive)."
+        f"updated agent-desk v{current} -> v{target_ver}. Restart `desk ui` to load the new TUI (your tmux streams stay alive).{skill_note}"
     )
 
 
