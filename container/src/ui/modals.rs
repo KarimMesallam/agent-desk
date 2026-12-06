@@ -1431,6 +1431,16 @@ fn render_settings(
                     hint: "Space/←→ · silence active stream chime".into(),
                     swatch: None,
                 },
+                SettingRow {
+                    label: "Update check".into(),
+                    value: if f.cfg.effective_update_check() { "On".into() } else { "Off".into() },
+                    value_color: if f.cfg.effective_update_check() { theme::MINT } else { theme::QUIET },
+                    hint: match state.fleet.update_available.as_deref() {
+                        Some(v) => format!("↑ v{v} available — run `desk update`"),
+                        None => "Space/←→ · cached 24h check (never auto-installs)".into(),
+                    },
+                    swatch: None,
+                },
             ]
         }
         SettingsTab::Interface => {

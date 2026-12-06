@@ -414,6 +414,8 @@ pub struct Fleet {
     pub alarm: AlarmState,
     pub directives_open: usize,
     pub desk_connected: bool,
+    /// Optional newer release version reported by cached 24h `desk update --check`.
+    pub update_available: Option<String>,
     /// Unopened companion shell requests filed by agents via `desk shell` (keyed by stream id).
     pub pending_shell_requests: HashMap<String, ShellRequest>,
     /// Tracks when the user explicitly opened/viewed a stream in this session so stale snapshots

@@ -42,6 +42,7 @@ jobs:
           cp "container/target/${{ matrix.target }}/release/desk-ui" "$stage/bin/desk-ui"
           chmod 755 "$stage/bin/"*
           cp -R tmux skills LICENSE README.md "$stage/"
+          printf '%s\n' "${GITHUB_REF_NAME#v}" > "$stage/VERSION"
           chmod 755 "$stage/skills/desk/scripts/handoff"
           mkdir -p artifacts
           tar -czf "artifacts/agent-desk-${{ matrix.target }}.tar.gz" -C dist "agent-desk-${{ matrix.target }}"

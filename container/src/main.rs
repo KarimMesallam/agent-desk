@@ -35,7 +35,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::actions::{ActionCmd, ActionOutcome, OpenTarget, spawn_action_worker};
 use crate::desk_api::{
-    SyncEvent, WakeSocketGuard, read_local_snapshot, spawn_sync_thread, wake_socket_path,
+    SyncEvent, WakeSocketGuard, read_local_snapshot, spawn_sync_thread, spawn_update_check_once,
+    wake_socket_path,
 };
 use crate::git::{GitQuery, GitSnapshot, spawn_git_worker};
 use crate::layout::{ShellAreas, wall_grid};
@@ -60,6 +61,7 @@ struct CliOpts {
     client: Option<String>,
     current: Option<String>,
     open_new: bool,
+    show_version: bool,
 }
 
 fn parse_args() -> CliOpts {
@@ -69,10 +71,12 @@ fn parse_args() -> CliOpts {
         client: None,
         current: None,
         open_new: false,
+        show_version: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-V" | "--version" => opts.show_version = true,
             "--mode" => {
                 if let Some(m) = args.next() {
                     opts.mode = match m.as_str() {
@@ -100,6 +104,10 @@ struct Workers {
 
 fn main() -> io::Result<()> {
     let opts = parse_args();
+    if opts.show_version {
+        println!("desk-ui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let tmux = TmuxClient::from_env();
 
     // Frame-0 fast load (< 8 ms): local streams.json + tmux list-panes + saved workspace prefs.
@@ -144,6 +152,9 @@ fn main() -> io::Result<()> {
 
     let _wake_guard = WakeSocketGuard(wake_socket_path());
     let (sync_tx, sync_rx) = bounded::<SyncEvent>(256);
+    if !opts.popup {
+        spawn_update_check_once(sync_tx.clone());
+    }
     spawn_sync_thread(tmux.clone(), sync_tx);
 
     let (pty_tx, pty_rx) = bounded::<PtyNotice>(512);
@@ -764,6 +775,7 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
         SyncEvent::AlarmChanged(a) => state.fleet.alarm = a,
         SyncEvent::DirectivesChanged(n) => state.fleet.directives_open = n,
         SyncEvent::DeskConnected(ok) => state.fleet.desk_connected = ok,
+        SyncEvent::UpdateAvailable(ver) => state.fleet.update_available = ver,
         SyncEvent::TmuxSessions(sessions) => {
             for s in state.fleet.streams.values_mut() {
                 if let Some(sess_name) = s.session_target()
@@ -4055,6 +4067,19 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             .is_ok()
             {
                 state.sound_background_only = next;
+            }
+        }
+        (SettingsTab::General, 6) => {
+            let next = !f.cfg.effective_update_check();
+            let lbl = if next { "On" } else { "Off" };
+            if f.apply_cfg_mutation(&format!("Update check → {lbl}"), None, |cfg| {
+                cfg.update_check = Some(next);
+                Ok(())
+            })
+            .is_ok()
+                && !next
+            {
+                state.fleet.update_available = None;
             }
         }
 
@@ -7804,5 +7829,45 @@ mod tests {
             Some(("shell", b"\x05\x15".to_vec()))
         );
         assert!(!st2.pending_shell_stage.contains_key(&shell_key));
+    }
+
+    #[test]
+    fn update_available_badge_renders_in_top_bar_and_settings_toggle_disables_it() {
+        let dir = std::env::temp_dir().join(format!("desk-upd-toggle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}\n").unwrap();
+        config::set_test_config_path(Some(cfg_path.clone()));
+        let _ = config::reload_from_disk();
+
+        let mut st = sample_state();
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        apply_sync(SyncEvent::UpdateAvailable(Some("0.2.0".into())), &mut st, &workers);
+        assert_eq!(st.fleet.update_available.as_deref(), Some("0.2.0"));
+
+        let mut term = Terminal::new(TestBackend::new(130, 1)).unwrap();
+        term.draw(|f| {
+            ui::top_bar::render(f, f.area(), &mut st);
+        })
+        .unwrap();
+        let top_row: String = (0..130)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(top_row.contains("↑ v0.2.0"), "expected update pill in top bar, got: {top_row}");
+
+        // Toggle Update check off in Settings -> General row 6 -> persists false and clears badge.
+        let mut form = SettingsForm::for_state(&st);
+        form.row = 6;
+        adjust_setting_row(&mut form, &mut st, 1);
+        assert_eq!(st.fleet.update_available, None);
+        let disk = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk.update_check, Some(false));
+
+        config::set_test_config_path(None);
+        config::apply_in_memory(config::UserConfig::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

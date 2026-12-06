@@ -12,6 +12,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -3452,3 +3453,208 @@ class ContainerIntegration(unittest.TestCase):
                     self.assertEqual(desk.main(["project"]), 0)
                 listed = [line.split()[0] for line in out.getvalue().strip().splitlines()]
                 self.assertEqual(listed, ["gamma", "beta", "alpha"])
+
+    def test_update_check_cache_opt_out_and_install_kind_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+
+            # Install kind detection
+            brew_dir = root / "opt" / "homebrew" / "Cellar" / "agent-desk" / "0.1.0" / "libexec"
+            brew_dir.mkdir(parents=True)
+            self.assertEqual(desk.detect_install_kind(brew_dir), "homebrew")
+
+            git_dir = root / "src-clone"
+            (git_dir / ".git").mkdir(parents=True)
+            self.assertEqual(desk.detect_install_kind(git_dir), "git")
+
+            tar_dir = root / "share-install"
+            tar_dir.mkdir()
+            (tar_dir / "VERSION").write_text("0.1.0\n")
+            self.assertEqual(desk.detect_install_kind(tar_dir), "tarball")
+            self.assertEqual(desk.desk_version(tar_dir), "0.1.0")
+
+            # Semver comparison
+            self.assertTrue(desk.is_newer_version("v0.1.1", "0.1.0"))
+            self.assertTrue(desk.is_newer_version("0.2.0", "0.1.9"))
+            self.assertFalse(desk.is_newer_version("v0.1.0", "0.1.0"))
+            self.assertFalse(desk.is_newer_version("0.0.9", "0.1.0"))
+            self.assertFalse(desk.is_newer_version("nightly", "0.1.0"))
+
+            # Cached update check: populates cache once, reuses within 24h without re-fetching.
+            fetch_calls = []
+
+            def fake_fetch(slug, timeout=5.0):
+                fetch_calls.append(slug)
+                return {
+                    "tag": "v0.1.2",
+                    "version": "0.1.2",
+                    "url": f"https://github.com/{slug}/releases/tag/v0.1.2",
+                }
+
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "fetch_latest_release", side_effect=fake_fetch),
+            ):
+                os.environ.pop("DESK_NO_UPDATE_CHECK", None)
+                first = desk.check_for_update(cached=True, repo=tar_dir)
+                self.assertTrue(first["update_available"])
+                self.assertEqual(first["latest"], "0.1.2")
+                self.assertFalse(first["cached"])
+                second = desk.check_for_update(cached=True, repo=tar_dir)
+                self.assertTrue(second["update_available"])
+                self.assertTrue(second["cached"])
+                self.assertEqual(len(fetch_calls), 1, "24h cache must prevent repeated network calls")
+
+            # Opt-out via config.json or DESK_NO_UPDATE_CHECK=1 makes zero network calls.
+            desk.write_json(state / "config.json", {"update_check": False})
+            with (
+                mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                mock.patch.object(desk, "fetch_latest_release", side_effect=AssertionError("must not fetch")),
+            ):
+                res = desk.check_for_update(cached=True, repo=tar_dir)
+                self.assertTrue(res.get("disabled"))
+                self.assertFalse(res["update_available"])
+
+            desk.write_json(state / "config.json", {"update_check": True})
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"DESK_HOME": str(state), "DESK_NO_UPDATE_CHECK": "1"},
+                    clear=False,
+                ),
+                mock.patch.object(desk, "fetch_latest_release", side_effect=AssertionError("must not fetch")),
+            ):
+                res = desk.check_for_update(cached=True, repo=tar_dir)
+                self.assertTrue(res.get("disabled"))
+
+    def test_tarball_update_verifies_sha256_blocks_traversal_and_installs_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            install = root / "agent-desk"
+            bin_dir = root / "local-bin"
+            state.mkdir()
+            (install / "bin").mkdir(parents=True)
+            (install / "tmux").mkdir(parents=True)
+            bin_dir.mkdir()
+
+            (install / "VERSION").write_text("0.1.0\n")
+            (install / "bin" / "desk").write_text("#!/bin/sh\necho old-desk\n")
+            (install / "bin" / "desk-ui").write_text("old-ui")
+            (install / "tmux" / "desk.conf").write_text("# old conf\n")
+            (bin_dir / "desk").symlink_to(install / "bin" / "desk")
+            (bin_dir / "desk-ui").symlink_to(install / "bin" / "desk-ui")
+
+            def build_tar(path: Path, entries: dict[str, bytes], bad_symlink: bool = False) -> None:
+                with tarfile.open(path, "w:gz") as tf:
+                    for name, data in entries.items():
+                        info = tarfile.TarInfo(name=name)
+                        info.size = len(data)
+                        info.mode = 0o755 if "/bin/" in name else 0o644
+                        tf.addfile(info, io.BytesIO(data))
+                    if bad_symlink:
+                        sym = tarfile.TarInfo(name="agent-desk-x86_64-unknown-linux-gnu/bin/evil")
+                        sym.type = tarfile.SYMTYPE
+                        sym.linkname = "/etc/passwd"
+                        tf.addfile(sym)
+
+            target = "x86_64-unknown-linux-gnu"
+            asset = f"agent-desk-{target}.tar.gz"
+
+            # 1) Path traversal or symlink entries are rejected cleanly.
+            bad_tar = root / "bad.tar.gz"
+            build_tar(bad_tar, {"agent-desk-x86_64-unknown-linux-gnu/../../pwn": b"x"})
+            with self.assertRaises(desk.Refused):
+                desk._safe_extract_tarball(bad_tar, root / "out-bad")
+
+            sym_tar = root / "sym.tar.gz"
+            build_tar(sym_tar, {"agent-desk-x86_64-unknown-linux-gnu/VERSION": b"0.1.1\n"}, bad_symlink=True)
+            with self.assertRaises(desk.Refused):
+                desk._safe_extract_tarball(sym_tar, root / "out-sym")
+
+            # 2) Valid release tarball built for v0.1.1
+            good_tar = root / asset
+            build_tar(
+                good_tar,
+                {
+                    f"agent-desk-{target}/VERSION": b"0.1.1\n",
+                    f"agent-desk-{target}/bin/desk": b"#!/bin/sh\necho new-desk\n",
+                    f"agent-desk-{target}/bin/desk-ui": b"new-ui-binary",
+                    f"agent-desk-{target}/bin/desk-newtool": b"#!/bin/sh\necho hi\n",
+                    f"agent-desk-{target}/tmux/desk.conf": b"# new conf\n",
+                    f"agent-desk-{target}/skills/desk/SKILL.md": b"# skill\n",
+                },
+            )
+            tar_bytes = good_tar.read_bytes()
+            good_sha = desk.hashlib.sha256(tar_bytes).hexdigest()
+
+            # 2a) Bad SHA256 refuses and leaves old install completely untouched!
+            bad_sums = f"{'0' * 64}  {asset}\n".encode()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"DESK_HOME": str(state), "AGENT_DESK_BIN_DIR": str(bin_dir)},
+                    clear=False,
+                ),
+                mock.patch.object(desk, "REPO", install),
+                mock.patch.object(desk, "platform_target", return_value=target),
+                mock.patch.object(
+                    desk,
+                    "fetch_latest_release",
+                    return_value={"tag": "v0.1.1", "version": "0.1.1", "url": "https://example/v0.1.1"},
+                ),
+                mock.patch.object(
+                    desk,
+                    "_download_bytes",
+                    side_effect=lambda u, **kw: bad_sums if u.endswith("SHA256SUMS") else tar_bytes,
+                ),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertNotEqual(desk.main(["update"]), 0)
+                self.assertIn("SHA256 mismatch", err.getvalue())
+            self.assertEqual((install / "bin" / "desk-ui").read_text(), "old-ui")
+            self.assertEqual(desk.desk_version(install), "0.1.0")
+
+            # 2b) Good SHA256 installs atomically, updates VERSION & symlinks, cleans staging dir!
+            good_sums = f"{good_sha}  {asset}\n".encode()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"DESK_HOME": str(state), "AGENT_DESK_BIN_DIR": str(bin_dir)},
+                    clear=False,
+                ),
+                mock.patch.object(desk, "REPO", install),
+                mock.patch.object(desk, "platform_target", return_value=target),
+                mock.patch.object(
+                    desk,
+                    "fetch_latest_release",
+                    return_value={"tag": "v0.1.1", "version": "0.1.1", "url": "https://example/v0.1.1"},
+                ),
+                mock.patch.object(
+                    desk,
+                    "_download_bytes",
+                    side_effect=lambda u, **kw: good_sums if u.endswith("SHA256SUMS") else tar_bytes,
+                ),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(desk.main(["update"]), 0)
+                self.assertIn("v0.1.0 -> v0.1.1", out.getvalue())
+
+            self.assertEqual(desk.desk_version(install), "0.1.1")
+            self.assertEqual((install / "bin" / "desk-ui").read_text(), "new-ui-binary")
+            self.assertEqual((install / "tmux" / "desk.conf").read_text(), "# new conf\n")
+            self.assertTrue((bin_dir / "desk-newtool").is_symlink())
+            leftovers = [p for p in root.iterdir() if p.name.startswith(".agent-desk-update-")]
+            self.assertEqual(leftovers, [], "staging directory must be cleaned up")
+
+            # 3) Homebrew and dirty git checkouts refuse cleanly.
+            brew_dir = root / "opt" / "homebrew" / "Cellar" / "agent-desk" / "0.1.0" / "libexec"
+            brew_dir.mkdir(parents=True)
+            with (
+                mock.patch.object(desk, "REPO", brew_dir),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertNotEqual(desk.main(["update"]), 0)
+                self.assertIn("brew upgrade agent-desk", err.getvalue())

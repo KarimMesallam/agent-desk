@@ -32,6 +32,7 @@ pub enum SyncEvent {
     DirectivesChanged(usize),
     TmuxSessions(HashMap<String, TmuxSessionFact>),
     DeskConnected(bool),
+    UpdateAvailable(Option<String>),
 }
 
 pub fn explicit_desk_url() -> Option<String> {
@@ -768,4 +769,34 @@ pub fn post_directive(text: &str, streams: &[String], mode: &str, to: &str) -> R
             .unwrap_or_else(|| format!("HTTP {status}"));
         Err(msg)
     }
+}
+
+
+/// One-shot background check via `desk update --check --cached --json` (24h cached, silent offline,
+/// opt-out via `config.json` `"update_check": false` or `DESK_NO_UPDATE_CHECK=1`).
+pub fn spawn_update_check_once(tx: Sender<SyncEvent>) {
+    if !crate::config::update_check_enabled() {
+        return;
+    }
+    thread::spawn(move || {
+        let bin = desk_bin();
+        let Ok(out) = Command::new(&bin)
+            .args(["update", "--check", "--cached", "--json"])
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return;
+        };
+        if val.get("update_available").and_then(|v| v.as_bool()) == Some(true)
+            && let Some(latest) = val.get("latest").and_then(|v| v.as_str())
+            && !latest.trim().is_empty()
+        {
+            let _ = tx.try_send(SyncEvent::UpdateAvailable(Some(latest.trim().to_string())));
+        }
+    });
 }

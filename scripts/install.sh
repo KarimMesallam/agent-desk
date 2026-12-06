@@ -112,7 +112,7 @@ else
             mv "$tmp/extracted/$sub" "$INSTALL_DIR/$sub"
         fi
     done
-    for meta in LICENSE README.md; do
+    for meta in LICENSE README.md VERSION; do
         if [[ -f "$tmp/extracted/$meta" ]]; then
             mv -f "$tmp/extracted/$meta" "$INSTALL_DIR/$meta"
         fi

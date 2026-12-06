@@ -148,6 +148,8 @@ Keys reserved for the active agent (never intercepted): `Ctrl+C`, `Ctrl+D`, `Ctr
 
 ```bash
 desk init [--project NAME DIR] [--no-agy-hooks] [--no-skill]  # First-time setup
+desk update [--check] [--version vX.Y.Z]                      # Check for or install a newer release
+desk --version                                                # Show installed agent-desk version
 desk uninstall [--dry-run] [--purge] [--keep-bins]            # Surgical uninstall
 desk project NAME DIR [--mkdir]                               # Register a project folder
 desk project NAME --remove                                    # Unregister a project from Desk (files untouched)
@@ -211,6 +213,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 - **`project_colors`**: Optional palette overrides (`mint`, `blue`, `rose`, `amber`, `coral`, or `#RRGGBB`). Unlisted projects get a deterministic accent color.
 - **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or register custom harnesses (for example a local-GPU LLM wrapper with `"exclusive_slot": "gpu"` so only one stream holds your GPU at a time, and an optional `"health_url"` probed with a short timeout to display live online/offline status, context window, and loaded model name in `desk usage` and `desk-ui`).
 - **`sound`**: Optional subtle sonar notification bell when an agent finishes or waits for input (`enabled`, `volume`, and `background_only`). Plays via `paplay`/`pw-play`/`aplay` on Linux/WSL and `afplay` on macOS with zero external audio files.
+- **`update_check`**: Optional 24h cached GitHub release check (defaults to `true`, never auto-installs; disable with `"update_check": false` in `config.json`, via Settings `Alt+,`, or `DESK_NO_UPDATE_CHECK=1`). Run `desk update` when you want to upgrade.
 - **Safe by default**: Agents never launch with permission-bypass flags unless you explicitly pass `--yolo` on `desk new` or add flags to `extra_args` in your own `config.json`.
 
 ## Security & Privacy

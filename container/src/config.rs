@@ -278,6 +278,8 @@ pub struct UserConfig {
     pub project_order: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harnesses: BTreeMap<String, HarnessConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_check: Option<bool>,
     #[serde(default, skip_serializing_if = "SoundConfig::is_default")]
     pub sound: SoundConfig,
     #[serde(default, skip_serializing_if = "FilesConfig::is_empty")]
@@ -415,6 +417,9 @@ fn cleanup_for_save(cfg: &mut UserConfig) {
         .retain(|k, v| !k.trim().is_empty() && (!DEFAULT_AGENTS.contains(&k.as_str()) || !v.is_empty()));
     cfg.project_colors
         .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty() && v.trim() != "auto");
+    if cfg.update_check == Some(true) {
+        cfg.update_check = None;
+    }
     let mut seen_order = std::collections::HashSet::new();
     cfg.project_order = cfg
         .project_order
@@ -667,6 +672,15 @@ impl UserConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_EDITOR_CMD)
     }
+
+    pub fn effective_update_check(&self) -> bool {
+        if let Ok(raw) = std::env::var("DESK_NO_UPDATE_CHECK")
+            && matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        {
+            return false;
+        }
+        self.update_check != Some(false)
+    }
 }
 
 pub fn parse_color(raw: &str) -> Option<Color> {
@@ -865,6 +879,10 @@ pub fn browser_override() -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     })
+}
+
+pub fn update_check_enabled() -> bool {
+    with_config(UserConfig::effective_update_check)
 }
 
 /// Split a shell-quoted argument string into words (supporting single/double quotes and backslash

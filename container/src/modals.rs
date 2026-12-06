@@ -911,7 +911,7 @@ impl SettingsForm {
 
     pub fn row_count(&self) -> usize {
         match self.tab {
-            SettingsTab::General => 6,
+            SettingsTab::General => 7,
             SettingsTab::Interface => 8,
             SettingsTab::Harnesses => 10,
             SettingsTab::Projects => self.projects.len().max(1),

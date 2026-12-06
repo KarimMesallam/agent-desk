@@ -226,6 +226,15 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         ));
     }
 
+    if let Some(ver) = state.fleet.update_available.as_deref()
+        && area.width >= 100
+    {
+        right.push(Span::styled(
+            format!("│ ↑ v{ver} "),
+            Style::default().fg(theme::AMBER),
+        ));
+    }
+
     let live_span = if state.fleet.desk_connected {
         Span::styled("│ ● live ", Style::default().fg(theme::MINT))
     } else {

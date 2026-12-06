@@ -14,8 +14,11 @@ import datetime
 import difflib
 import fcntl
 import glob
+import hashlib
+import hmac
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -24,13 +27,20 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+VERSION_FALLBACK = "0.1.0"
+DEFAULT_REPO_SLUG = "KarimMesallam/agent-desk"
+UPDATE_CHECK_TTL_SECS = 24 * 3600
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+RELEASE_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 AGENTS = ("claude", "codex", "agy", "opencode")
 DEFAULT_HARNESSES: dict[str, dict] = {
     "claude": {"binary": "claude", "claude_like": True, "worktree": True, "extra_args": []},
@@ -5356,6 +5366,7 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
 
 
 def cmd_doctor(_: argparse.Namespace) -> None:
+    print(f"version: agent-desk {desk_version()} ({detect_install_kind()})")
     version = subprocess.run(
         ["tmux", "-V"], capture_output=True, text=True, check=False
     ).stdout.strip()
@@ -5366,11 +5377,418 @@ def cmd_doctor(_: argparse.Namespace) -> None:
     print(f"tmux settings: {REPO / 'tmux' / 'desk.conf'}")
 
 
+def desk_version(repo: Path | None = None) -> str:
+    """Installed agent-desk version (from `VERSION` beside `bin/desk`, else fallback)."""
+    ver_file = (repo or REPO) / "VERSION"
+    try:
+        raw = ver_file.read_text().strip().lstrip("v")
+        if raw:
+            return raw
+    except OSError:
+        pass
+    return VERSION_FALLBACK
+
+
+def parse_semver(raw: str | None) -> tuple[int, int, int] | None:
+    if not isinstance(raw, str):
+        return None
+    m = RELEASE_TAG_RE.match(raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def is_newer_version(latest: str | None, current: str | None) -> bool:
+    lat = parse_semver(latest)
+    cur = parse_semver(current)
+    return lat is not None and cur is not None and lat > cur
+
+
+def detect_install_kind(repo: Path | None = None) -> str:
+    """Classify installation layout: `homebrew`, `git`, or `tarball`."""
+    resolved = (repo or REPO).resolve()
+    as_str = str(resolved)
+    if "Cellar" in resolved.parts or as_str.startswith(
+        ("/opt/homebrew/", "/usr/local/Cellar/", "/home/linuxbrew/")
+    ):
+        return "homebrew"
+    if (resolved / ".git").exists():
+        return "git"
+    return "tarball"
+
+
+def platform_target(sysname: str | None = None, machine: str | None = None) -> str:
+    os_name = (sysname or platform.system()).strip().lower()
+    arch = (machine or platform.machine()).strip().lower()
+    if arch in ("x86_64", "amd64"):
+        arch = "x86_64"
+    elif arch in ("aarch64", "arm64"):
+        arch = "aarch64"
+    else:
+        raise Refused(f"unsupported architecture {arch!r} for prebuilt update")
+    if os_name == "linux":
+        return f"{arch}-unknown-linux-gnu"
+    if os_name == "darwin":
+        return f"{arch}-apple-darwin"
+    raise Refused(f"unsupported OS {os_name!r} for prebuilt update")
+
+
+def update_check_disabled() -> bool:
+    env_flag = os.environ.get("DESK_NO_UPDATE_CHECK", "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    return load_user_config().get("update_check") is False
+
+
+def update_cache_file() -> Path:
+    return home() / "update-check.json"
+
+
+def _repo_slug() -> str:
+    slug = os.environ.get("AGENT_DESK_REPO", DEFAULT_REPO_SLUG).strip() or DEFAULT_REPO_SLUG
+    if not REPO_SLUG_RE.match(slug):
+        raise Refused(f"invalid AGENT_DESK_REPO {slug!r}")
+    return slug
+
+
+def fetch_latest_release(repo_slug: str, timeout: float = 5.0) -> dict:
+    url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"agent-desk/{desk_version()}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode())
+    tag = str(data.get("tag_name") or "").strip()
+    if not parse_semver(tag):
+        raise ValueError(f"unexpected release tag {tag!r}")
+    return {
+        "tag": tag if tag.startswith("v") else f"v{tag}",
+        "version": tag.lstrip("v"),
+        "url": str(data.get("html_url") or f"https://github.com/{repo_slug}/releases/tag/{tag}"),
+    }
+
+
+def check_for_update(*, cached: bool = False, repo: Path | None = None) -> dict:
+    current = desk_version(repo)
+    kind = detect_install_kind(repo)
+    if cached and update_check_disabled():
+        return {
+            "current": current,
+            "latest": None,
+            "update_available": False,
+            "install_kind": kind,
+            "disabled": True,
+        }
+    cache_path = update_cache_file()
+    now = int(time.time())
+    if cached:
+        raw = read_json(cache_path)
+        checked_at = raw.get("checked_at")
+        cached_latest = raw.get("latest")
+        if (
+            isinstance(checked_at, (int, float))
+            and (now - checked_at) < UPDATE_CHECK_TTL_SECS
+            and isinstance(cached_latest, str)
+            and parse_semver(cached_latest)
+        ):
+            return {
+                "current": current,
+                "latest": cached_latest,
+                "update_available": is_newer_version(cached_latest, current),
+                "install_kind": kind,
+                "release_url": raw.get("url") or "",
+                "cached": True,
+            }
+    try:
+        slug = _repo_slug()
+        rel = fetch_latest_release(slug, timeout=2.5 if cached else 8.0)
+    except (OSError, ValueError, urllib.error.URLError, Refused) as why:
+        if cached:
+            return {
+                "current": current,
+                "latest": None,
+                "update_available": False,
+                "install_kind": kind,
+                "error": str(why),
+            }
+        raise Refused(f"could not check for updates: {why}") from why
+    with contextlib.suppress(OSError):
+        write_json(
+            cache_path,
+            {"latest": rel["version"], "url": rel["url"], "checked_at": now},
+        )
+    return {
+        "current": current,
+        "latest": rel["version"],
+        "update_available": is_newer_version(rel["version"], current),
+        "install_kind": kind,
+        "release_url": rel["url"],
+        "cached": False,
+    }
+
+
+def _download_bytes(url: str, timeout: float = 30.0) -> bytes:
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"agent-desk/{desk_version()}"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _verify_sha256(tar_path: Path, sums_text: str, asset_name: str) -> None:
+    expected = ""
+    for line in sums_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1].lstrip("*") == asset_name:
+            expected = parts[0].lower()
+            break
+    if not expected or len(expected) != 64:
+        raise Refused(f"{asset_name} not found in SHA256SUMS")
+    digest = hashlib.sha256()
+    with open(tar_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest().lower()
+    if not hmac.compare_digest(actual, expected):
+        raise Refused(
+            f"SHA256 mismatch for {asset_name} (expected {expected}, got {actual})"
+        )
+
+
+def _safe_extract_tarball(tar_path: Path, dest_dir: Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = dest_dir.resolve()
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk() or member.isdev():
+                raise Refused(f"refusing special archive entry {member.name!r}")
+            raw_name = member.name.strip()
+            if not raw_name or raw_name.startswith("/"):
+                raise Refused(f"refusing absolute archive entry {member.name!r}")
+            parts = PurePosixPath(raw_name).parts
+            if any(part in ("..", "") for part in parts):
+                raise Refused(f"refusing unsafe archive path {member.name!r}")
+            # Strip the single top-level directory (`agent-desk-<target>/`).
+            stripped = parts[1:]
+            if not stripped:
+                continue
+            target = (root_resolved / Path(*stripped)).resolve()
+            if root_resolved not in target.parents and target != root_resolved:
+                raise Refused(f"archive entry escapes destination: {member.name!r}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                with src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                with contextlib.suppress(OSError):
+                    os.chmod(target, member.mode & 0o777 or 0o644)
+
+
+def _atomic_copy_file(src: Path, dst: Path, mode: int | None = None) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.update.{os.getpid()}")
+    try:
+        shutil.copy2(src, tmp)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+
+def _install_staged_tarball(staged_dir: Path, target_repo: Path) -> None:
+    if not (staged_dir / "bin" / "desk").is_file() or not (
+        staged_dir / "bin" / "desk-ui"
+    ).is_file():
+        raise Refused("release archive is missing bin/desk or bin/desk-ui")
+    bin_dst = target_repo / "bin"
+    bin_dst.mkdir(parents=True, exist_ok=True)
+    # Replace each executable atomically via rename so a running desk-ui never hits ETXTBSY.
+    for src in sorted((staged_dir / "bin").iterdir()):
+        if src.is_file():
+            _atomic_copy_file(src, bin_dst / src.name, mode=0o755)
+    handoff = staged_dir / "skills" / "desk" / "scripts" / "handoff"
+    if handoff.is_file():
+        with contextlib.suppress(OSError):
+            os.chmod(handoff, 0o755)
+    for sub in ("tmux", "skills"):
+        src_sub = staged_dir / sub
+        if not src_sub.is_dir():
+            continue
+        dst_sub = target_repo / sub
+        backup = target_repo / f".{sub}.old.{os.getpid()}"
+        moved_old = False
+        try:
+            if dst_sub.exists():
+                os.replace(dst_sub, backup)
+                moved_old = True
+            os.replace(src_sub, dst_sub)
+        except OSError:
+            if moved_old and backup.exists() and not dst_sub.exists():
+                with contextlib.suppress(OSError):
+                    os.replace(backup, dst_sub)
+            raise
+        finally:
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+    for meta in ("VERSION", "LICENSE", "README.md"):
+        src_meta = staged_dir / meta
+        if src_meta.is_file():
+            _atomic_copy_file(src_meta, target_repo / meta, mode=0o644)
+    # Refresh ~/.local/bin symlinks if any existing desk symlink targets this install dir.
+    bin_dir = Path(
+        os.environ.get("AGENT_DESK_BIN_DIR") or (Path.home() / ".local" / "bin")
+    )
+    if bin_dir.is_dir():
+        target_bin_resolved = bin_dst.resolve()
+        links_here = any(
+            (bin_dir / name).is_symlink()
+            and (bin_dir / name).resolve().parent == target_bin_resolved
+            for name in ("desk", "desk-ui")
+        )
+        if links_here:
+            for src in sorted(bin_dst.iterdir()):
+                if src.is_file():
+                    link = bin_dir / src.name
+                    tmp_link = bin_dir / f".{src.name}.link.{os.getpid()}"
+                    with contextlib.suppress(OSError):
+                        tmp_link.symlink_to(src)
+                        os.replace(tmp_link, link)
+
+
+def cmd_update(args: argparse.Namespace) -> None:
+    if args.check:
+        info = check_for_update(cached=args.cached)
+        if args.json:
+            print(json.dumps(info, indent=2))
+            return
+        cur = info["current"]
+        lat = info.get("latest")
+        if info.get("disabled"):
+            print(f"agent-desk v{cur} (update checks disabled)")
+        elif not lat:
+            print(f"agent-desk v{cur} (could not reach GitHub releases)")
+        elif info["update_available"]:
+            hint = (
+                "brew upgrade agent-desk"
+                if info["install_kind"] == "homebrew"
+                else "desk update"
+            )
+            print(f"update available: v{cur} -> v{lat} (run: {hint})")
+        else:
+            print(f"agent-desk v{cur} is up to date")
+        return
+
+    kind = detect_install_kind()
+    if kind == "homebrew":
+        raise Refused("installed via Homebrew: run `brew upgrade agent-desk`")
+    if kind == "git":
+        if args.version:
+            raise Refused(
+                "--version is only for prebuilt release installs (use `git checkout <tag>` in a git clone)"
+            )
+        dirty = subprocess.run(
+            ["git", "-C", str(REPO), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if dirty.returncode != 0:
+            raise Refused(f"git status failed in {REPO}")
+        if dirty.stdout.strip():
+            raise Refused(
+                f"git checkout at {REPO} has uncommitted changes: commit or stash before updating"
+            )
+        pull = subprocess.run(
+            ["git", "-C", str(REPO), "pull", "--ff-only"],
+            check=False,
+        )
+        if pull.returncode != 0:
+            raise Refused("git pull --ff-only failed")
+        build_script = REPO / "scripts" / "build-ui.sh"
+        if build_script.is_file():
+            built = subprocess.run([str(build_script)], check=False)
+            if built.returncode != 0:
+                raise Refused("rebuilding desk-ui failed")
+        print(
+            f"updated git checkout at {REPO} (v{desk_version()}). Restart `desk ui` to load the new binary (running tmux streams stay alive)."
+        )
+        return
+
+    current = desk_version()
+    slug = _repo_slug()
+    if args.version:
+        if not parse_semver(args.version):
+            raise Refused(f"invalid version {args.version!r} (expected e.g. v0.1.1)")
+        tag = args.version if args.version.startswith("v") else f"v{args.version}"
+        target_ver = tag.lstrip("v")
+        release_url = f"https://github.com/{slug}/releases/tag/{tag}"
+    else:
+        try:
+            rel = fetch_latest_release(slug, timeout=8.0)
+        except (OSError, ValueError, urllib.error.URLError) as why:
+            raise Refused(f"could not fetch latest release: {why}") from why
+        tag = rel["tag"]
+        target_ver = rel["version"]
+        release_url = rel["url"]
+        if not is_newer_version(target_ver, current):
+            with contextlib.suppress(OSError):
+                write_json(
+                    update_cache_file(),
+                    {"latest": target_ver, "url": release_url, "checked_at": int(time.time())},
+                )
+            print(f"agent-desk v{current} is already up to date")
+            return
+
+    target = platform_target()
+    asset = f"agent-desk-{target}.tar.gz"
+    base_url = f"https://github.com/{slug}/releases/download/{tag}"
+    staging = REPO.parent / f".agent-desk-update-{os.getpid()}"
+    try:
+        staging.mkdir(parents=True, exist_ok=True)
+        tar_path = staging / asset
+        try:
+            tar_path.write_bytes(_download_bytes(f"{base_url}/{asset}"))
+            sums_text = _download_bytes(f"{base_url}/SHA256SUMS").decode()
+        except (OSError, urllib.error.URLError) as why:
+            raise Refused(f"download failed for {tag}/{asset}: {why}") from why
+        _verify_sha256(tar_path, sums_text, asset)
+        extracted = staging / "extracted"
+        _safe_extract_tarball(tar_path, extracted)
+        _install_staged_tarball(extracted, REPO)
+        with contextlib.suppress(OSError):
+            write_json(
+                update_cache_file(),
+                {"latest": target_ver, "url": release_url, "checked_at": int(time.time())},
+            )
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(
+        f"updated agent-desk v{current} -> v{target_ver}. Restart `desk ui` to load the new TUI (your tmux streams stay alive)."
+    )
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(
         prog="desk",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    top.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"agent-desk {desk_version()}",
     )
     sub = top.add_subparsers(dest="command", required=True)
 
@@ -5736,6 +6154,27 @@ def parser() -> argparse.ArgumentParser:
         help="keep ~/.local/bin/desk* symlinks (remove only hooks and skill integrations)",
     )
     p.set_defaults(run=cmd_uninstall)
+
+    p = sub.add_parser(
+        "update",
+        help="check for or install a newer agent-desk release (verifies SHA256SUMS; streams stay alive)",
+    )
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help="check whether a newer version is available without changing any files",
+    )
+    p.add_argument(
+        "--cached",
+        action="store_true",
+        help="use 24h local cache and stay silent offline (used by desk-ui)",
+    )
+    p.add_argument(
+        "--version",
+        help="install a specific release tag (e.g. v0.1.1) on prebuilt tarball installs",
+    )
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_update)
 
     p = sub.add_parser("doctor", help="what desk can see on this machine")
     p.set_defaults(run=cmd_doctor)
