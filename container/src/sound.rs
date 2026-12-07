@@ -9,10 +9,10 @@ use crossbeam_channel::{Sender, bounded};
 const SAMPLE_RATE: u32 = 44_100;
 const DEBOUNCE: Duration = Duration::from_millis(1500);
 // Pad short chimes with silent lead-in and tail so suspended audio sinks (especially WSLg's
-// `module-rdp-sink`, which wakes from SUSPENDED on first packet) prime cleanly before sample 1
-// of the tone plays and drain without clipping the tail.
-const LEAD_IN_SECS: f64 = 0.14;
-const TAIL_SECS: f64 = 0.20;
+// `module-rdp-sink`, which wakes from SUSPENDED over RDP on first packet) stabilize their clock
+// and buffer before sample 1 of the tone plays and drain cleanly without clipping the tail.
+const LEAD_IN_SECS: f64 = 0.28;
+const TAIL_SECS: f64 = 0.28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BellKind {
@@ -133,7 +133,9 @@ fn play_wav(path: &Path) {
     let candidates: &[(&str, &[&str])] = &[("afplay", &[])];
     #[cfg(not(target_os = "macos"))]
     let candidates: &[(&str, &[&str])] = &[
-        ("paplay", &["--latency-msec=100"]),
+        // Use a generous buffer (250ms) so virtual/RDP sinks (WSLg `module-rdp-sink`) never
+        // underrun or jitter mid-chime; fall back to default paplay/pw-play/aplay if unsupported.
+        ("paplay", &["--latency-msec=250"]),
         ("paplay", &[]),
         ("pw-play", &[]),
         ("aplay", &["-q"]),
@@ -180,15 +182,20 @@ fn add_sonar_note(buf: &mut [f64], start_s: f64, freq: f64, dur_s: f64, amp: f64
     let sr = SAMPLE_RATE as f64;
     let offset = (start_s * sr) as usize;
     let n = (dur_s * sr) as usize;
-    let att_n = (0.005 * sr).max(1.0);
-    let tail_n = (0.025 * sr).max(1.0) as usize;
+    let att_n = (0.012 * sr).max(1.0) as usize;
+    let tail_n = (0.035 * sr).max(1.0) as usize;
     for i in 0..n {
         let idx = offset + i;
         if idx >= buf.len() {
             break;
         }
         let t = i as f64 / sr;
-        let a_env = (i as f64 / att_n).min(1.0);
+        // Smooth raised-cosine (Hann) attack and release envelopes prevent onset/offset clicks.
+        let a_env = if i < att_n {
+            0.5 * (1.0 - (PI * i as f64 / att_n as f64).cos())
+        } else {
+            1.0
+        };
         let r_env = if i + tail_n < n {
             1.0
         } else {
