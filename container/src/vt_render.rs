@@ -245,7 +245,7 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
         let has_pi_footer = ((bot + 1)..screen_lines.min(bot + 5)).any(|r_idx| {
             let row = &grid[Line(r_idx as i32)];
             let mut s = String::new();
-            for c in 0..cols.min(60) {
+            for c in 0..cols {
                 let ch = row[Column(c)].c;
                 if ch != '\0' {
                     s.push(ch);

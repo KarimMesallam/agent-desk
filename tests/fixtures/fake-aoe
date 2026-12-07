@@ -1,12 +1,26 @@
 #!/bin/sh
 # Stands in for Agent of Empires' `aoe` CLI in tests: records each call in $FAKE_AOE_LOG and answers like aoe 1.26.
 printf '%s\n' "$*" >> "$FAKE_AOE_LOG"
+# On a loaded box tmux's server start can fail once; retry so the stand-in never silently
+# leaves desk asking about a session that was never created.
+start_session() {
+  name=$1; shift
+  tries=0
+  until tmux -L "$DESK_TMUX_SOCKET" new-session -d -s "$name" "$@"; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 10 ]; then
+      echo "tmux new-session -s $name failed" >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+}
 case "$1 $2" in
   "add "*)
     # `aoe add <dir> -t <title> ... --launch` starts the session in tmux, as aoe does.
-    tmux -L "$DESK_TMUX_SOCKET" new-session -d -s "aoe_${4}_1a2b3c4d" -c "$2" "cat"
+    start_session "aoe_${4}_1a2b3c4d" -c "$2" "cat"
     printf '  Group:   \n  ID:      1a2b3c4d5e6f7a8b\n  Cmd:     claude\n' ;;
   "session show") printf '{"id": "%s", "status": "idle", "agent_session_id": "claude-conv-1"}\n' "$3" ;;
   "session stop") tmux -L "$DESK_TMUX_SOCKET" kill-session -t "=aoe_t-a_1a2b3c4d"; echo "Stopped" ;;
-  "session start") tmux -L "$DESK_TMUX_SOCKET" new-session -d -s "aoe_t-a_1a2b3c4d" "cat"; echo "Started" ;;
+  "session start") start_session "aoe_t-a_1a2b3c4d" "cat"; echo "Started" ;;
 esac

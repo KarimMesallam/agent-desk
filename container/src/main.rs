@@ -1014,7 +1014,10 @@ fn clear_prompt_outcome(
         state.toast = Some(Toast::info("No active terminal to clear"));
         return None;
     }
-    if matches!(stream.normalized_label(), "Working" | "Needs you") {
+    let is_pi = crate::config::harness_is_pi_like(&stream.agent);
+    if stream.normalized_label() == "Needs you"
+        || (!is_pi && stream.normalized_label() == "Working")
+    {
         state.pending_prompt_clear = None;
         state.toast = Some(Toast::info(
             "Agent is busy or waiting on a dialog — use Esc or Ctrl+C directly",
@@ -1153,7 +1156,10 @@ fn tick_pending_prompt_clear_with_box(
         && matches!(state.focus, FocusTarget::Stage(_))
         && state.active_stream_id() == Some(pending.stream_id.as_str())
         && state.fleet.streams.get(&pending.stream_id).is_some_and(|s| {
-            s.is_open_live() && !matches!(s.normalized_label(), "Working" | "Needs you")
+            let is_pi = crate::config::harness_is_pi_like(&s.agent);
+            s.is_open_live()
+                && s.normalized_label() != "Needs you"
+                && (is_pi || s.normalized_label() != "Working")
         });
     if !still_active {
         dismiss_clearing_toast(state);

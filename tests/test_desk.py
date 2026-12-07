@@ -1815,14 +1815,20 @@ class Cleared(unittest.TestCase):
         desk.write_json(desk.config_file(), {"shop": self.home.name})
         desk.write_json(desk.registry_file(), {"shop/work": self.entry})
         desk.start(self.entry, resume=False)
-        deadline = time.monotonic() + 10
+        # A loaded box can take seconds to get the wrapper shell to the agent, so the deadline is
+        # generous; a dead agent fails fast below instead of spinning the deadline out.
+        deadline = time.monotonic() + 30
         # Wait until FAKE_AGENT_CMD actually prints its prompt (not just a transient .bashrc child).
+        screen = ""
         while True:
-            sess = desk.open_sessions()["shop/work"]
-            screen = desk.tmux("capture-pane", "-p", "-t", sess["pane"], check=False).stdout
-            if "Which size?" in screen and not desk.agent_exited(sess):
-                break
-            self.assertLess(time.monotonic(), deadline, f"the agent never started: {sess!r}")
+            sess = desk.open_sessions().get("shop/work")
+            if sess is not None:
+                screen = desk.tmux("capture-pane", "-p", "-t", sess["pane"], check=False).stdout
+                if "Which size?" in screen and not desk.agent_exited(sess):
+                    break
+                if "[desk] the agent exited" in screen:
+                    self.fail(f"the agent exited before the prompt: {sess!r}\n{screen}")
+            self.assertLess(time.monotonic(), deadline, f"the agent never started: {sess!r}\n{screen}")
             time.sleep(0.05)
         pane = desk.open_sessions()["shop/work"]["pane"]
         pid = int(desk.tmux("display-message", "-p", "-t", pane, "#{pane_pid}").stdout)
