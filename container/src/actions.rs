@@ -45,6 +45,10 @@ pub enum ActionCmd {
     RestoreAllStopped {
         ids: Vec<String>,
     },
+    ReloadStream {
+        id: String,
+        force: bool,
+    },
     EndOutsideTab {
         session_id: String,
         now: bool,
@@ -121,6 +125,8 @@ pub struct ActionOutcome {
     pub only_focus_if_still_active: bool,
     pub renamed: Option<(String, String)>,
     pub detach_session: Option<String>,
+    /// Detach only the agent's tmux view PTY (leaving any open companion shell drawer intact).
+    pub detach_agent_only: Option<String>,
     pub removed_stream: Option<String>,
     pub removed_project: Option<String>,
     pub finished_restores: Vec<String>,
@@ -299,6 +305,27 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
             },
             Err(e) => err_outcome(e),
         },
+        ActionCmd::ReloadStream { id, force } => {
+            let mut args = vec!["reload".into(), id.clone()];
+            if force {
+                args.push("--force".into());
+            }
+            match run_desk(bin, &args) {
+                Ok(msg) => ActionOutcome {
+                    ok: true,
+                    message: if msg.trim().is_empty() {
+                        format!("Reloaded {id}")
+                    } else {
+                        msg
+                    },
+                    detach_agent_only: Some(id.clone()),
+                    open_stream: Some((id, OpenTarget::Focus)),
+                    only_focus_if_still_active: true,
+                    ..Default::default()
+                },
+                Err(e) => err_outcome(e),
+            }
+        }
         ActionCmd::RemoveStream { id, park } => {
             let mut args = vec!["rm".into(), id.clone()];
             if park {

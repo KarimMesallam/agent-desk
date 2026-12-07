@@ -26,6 +26,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
             ModalState::ResumeChat(f) => render_resume_chat(frame, area, state, f),
             ModalState::Rename(f) => render_rename(frame, area, f),
             ModalState::Close(c) => render_close(frame, area, c),
+            ModalState::ConfirmReload { stream_id, agent } => {
+                render_confirm_reload(frame, area, stream_id, agent)
+            }
             ModalState::MoveTab(f) => render_move_tab(frame, area, f),
             ModalState::SwitchHarness(f) => render_switch(frame, area, state, f),
             ModalState::Directive(f) => render_directive(frame, area, state, f),
@@ -727,6 +730,39 @@ fn render_rename(frame: &mut Frame, area: Rect, f: &RenameForm) {
         )));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_confirm_reload(frame: &mut Frame, area: Rect, stream_id: &str, agent: &str) {
+    let rect = centered(area, 62, 10);
+    frame.render_widget(Clear, rect);
+    let title = format!("Reload Harness — {stream_id}");
+    let block = modal_block(&title);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let label = crate::config::harness_display_label(agent);
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  ⚠ ", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{label} is currently working in {stream_id}."),
+                Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            "  Reloading now will interrupt the current turn and restart on the saved conversation.",
+            Style::default().fg(theme::QUIET),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Enter / y ", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled("Force reload    ", Style::default().fg(theme::TEXT)),
+            Span::styled("Esc / n ", Style::default().fg(theme::MUTED).add_modifier(Modifier::BOLD)),
+            Span::styled("Cancel", Style::default().fg(theme::QUIET)),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_close(frame: &mut Frame, area: Rect, c: &ClosePrompt) {
@@ -2072,6 +2108,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Alt+n / Alt+N", "New stream modal / New project modal (Ctrl+Space P)"),
         ("Alt+o / Ctrl+Space o", "Resume past chat (Claude, agy, Codex) into a Desk stream"),
         ("Alt+r / F2 / Ctrl+Space $", "Rename current stream live (zero agent restart)"),
+        ("Alt+R (Shift+R)", "Reload current harness in-place on saved conversation"),
         ("Alt+x / Ctrl+Space X", "Close modal (Park / Remove / End / Move)"),
         ("Alt+s", "Switch harness (claude ↔ codex ↔ agy ↔ local claude-like)"),
         ("Alt+g / Ctrl+Space b", "Broadcast directive (stream, project, or all)"),

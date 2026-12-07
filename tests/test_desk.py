@@ -4297,3 +4297,46 @@ class ContainerIntegration(unittest.TestCase):
                 ):
                     self.assertEqual(desk.main(["restore", "webapp/gem"]), 0)
                 self.assertEqual(gem_restores[-1], ("webapp/gem", True))
+
+                # `desk reload`: refuses Working stream without --force, succeeds with --force,
+                # and reloads an idle Pi stream in-place with resume=True.
+                desk.write_json(
+                    state / "streams.json",
+                    {
+                        "webapp/pi": {
+                            "id": "webapp/pi",
+                            "project": "webapp",
+                            "stream": "pi",
+                            "dir": str(proj),
+                            "parked": False,
+                            "history": [desk.segment("pi", None)],
+                        },
+                    },
+                )
+                live_sessions = {desk.tmux_name("webapp/pi"): {"command": "pi", "pane": "%77"}}
+                reloaded: list[tuple[str, bool]] = []
+                stopped: list[str] = []
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value=dict(live_sessions)),
+                    mock.patch.object(desk, "claude_agents", return_value={}),
+                    mock.patch.object(desk, "state_of", return_value=("Working", "running")),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    self.assertEqual(desk.main(["reload", "webapp/pi"]), 1)
+
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value=dict(live_sessions)),
+                    mock.patch.object(desk, "claude_agents", return_value={}),
+                    mock.patch.object(desk, "state_of", return_value=("Working", "running")),
+                    mock.patch.object(desk, "remember_conversation", return_value=None),
+                    mock.patch.object(desk, "stop_agent", side_effect=lambda e: stopped.append(e["id"])),
+                    mock.patch.object(
+                        desk,
+                        "start",
+                        side_effect=lambda e, resume=False, **kw: reloaded.append((e["id"], resume)),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(desk.main(["reload", "webapp/pi", "--force"]), 0)
+                self.assertEqual(stopped, ["webapp/pi"])
+                self.assertEqual(reloaded, [("webapp/pi", True)])

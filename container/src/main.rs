@@ -421,6 +421,11 @@ fn apply_action_outcome(
         state.pending_shell_stage.remove(&id);
         state.shell_cwd_overrides.remove(&id);
     }
+    if let Some(id) = outcome.detach_agent_only {
+        if let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target()) {
+            pty_pool.detach(&sess);
+        }
+    }
     if let Some((old_id, new_id)) = outcome.renamed {
         if let Some(sess) = state.fleet.streams.get(&old_id).and_then(|s| s.session_target()) {
             pty_pool.detach(&sess);
@@ -1502,6 +1507,30 @@ fn reorder_rail_project(state: &mut AppState, rows: &[RailRow], delta: isize) {
     }
 }
 
+fn request_reload_stream(state: &mut AppState, workers: &Workers) {
+    let Some(s) = target_stream_for_action(state) else {
+        state.toast = Some(Toast::error("No active stream to reload"));
+        return;
+    };
+    if !s.in_desk {
+        state.toast = Some(Toast::error("Reload works on Desk streams only"));
+        return;
+    }
+    if s.normalized_label() == "Working" {
+        state.modal = Some(ModalState::ConfirmReload {
+            stream_id: s.id,
+            agent: s.agent,
+        });
+        return;
+    }
+    let id = s.id;
+    state.toast = Some(Toast::info(format!("Reloading {id}…")));
+    let _ = workers.action_tx.send(ActionCmd::ReloadStream {
+        id,
+        force: false,
+    });
+}
+
 fn request_restore_stream(id: String, state: &mut AppState, workers: &Workers) {
     if state.restoring_streams.contains(&id) {
         state.toast = Some(Toast::info(format!("Already restoring {id}…")));
@@ -1761,6 +1790,10 @@ fn handle_key(
             }
             KeyCode::Char('r') => {
                 open_rename_modal(state);
+                return;
+            }
+            KeyCode::Char('R') => {
+                request_reload_stream(state, workers);
                 return;
             }
             KeyCode::Char('x') => {
@@ -2617,6 +2650,19 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             }
             _ => {}
         },
+        ModalState::ConfirmReload { stream_id, .. } => match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => return,
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                let id = stream_id.clone();
+                state.toast = Some(Toast::info(format!("Reloading {id}…")));
+                let _ = workers.action_tx.send(ActionCmd::ReloadStream {
+                    id,
+                    force: true,
+                });
+                return;
+            }
+            _ => {}
+        },
         ModalState::Palette(p) => {
             let items = p.filtered_items(state);
             match key.code {
@@ -2673,6 +2719,7 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
                 request_restore_stream(s.id, state, workers);
             }
         }
+        PaletteAction::ReloadStream => request_reload_stream(state, workers),
         PaletteAction::RestoreAllStopped => request_restore_all_stopped(state, workers),
         PaletteAction::SwitchHarness => open_switch_modal(state),
         PaletteAction::BroadcastDirective => {

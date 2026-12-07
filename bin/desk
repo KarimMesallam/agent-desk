@@ -4005,6 +4005,106 @@ def cmd_park(args: argparse.Namespace) -> None:
     )
 
 
+def _should_resume_entry(
+    registry: dict,
+    entry: dict,
+    harnesses: dict[str, dict],
+    conversation: str | None,
+) -> bool:
+    """Decide whether `start()` should pass resume flags for `entry`."""
+    if runner_of(entry) == "aoe":
+        return bool(entry.get("aoe"))
+    harness = harness_of(entry)
+    if harness in gemini_like_harnesses():
+        return bool(conversation) and has_gemini_conversation(conversation)
+    if harness in claude_like_harnesses():
+        return bool(conversation) and has_conversation(conversation)
+    harness_spec = harnesses.get(harness) or {}
+    same_dir_peer = any(
+        other["id"] != entry["id"]
+        and other.get("dir") == entry.get("dir")
+        and harness_of(other) == harness
+        for other in registry.values()
+    )
+    custom_resume = harness_spec.get("resume_args")
+    custom_needs_conv = isinstance(custom_resume, list) and any(
+        "{conversation}" in str(tok) for tok in custom_resume
+    )
+    can_resume_by_dir = not same_dir_peer and (
+        harness in opencode_like_harnesses()
+        or harness == "pi"
+        or (
+            isinstance(custom_resume, list)
+            and bool(custom_resume)
+            and not custom_needs_conv
+        )
+    )
+    return can_resume_by_dir or bool(conversation)
+
+
+def cmd_reload(args: argparse.Namespace) -> None:
+    """Restart a stream's harness in place on its saved conversation (e.g. after updating skills/settings/Node)."""
+    registry = read_json(registry_file())
+    entry = lookup(registry, args.stream)
+    sessions = open_sessions()
+    harnesses = configured_harnesses()
+    harness = harness_of(entry)
+
+    # Guard against interrupting a mid-turn agent unless --force is passed.
+    name = session_name(entry, sessions)
+    if name in sessions and not args.force:
+        state_label, _ = state_of(entry, sessions, claude_agents())
+        if state_label == "Working":
+            raise Refused(
+                f"{entry['id']} is currently working; pass --force to reload anyway"
+            )
+
+    # Capture conversation ID before stopping so Codex/Agy/Claude/Gemini resume cleanly.
+    conversation = remember_conversation(registry, entry)
+    if name in sessions:
+        stop_agent(entry)
+        sessions.pop(name, None)
+
+    if harness in gpu_slot_harnesses():
+        holder = local_slot_holder(registry, sessions)
+        if holder and holder != entry["id"]:
+            raise Refused(
+                f"the local GPU slot is exclusive and {holder} is using it: "
+                f"desk park {holder} first"
+            )
+
+    resume = _should_resume_entry(registry, entry, harnesses, conversation)
+    start(entry, resume=resume)
+    entry["parked"] = False
+    current(entry).pop("reading", None)
+    sid = entry["id"]
+    saved_conv = conversation_of(entry)
+    saved_aoe = entry.get("aoe")
+
+    def _mark_reloaded(
+        disk: dict,
+        _sid: str = sid,
+        _conv: str | None = saved_conv,
+        _aoe: str | None = saved_aoe,
+    ) -> bool:
+        d_entry = disk.get(_sid)
+        if not d_entry:
+            return False
+        d_entry["parked"] = False
+        current(d_entry).pop("reading", None)
+        if _conv and conversation_of(d_entry) != _conv:
+            current(d_entry)["conversation"] = _conv
+        if _aoe is not None:
+            d_entry["aoe"] = _aoe
+        return True
+
+    update_registry(_mark_reloaded)
+    print(
+        f"{entry['id']} reloaded"
+        + ("" if resume else " (no saved conversation yet, started fresh)")
+    )
+
+
 def cmd_restore(args: argparse.Namespace) -> None:
     registry = read_json(registry_file())
     sessions = open_sessions()
@@ -4052,47 +4152,7 @@ def cmd_restore(args: argparse.Namespace) -> None:
             kill_session_tree(exited_session)
             sessions.pop(exited_session, None)
         conversation = remember_conversation(registry, entry)
-        harness_spec = harnesses.get(harness) or {}
-        same_dir_peer = any(
-            other["id"] != entry["id"]
-            and other.get("dir") == entry.get("dir")
-            and harness_of(other) == harness
-            for other in registry.values()
-        )
-        custom_resume = harness_spec.get("resume_args")
-        custom_needs_conv = isinstance(custom_resume, list) and any(
-            "{conversation}" in str(tok) for tok in custom_resume
-        )
-        can_resume_by_dir = not same_dir_peer and (
-            harness in opencode_like_harnesses()
-            or harness == "pi"
-            or (
-                isinstance(custom_resume, list)
-                and bool(custom_resume)
-                and not custom_needs_conv
-            )
-        )
-        has_gemini_session = bool(conversation) and has_gemini_conversation(
-            conversation
-        )
-        resume = (
-            bool(entry.get("aoe"))
-            if runner_of(entry) == "aoe"
-            else (
-                has_gemini_session
-                if harness in gemini_like_harnesses()
-                else (
-                    can_resume_by_dir
-                    or (
-                        bool(conversation)
-                        and (
-                            harness not in claude_like_harnesses()
-                            or has_conversation(conversation)
-                        )
-                    )
-                )
-            )
-        )
+        resume = _should_resume_entry(registry, entry, harnesses, conversation)
         try:
             start(entry, resume=resume)
         except Refused as why:
@@ -6339,6 +6399,14 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("streams", nargs="*")
     p.set_defaults(run=cmd_restore)
+
+    p = sub.add_parser(
+        "reload",
+        help="restart a stream's harness in place on its saved conversation (pick up updated skills/settings)",
+    )
+    p.add_argument("stream")
+    p.add_argument("--force", action="store_true", help="reload even if the agent is currently working")
+    p.set_defaults(run=cmd_reload)
 
     p = sub.add_parser(
         "rm", help="forget a stream: a parked one, or an open one with --park"
