@@ -98,7 +98,7 @@ impl SoundPlayer {
                             continue;
                         }
                         *last = Some(now);
-                        play_bell(kind, cur_vol, path, win_path);
+                        play_bell(kind, cur_vol, force, path, win_path);
                     }
                 }
             }
@@ -267,7 +267,64 @@ fn try_play_via_mobile_bridge(kind: BellKind, volume: f64) -> bool {
     req.send(body.as_bytes()).is_ok()
 }
 
-fn play_bell(kind: BellKind, volume: f64, path: &Path, win_path: Option<&str>) {
+/// Cross-instance local bell dedupe: atomically claim a 1.5s bell slot via a lockfile +
+/// millisecond timestamp so multiple local `desk-ui` windows never double-ring the host speakers.
+fn claim_local_bell_slot(dir: &Path, now_ms: u64, window_ms: u64) -> bool {
+    let lock_path = dir.join("agent-desk-bell-local.lock");
+    let stamp_path = dir.join("agent-desk-bell-local.stamp");
+
+    // Acquire lockfile with stale-lock recovery (> 5s old).
+    let mut locked = false;
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(_) => {
+                locked = true;
+                break;
+            }
+            Err(_) if attempt == 0 => {
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().unwrap_or_default() > Duration::from_secs(5)
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                // Another local instance is actively ringing right now -> dedupe!
+                return false;
+            }
+            Err(_) => return false,
+        }
+    }
+    if !locked {
+        return false;
+    }
+
+    let prev_ms = std::fs::read_to_string(&stamp_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let allow = now_ms.saturating_sub(prev_ms) >= window_ms;
+    if allow {
+        let _ = std::fs::write(&stamp_path, format!("{now_ms}\n"));
+    }
+    let _ = std::fs::remove_file(&lock_path);
+    allow
+}
+
+fn local_bell_state_dir() -> PathBuf {
+    std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn play_bell(kind: BellKind, volume: f64, force: bool, path: &Path, win_path: Option<&str>) {
     #[cfg(not(test))]
     if crate::links::is_ssh_session() {
         if !try_play_via_mobile_bridge(kind, volume) {
@@ -279,6 +336,15 @@ fn play_bell(kind: BellKind, volume: f64, path: &Path, win_path: Option<&str>) {
         return;
     }
     let _ = (kind, volume);
+    if !force {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if !claim_local_bell_slot(&local_bell_state_dir(), now_ms, DEBOUNCE.as_millis() as u64) {
+            return;
+        }
+    }
     play_wav(path, win_path);
 }
 
@@ -449,5 +515,19 @@ mod tests {
         assert_eq!(BellKind::merge(Some(BellKind::Done), Some(BellKind::Waiting)), Some(BellKind::Waiting));
         assert_eq!(BellKind::merge(Some(BellKind::Waiting), Some(BellKind::Done)), Some(BellKind::Waiting));
         assert_eq!(BellKind::merge(None, Some(BellKind::Done)), Some(BellKind::Done));
+    }
+
+    #[test]
+    fn local_bell_slot_dedupes_within_window_and_allows_after() {
+        let dir = std::env::temp_dir().join(format!("desk-bell-dedupe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(claim_local_bell_slot(&dir, 10_000, 1500));
+        assert!(!claim_local_bell_slot(&dir, 10_500, 1500));
+        assert!(!claim_local_bell_slot(&dir, 11_499, 1500));
+        assert!(claim_local_bell_slot(&dir, 11_500, 1500));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

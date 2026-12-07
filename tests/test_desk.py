@@ -4627,3 +4627,40 @@ class ContainerIntegration(unittest.TestCase):
                     any("Enter" in call for call in tmux_calls),
                     "desk paste must never press Enter",
                 )
+
+    def test_replace_stale_local_ui_terminates_old_local_and_skips_ssh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            pid_file = state / "local-ui.pid"
+            pid_file.write_text("424242\n", encoding="utf-8")
+
+            # 1) SSH session must never touch local-ui.pid or kill local desk-ui
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"DESK_HOME": str(state), "SSH_CONNECTION": "100.1.1.1 1 100.2.2.2 22"},
+                    clear=False,
+                ),
+                mock.patch.object(desk.os, "kill") as m_kill,
+            ):
+                desk._replace_stale_local_ui()
+                m_kill.assert_not_called()
+                self.assertEqual(pid_file.read_text().strip(), "424242")
+
+            # 2) Local launch terminates verified older desk-ui and writes current PID
+            env_clean = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("SSH_CONNECTION", "SSH_TTY", "DESK_MULTI_UI")
+            }
+            env_clean["DESK_HOME"] = str(state)
+            with (
+                mock.patch.dict(os.environ, env_clean, clear=True),
+                mock.patch.object(desk, "_pid_is_desk_ui", return_value=True),
+                mock.patch.object(desk, "still_running", return_value=False),
+                mock.patch.object(desk.os, "kill") as m_kill,
+            ):
+                desk._replace_stale_local_ui()
+                m_kill.assert_called_once_with(424242, desk.signal.SIGTERM)
+                self.assertEqual(pid_file.read_text().strip(), str(os.getpid()))

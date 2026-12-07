@@ -4659,6 +4659,47 @@ def cmd_end(args: argparse.Namespace) -> None:
     print(f"ended {name}; its conversation is kept: claude --resume {session_id}")
 
 
+def _pid_is_desk_ui(pid: int) -> bool:
+    """Verify `pid` is actually a running `desk-ui` process (guards against PID reuse)."""
+    if Path("/proc").is_dir():
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return False
+        return b"desk-ui" in cmdline
+    done = subprocess.run(
+        ["ps", "-o", "command=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return "desk-ui" in done.stdout
+
+
+def _replace_stale_local_ui() -> None:
+    """Close any previous local (non-SSH) `desk-ui` instance before exec'ing a new one,
+    leaving SSH/mobile sessions untouched. Opt out with DESK_MULTI_UI=1."""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return
+    if os.environ.get("DESK_MULTI_UI", "").strip().lower() in ("1", "true", "yes"):
+        return
+    pid_file = home() / "local-ui.pid"
+    if pid_file.is_file():
+        try:
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            old_pid = 0
+        if old_pid > 1 and old_pid != os.getpid() and _pid_is_desk_ui(old_pid):
+            with contextlib.suppress(OSError):
+                os.kill(old_pid, signal.SIGTERM)
+            deadline = time.monotonic() + 0.6
+            while still_running(old_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+    with contextlib.suppress(OSError):
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+
 def cmd_ui(args: argparse.Namespace) -> None:
     """Launch the native Rust harness container (`bin/desk-ui`)."""
     binary = os.environ.get("DESK_UI_BIN") or str(REPO / "bin" / "desk-ui")
@@ -4666,6 +4707,8 @@ def cmd_ui(args: argparse.Namespace) -> None:
         raise Refused(
             f"harness container binary not built yet ({binary}): run {REPO / 'scripts' / 'build-ui.sh'}"
         )
+    if not getattr(args, "popup", False):
+        _replace_stale_local_ui()
     argv = [binary, "--mode", args.mode]
     if getattr(args, "popup", False):
         argv.append("--popup")
