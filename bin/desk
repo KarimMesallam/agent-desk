@@ -582,8 +582,8 @@ def agent_command(
             command += ["--worktree", worktree]
         first = ["-i", prompt] if prompt else []
     elif agent in pi_like_harnesses():
-        if resume and conversation:
-            command = [binary, "--session", conversation]
+        if conversation:
+            command = [binary, "--session-id", conversation]
         elif resume:
             command = [binary, "--continue"]
         else:
@@ -772,30 +772,6 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
             made = _agy_transcript_started(conversation)
             if made >= since:
                 found.append((made, conversation.name))
-    elif seg["agent"] in pi_like_harnesses():
-        folder = os.path.realpath(entry["dir"])
-        pi_root = _pi_sessions_root()
-        if pi_root.is_dir():
-            for path in pi_root.glob("*/*.jsonl"):
-                try:
-                    with path.open(encoding="utf-8") as fh:
-                        first_line = fh.readline()
-                    hdr = json.loads(first_line) if first_line else None
-                except (OSError, ValueError):
-                    continue
-                if not isinstance(hdr, dict) or hdr.get("type") != "session":
-                    continue
-                sid = str(hdr.get("id") or "").strip()
-                cwd = str(hdr.get("cwd") or "").strip()
-                started_at = epoch(str(hdr.get("timestamp") or "1970-01-01T00:00:00"))
-                if (
-                    sid
-                    and sid not in claimed
-                    and cwd
-                    and os.path.realpath(cwd) == folder
-                    and started_at >= since
-                ):
-                    found.append((started_at, sid))
     return min(found)[1] if found else None
 
 
@@ -830,10 +806,7 @@ def remember_conversation(registry: dict, entry: dict, wait: float = 0) -> str |
                     return root_cid
 
     deadline = time.monotonic() + wait
-    while conversation_of(entry) is None and (
-        harness_of(entry) in ("codex", "agy")
-        or harness_of(entry) in pi_like_harnesses()
-    ):
+    while conversation_of(entry) is None and harness_of(entry) in ("codex", "agy"):
         found = find_conversation(entry, registry)
         if found:
             current(entry)["conversation"] = found
@@ -2260,6 +2233,7 @@ def cmd_new(args: argparse.Namespace) -> None:
                 if (
                     args.agent in claude_like_harnesses()
                     or args.agent in gemini_like_harnesses()
+                    or args.agent in pi_like_harnesses()
                 )
                 and runner == "tmux"
                 else None,
@@ -4051,7 +4025,9 @@ def cmd_switch(args: argparse.Namespace) -> None:
     )
     conversation = before and before.get("conversation")
     if not conversation and (
-        to in claude_like_harnesses() or to in gemini_like_harnesses()
+        to in claude_like_harnesses()
+        or to in gemini_like_harnesses()
+        or to in pi_like_harnesses()
     ):
         conversation = str(uuid.uuid4())
     seg = segment(to, conversation)
@@ -4360,9 +4336,6 @@ def _should_resume_entry(
     entry: dict,
     harnesses: dict[str, dict],
     conversation: str | None,
-    *,
-    is_reload: bool = False,
-    open_sess: dict[str, dict] | None = None,
 ) -> bool:
     """Decide whether `start()` should pass resume flags for `entry`."""
     if runner_of(entry) == "aoe":
@@ -4373,28 +4346,12 @@ def _should_resume_entry(
     if harness in claude_like_harnesses():
         return bool(conversation) and has_conversation(conversation)
     harness_spec = harnesses.get(harness) or {}
-    my_started = int(current(entry).get("started") or 0)
-    if is_reload:
-        # When reloading a live stream, only another *live* same-harness peer or a peer started
-        # after this stream can own a newer `--continue` session in the same folder.
-        sess = open_sess or {}
-        same_dir_peer = any(
-            other["id"] != entry["id"]
-            and other.get("dir") == entry.get("dir")
-            and harness_of(other) == harness
-            and (
-                session_name(other, sess) in sess
-                or int(current(other).get("started") or 0) > my_started
-            )
-            for other in registry.values()
-        )
-    else:
-        same_dir_peer = any(
-            other["id"] != entry["id"]
-            and other.get("dir") == entry.get("dir")
-            and harness_of(other) == harness
-            for other in registry.values()
-        )
+    same_dir_peer = any(
+        other["id"] != entry["id"]
+        and other.get("dir") == entry.get("dir")
+        and harness_of(other) == harness
+        for other in registry.values()
+    )
     custom_resume = harness_spec.get("resume_args")
     custom_needs_conv = isinstance(custom_resume, list) and any(
         "{conversation}" in str(tok) for tok in custom_resume
@@ -4449,14 +4406,7 @@ def cmd_reload(args: argparse.Namespace) -> None:
     stop_agent(entry)
     sessions.pop(name, None)
 
-    resume = _should_resume_entry(
-        registry,
-        entry,
-        harnesses,
-        conversation,
-        is_reload=True,
-        open_sess=sessions,
-    )
+    resume = _should_resume_entry(registry, entry, harnesses, conversation)
     try:
         start(entry, resume=resume)
     except Refused as why:
