@@ -772,6 +772,28 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
             made = _agy_transcript_started(conversation)
             if made >= since:
                 found.append((made, conversation.name))
+    elif seg["agent"] in pi_like_harnesses():
+        folder = os.path.realpath(entry["dir"])
+        pi_root = _pi_sessions_root()
+        if pi_root.is_dir():
+            for path in pi_root.glob("*/*.jsonl"):
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime < since:
+                    continue
+                meta = _pi_session_meta(path)
+                if not meta:
+                    continue
+                sid, cwd, preview = meta
+                if (
+                    sid not in claimed
+                    and preview
+                    and cwd
+                    and os.path.realpath(cwd) == folder
+                ):
+                    found.append((-mtime, sid))
     return min(found)[1] if found else None
 
 
@@ -806,7 +828,10 @@ def remember_conversation(registry: dict, entry: dict, wait: float = 0) -> str |
                     return root_cid
 
     deadline = time.monotonic() + wait
-    while conversation_of(entry) is None and harness_of(entry) in ("codex", "agy"):
+    while conversation_of(entry) is None and (
+        harness_of(entry) in ("codex", "agy")
+        or harness_of(entry) in pi_like_harnesses()
+    ):
         found = find_conversation(entry, registry)
         if found:
             current(entry)["conversation"] = found
@@ -4343,8 +4368,10 @@ def _should_resume_entry(
     if harness in claude_like_harnesses():
         return bool(conversation) and has_conversation(conversation)
     harness_spec = harnesses.get(harness) or {}
+    # Only other *active* (non-parked) peers in the same folder can collide on `--continue`.
     same_dir_peer = any(
         other["id"] != entry["id"]
+        and not other.get("parked")
         and other.get("dir") == entry.get("dir")
         and harness_of(other) == harness
         for other in registry.values()
@@ -4398,7 +4425,7 @@ def cmd_reload(args: argparse.Namespace) -> None:
                 f"desk park {holder} first"
             )
 
-    # Capture conversation ID before stopping so Codex/Agy/Claude/Gemini resume cleanly.
+    # Capture conversation ID before stopping so Codex/Agy/Claude/Gemini/Pi resume cleanly.
     conversation = remember_conversation(registry, entry)
     stop_agent(entry)
     sessions.pop(name, None)

@@ -4357,7 +4357,7 @@ class ContainerIntegration(unittest.TestCase):
                     mock.patch.object(desk, "open_sessions", return_value=dict(live_sessions)),
                     mock.patch.object(desk, "claude_agents", return_value={}),
                     mock.patch.object(desk, "state_of", return_value=("busy", "running")),
-                    mock.patch.object(desk, "remember_conversation", return_value=None),
+                    mock.patch.object(desk, "remember_conversation", return_value="pi-conv-1"),
                     mock.patch.object(desk, "stop_agent", side_effect=lambda e: stopped.append(e["id"])),
                     mock.patch.object(
                         desk,
@@ -4369,6 +4369,45 @@ class ContainerIntegration(unittest.TestCase):
                     self.assertEqual(desk.main(["reload", "webapp/pi", "--force"]), 0)
                 self.assertEqual(stopped, ["webapp/pi"])
                 self.assertEqual(reloaded, [("webapp/pi", True)])
+
+                # Parked opencode_like peer in same folder must NOT block live stream reload from resuming!
+                desk.write_json(
+                    state / "streams.json",
+                    {
+                        "webapp/oc-live": {
+                            "id": "webapp/oc-live",
+                            "project": "webapp",
+                            "stream": "oc-live",
+                            "dir": str(proj),
+                            "parked": False,
+                            "history": [desk.segment("local-oc", None)],
+                        },
+                        "webapp/oc-parked": {
+                            "id": "webapp/oc-parked",
+                            "project": "webapp",
+                            "stream": "oc-parked",
+                            "dir": str(proj),
+                            "parked": True,
+                            "history": [desk.segment("local-oc", None)],
+                        },
+                    },
+                )
+                oc_live_sess = {desk.tmux_name("webapp/oc-live"): {"command": "opencode-local", "pane": "%78"}}
+                oc_reloads: list[bool] = []
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value=dict(oc_live_sess)),
+                    mock.patch.object(desk, "claude_agents", return_value={}),
+                    mock.patch.object(desk, "state_of", return_value=("idle", "running")),
+                    mock.patch.object(desk, "stop_agent"),
+                    mock.patch.object(
+                        desk,
+                        "start",
+                        side_effect=lambda e, resume=False, **kw: oc_reloads.append(resume),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(desk.main(["reload", "webapp/oc-live"]), 0)
+                self.assertEqual(oc_reloads, [True])
 
                 # `needs_you_on_screen` across Gemini, OpenCode, Codex, and Pi
                 self.assertEqual(
