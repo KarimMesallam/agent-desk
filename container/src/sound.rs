@@ -1,6 +1,7 @@
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -142,48 +143,57 @@ fn is_wsl() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn is_wsl() -> bool {
-    false
-}
-
-/// Resolve Windows `%TEMP%` as `(linux_path, windows_path)` when running under WSL2 with interop.
+/// Resolve Windows `%TEMP%` once as `(linux_path, windows_path)` when running under WSL2 with interop.
 #[cfg(target_os = "linux")]
-fn resolve_wsl_windows_temp() -> Option<(PathBuf, String)> {
-    if !is_wsl() {
-        return None;
-    }
-    let out = Command::new("cmd.exe")
-        .args(["/C", "echo", "%TEMP%"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let win_temp = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if win_temp.is_empty() || win_temp.contains("%TEMP%") {
-        return None;
-    }
-    let lin = Command::new("wslpath")
-        .args(["-u", &win_temp])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !lin.status.success() {
-        return None;
-    }
-    let linux_dir = PathBuf::from(String::from_utf8_lossy(&lin.stdout).trim());
-    if !linux_dir.is_dir() {
-        return None;
-    }
-    Some((linux_dir, win_temp))
+fn resolve_wsl_windows_temp() -> Option<&'static (PathBuf, String)> {
+    static CACHED: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if !is_wsl() {
+                return None;
+            }
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/C", "echo", "%TEMP%"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            // Avoid cmd.exe UNC working-directory warnings when desk-ui starts in a Linux path.
+            if Path::new("/mnt/c").is_dir() {
+                cmd.current_dir("/mnt/c");
+            }
+            let out = cmd.output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let win_temp = stdout
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())?
+                .to_string();
+            if win_temp.contains("%TEMP%") {
+                return None;
+            }
+            let lin = Command::new("wslpath")
+                .args(["-u", &win_temp])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !lin.status.success() {
+                return None;
+            }
+            let linux_dir = PathBuf::from(String::from_utf8_lossy(&lin.stdout).trim());
+            if !linux_dir.is_dir() {
+                return None;
+            }
+            Some((linux_dir, win_temp))
+        })
+        .as_ref()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn resolve_wsl_windows_temp() -> Option<(PathBuf, String)> {
+fn resolve_wsl_windows_temp() -> Option<&'static (PathBuf, String)> {
     None
 }
 
