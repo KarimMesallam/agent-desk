@@ -35,8 +35,6 @@ where
     })
 }
 
-/// Deserialize `extra_args` loosely like Python's `[str(a) for a in extra_args]`,
-/// accepting strings, numbers, and booleans (ignoring `null`).
 fn deserialize_opt_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
 where
     D: Deserializer<'de>,
@@ -70,6 +68,8 @@ where
     Ok(out)
 }
 
+/// Deserialize `extra_args` loosely like Python's `[str(a) for a in extra_args]`,
+/// accepting strings, numbers, and booleans (ignoring `null`).
 fn deserialize_loose_args<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,

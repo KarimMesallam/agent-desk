@@ -4199,3 +4199,101 @@ class ContainerIntegration(unittest.TestCase):
                     desk.start(entry_custom, resume=False)
                 new_sess = next(c for c in tmux_calls if c and c[0] == "new-session")
                 self.assertIn("MY_AGENT_MODE=desk", new_sess)
+
+                # Gemini restore: session file uses first 8 chars of UUID in filename and
+                # stores full `sessionId` inside the JSON. Must resume on exact match, and
+                # refuse to resume on prefix collision or missing session file.
+                gem_uuid = "f38d582b-02dc-47c7-9999-111122223333"
+                other_uuid = "f38d582b-0000-0000-0000-000000000000"
+                gem_chats = root / ".gemini" / "tmp" / "projhash" / "chats"
+                gem_chats.mkdir(parents=True)
+                desk.write_json(
+                    state / "streams.json",
+                    {
+                        "webapp/gem": {
+                            "id": "webapp/gem",
+                            "project": "webapp",
+                            "stream": "gem",
+                            "dir": str(proj),
+                            "parked": True,
+                            "history": [desk.segment("gemini", gem_uuid)],
+                        },
+                    },
+                )
+                # 1) Missing session file -> resume=False
+                gem_restores: list[tuple[str, bool]] = []
+                with (
+                    mock.patch.object(Path, "home", return_value=root),
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    mock.patch.object(desk, "remember_conversation", return_value=gem_uuid),
+                    mock.patch.object(
+                        desk,
+                        "start",
+                        side_effect=lambda entry, resume=False, **kw: gem_restores.append((entry["id"], resume)),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(desk.main(["restore", "webapp/gem"]), 0)
+                self.assertEqual(gem_restores[-1], ("webapp/gem", False))
+
+                # 2) Prefix collision (same first 8 hex, different sessionId) -> resume=False
+                (gem_chats / "session-2026-11-02T10-36-f38d582b.json").write_text(
+                    json.dumps({"sessionId": other_uuid})
+                )
+                desk.write_json(
+                    state / "streams.json",
+                    {
+                        "webapp/gem": {
+                            "id": "webapp/gem",
+                            "project": "webapp",
+                            "stream": "gem",
+                            "dir": str(proj),
+                            "parked": True,
+                            "history": [desk.segment("gemini", gem_uuid)],
+                        },
+                    },
+                )
+                with (
+                    mock.patch.object(Path, "home", return_value=root),
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    mock.patch.object(desk, "remember_conversation", return_value=gem_uuid),
+                    mock.patch.object(
+                        desk,
+                        "start",
+                        side_effect=lambda entry, resume=False, **kw: gem_restores.append((entry["id"], resume)),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(desk.main(["restore", "webapp/gem"]), 0)
+                self.assertEqual(gem_restores[-1], ("webapp/gem", False))
+
+                # 3) Exact sessionId match in `session-<ts>-<first8>.json` -> resume=True
+                (gem_chats / "session-2026-11-02T10-37-f38d582b.json").write_text(
+                    json.dumps({"sessionId": gem_uuid})
+                )
+                desk.write_json(
+                    state / "streams.json",
+                    {
+                        "webapp/gem": {
+                            "id": "webapp/gem",
+                            "project": "webapp",
+                            "stream": "gem",
+                            "dir": str(proj),
+                            "parked": True,
+                            "history": [desk.segment("gemini", gem_uuid)],
+                        },
+                    },
+                )
+                with (
+                    mock.patch.object(Path, "home", return_value=root),
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    mock.patch.object(desk, "remember_conversation", return_value=gem_uuid),
+                    mock.patch.object(
+                        desk,
+                        "start",
+                        side_effect=lambda entry, resume=False, **kw: gem_restores.append((entry["id"], resume)),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(desk.main(["restore", "webapp/gem"]), 0)
+                self.assertEqual(gem_restores[-1], ("webapp/gem", True))

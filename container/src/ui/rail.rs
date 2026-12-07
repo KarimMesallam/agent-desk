@@ -430,7 +430,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     }
 
                     let tag = theme::harness_tag(&s.agent);
-                    right_w += tag.chars().count() + 1;
+                    right_w += unicode_width::UnicodeWidthStr::width(tag.as_str()) + 1;
                     right_spans.push(Span::styled(
                         tag,
                         Style::default().fg(if is_active || is_cursor {

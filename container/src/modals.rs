@@ -1081,7 +1081,7 @@ impl SettingsForm {
                     let entry = cfg.harnesses.entry(name.clone()).or_default();
                     match row {
                         1 => entry.binary = opt_val,
-                        2 => entry.tag = opt_val.map(|t| t.chars().take(2).collect()),
+                        2 => entry.tag = opt_val.map(|t| t.chars().take(5).collect()),
                         3 => entry.label = opt_val,
                         4 => entry.extra_args = parsed_args.unwrap_or_default(),
                         9 => entry.health_url = opt_val,

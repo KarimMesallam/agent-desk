@@ -1104,12 +1104,14 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
         for (idx, chat) in items.iter().enumerate().skip(scroll).take(list_budget) {
             let sel = idx == cursor;
             let bg = if sel { theme::WARM_BG } else { theme::CARD };
-            let badge_w = 5usize;
+            let agent_short = config::harness_tag(&chat.agent);
+            let badge_txt = format!("[{:<2}] ", agent_short);
+            let badge_w = unicode_width::UnicodeWidthStr::width(badge_txt.as_str());
             let proj_w = 14usize;
             let age_str = format_rel_age(chat.updated_at);
             let live_tag = if chat.live { " ●live" } else { "" };
             let right = format!("{live_tag} {:>4} ", age_str);
-            let prefix_w = 3 + badge_w + 1 + proj_w + 1;
+            let prefix_w = 3 + badge_w + proj_w + 1;
             let title_w = w.saturating_sub(prefix_w + right.chars().count() + 1).max(12);
             let title_trim: String = if chat.title.chars().count() > title_w {
                 format!(
@@ -1127,7 +1129,6 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
             } else {
                 chat.project.clone()
             };
-            let agent_short = config::harness_tag(&chat.agent);
             let agent_col = match chat.agent.as_str() {
                 "agy" => theme::BLUE,
                 "codex" => theme::MINT,
@@ -1147,7 +1148,7 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
                         Style::default().fg(if sel { theme::AMBER } else { theme::MUTED }),
                     ),
                     Span::styled(
-                        format!("[{:<2}] ", agent_short.chars().take(2).collect::<String>()),
+                        badge_txt,
                         Style::default().fg(agent_col),
                     ),
                     Span::styled(format!("{:<width$} ", proj_trim, width = proj_w), Style::default().fg(pcol)),

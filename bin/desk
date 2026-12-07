@@ -825,9 +825,28 @@ def pane_command(command: list[str]) -> str:
 def has_conversation(session_id: str) -> bool:
     return bool(
         glob.glob(
-            str(Path.home() / ".claude" / "projects" / "*" / f"{session_id}.jsonl")
+            str(Path.home() / ".claude" / "projects" / "*" / f"{glob.escape(session_id)}.jsonl")
         )
     )
+
+
+def has_gemini_conversation(session_id: str) -> bool:
+    """Gemini CLI writes `~/.gemini/tmp/<hash>/chats/session-<ts>-<first8>.json`
+    containing `{"sessionId": "<full-uuid>", ...}`. Match by the 8-char prefix
+    (escaped) and confirm `sessionId` inside the JSON to avoid prefix collisions."""
+    if not session_id:
+        return False
+    base = Path.home() / ".gemini" / "tmp"
+    prefix = glob.escape(session_id[:8])
+    for path_str in glob.glob(str(base / "*" / "chats" / f"*{prefix}*.json")):
+        try:
+            with open(path_str, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and data.get("sessionId") == session_id:
+                return True
+        except (OSError, ValueError):
+            continue
+    return bool(glob.glob(str(base / "*" / "chats" / f"*{glob.escape(session_id)}*")))
 
 
 def transcript_of(session_id: str | None) -> str | None:
@@ -1662,8 +1681,19 @@ def start(
     custom_env = spec.get("env")
     if isinstance(custom_env, dict):
         for k, v in custom_env.items():
-            if isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and v is not None:
-                env_flags += ["-e", f"{k}={v}"]
+            if (
+                not isinstance(k, str)
+                or k == "DESK_STREAM"
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)
+            ):
+                continue
+            if isinstance(v, bool):
+                val = "true" if v else "false"
+            elif isinstance(v, (str, int, float)):
+                val = str(v)
+            else:
+                continue
+            env_flags += ["-e", f"{k}={val}"]
     started = tmux(
         "new-session",
         "-d",
@@ -3688,7 +3718,13 @@ def cmd_switch(args: argparse.Namespace) -> None:
 
     update_registry(_apply_switch)
     resume = bool(before and conversation) and (
-        to not in claude_like_harnesses() or has_conversation(conversation)
+        has_conversation(conversation)
+        if to in claude_like_harnesses()
+        else (
+            has_gemini_conversation(conversation)
+            if to in gemini_like_harnesses()
+            else True
+        )
     )
     start(
         entry,
@@ -4036,8 +4072,8 @@ def cmd_restore(args: argparse.Namespace) -> None:
                 and not custom_needs_conv
             )
         )
-        has_gemini_session = bool(conversation) and any(
-            (Path.home() / ".gemini" / "tmp").glob(f"*/chats/*{conversation}*")
+        has_gemini_session = bool(conversation) and has_gemini_conversation(
+            conversation
         )
         resume = (
             bool(entry.get("aoe"))
