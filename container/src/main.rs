@@ -3336,6 +3336,7 @@ fn handle_mouse(
             }
             let mut copy_text: Option<String> = None;
             let mut replay_click: Option<(usize, u16, u16, MouseEvent)> = None;
+            let mut plain_click_pane: Option<ratatui::layout::Rect> = None;
             let mut plain_click = false;
             if let Some(sel) = &mut state.selection
                 && sel.dragging
@@ -3345,13 +3346,19 @@ fn handle_mouse(
                     let clamped = sel.clamp(col, row);
                     sel.head = clamped;
                     if let Some(buf) = &state.last_logical_buf {
-                        let text = sel.extract_text(buf);
+                        // Hold Shift on release to copy raw characters (including `│` gutters).
+                        let text = if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                            sel.extract_text_raw(buf)
+                        } else {
+                            sel.extract_text(buf)
+                        };
                         if !text.is_empty() {
                             copy_text = Some(text);
                         }
                     }
                 } else {
                     plain_click = true;
+                    plain_click_pane = Some(sel.pane);
                     replay_click = sel.pending_stage_click.take();
                     state.selection = None;
                 }
@@ -3362,6 +3369,22 @@ fn handle_mouse(
                 && let Some(url) = state.link_at(col, row).map(str::to_string)
             {
                 open_link_and_toast(state, &url);
+            } else if plain_click
+                && let Some(pane) = plain_click_pane
+                && let Some(buf) = &state.last_logical_buf
+                && let Some((top, bottom, quote_text)) =
+                    crate::model::extract_quote_block_at(buf, pane, col, row)
+            {
+                let pane_right = pane.x.saturating_add(pane.width).saturating_sub(1);
+                state.selection = Some(TextSelection {
+                    pane,
+                    anchor: (col.saturating_add(1).min(pane_right), top),
+                    head: (pane_right, bottom),
+                    dragging: false,
+                    active: true,
+                    pending_stage_click: None,
+                });
+                copy_and_toast(state, &quote_text);
             } else if let Some((slot_idx, rx, ry, down_ev)) = replay_click
                 && let Some(pty) = pty_for_slot(state, pty_pool, slot_idx)
             {

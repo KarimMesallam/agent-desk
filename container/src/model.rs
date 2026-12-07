@@ -1033,9 +1033,22 @@ impl TextSelection {
     }
 
     /// Extract selected text from the pre-BiDi logical buffer, trimming trailing spaces per line.
+    /// Extract literal text from `buf` without stripping blockquote gutters.
+    pub fn extract_text_raw(&self, buf: &Buffer) -> String {
+        self.extract_lines(buf).0.join("\n")
+    }
+
+    /// Extract clean text from `buf`, automatically stripping Markdown blockquote left-gutter
+    /// bars (`│`, `┃`, `▎`, `▏`, etc.) and joining soft-wrapped quote prose lines while leaving
+    /// tables, boxed diagrams, and normal code untouched.
     pub fn extract_text(&self, buf: &Buffer) -> String {
+        let (lines, pane_w) = self.extract_lines(buf);
+        clean_blockquote_lines(&lines, pane_w)
+    }
+
+    fn extract_lines(&self, buf: &Buffer) -> (Vec<String>, usize) {
         if !self.active || self.pane.width == 0 || self.pane.height == 0 {
-            return String::new();
+            return (Vec::new(), 0);
         }
         let area = buf.area;
         let max_buf_x = area.x.saturating_add(area.width).saturating_sub(1);
@@ -1067,7 +1080,233 @@ impl TextSelection {
         while lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
             lines.pop();
         }
-        lines.join("\n")
+        (lines, self.pane.width as usize)
+    }
+}
+
+pub fn is_quote_gutter_char(ch: char) -> bool {
+    matches!(ch, '│' | '┃' | '▎' | '▏' | '▍' | '▌')
+}
+
+/// If `line` starts with a Markdown blockquote left gutter (`\s*[│┃▎▏▍▌](?: .*)?`) and does NOT
+/// contain a closing vertical box/table border, return `(gutter_col_chars, stripped_body)`.
+fn strip_quote_gutter(line: &str) -> Option<(usize, &str)> {
+    let mut lead_spaces = 0usize;
+    let mut byte_idx = 0usize;
+    for (idx, ch) in line.char_indices() {
+        if ch == ' ' {
+            lead_spaces += 1;
+            continue;
+        }
+        if is_quote_gutter_char(ch) {
+            byte_idx = idx + ch.len_utf8();
+            break;
+        }
+        return None;
+    }
+    if byte_idx == 0 {
+        return None;
+    }
+    let after = &line[byte_idx..];
+    // Protect Markdown tables and boxed panels (which have a second `│`/`┃` on the same row).
+    if after.chars().any(is_quote_gutter_char) {
+        return None;
+    }
+    // Require either end-of-line or a space right after the gutter bar.
+    let body = if after.is_empty() {
+        ""
+    } else {
+        after.strip_prefix(' ')?
+    };
+    Some((lead_spaces, body))
+}
+
+fn looks_like_hard_break_start(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with("- ")
+        || t.starts_with("* ")
+        || t.starts_with("• ")
+        || t.starts_with('#')
+        || t.starts_with("```")
+        || t.starts_with('>')
+    {
+        return true;
+    }
+    let mut chars = t.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some('0'..='9'), Some('.' | ')'), Some(' '))
+    )
+}
+
+fn join_soft_wrapped_quote(stripped: &[&str], gutter_cols: usize, pane_width: usize) -> String {
+    let avail = pane_width.saturating_sub(gutter_cols + 2);
+    let mut out = String::new();
+    for (i, &cur) in stripped.iter().enumerate() {
+        if i == 0 {
+            out.push_str(cur);
+            continue;
+        }
+        let prev = stripped[i - 1];
+        let prev_len = prev.chars().count();
+        let next_first_word = cur.split_whitespace().next().unwrap_or("");
+        let next_word_len = next_first_word.chars().count();
+        let should_join = !prev.is_empty()
+            && !cur.is_empty()
+            && !prev.ends_with(':')
+            && !looks_like_hard_break_start(cur)
+            && (avail == 0
+                || prev_len + 1 + next_word_len >= avail.saturating_sub(4)
+                || prev_len + 10 >= avail);
+        if should_join {
+            out.push(' ');
+            out.push_str(cur.trim_start());
+        } else {
+            out.push('\n');
+            out.push_str(cur);
+        }
+    }
+    out
+}
+
+fn clean_blockquote_lines(lines: &[String], pane_width: usize) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    if lines.len() == 1 {
+        if let Some((_, body)) = strip_quote_gutter(&lines[0]) {
+            return body.to_string();
+        }
+        return lines[0].clone();
+    }
+    // Check whether every non-empty continuation line (`lines[1..]`) shares a quote gutter bar.
+    let mut gutter_col: Option<usize> = None;
+    let mut continuation_hits = 0usize;
+    for line in &lines[1..] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((col, _)) = strip_quote_gutter(line) else {
+            return lines.join("\n");
+        };
+        if let Some(expected) = gutter_col {
+            if col != expected {
+                return lines.join("\n");
+            }
+        } else {
+            gutter_col = Some(col);
+        }
+        continuation_hits += 1;
+    }
+    let Some(gcol) = gutter_col else {
+        return lines.join("\n");
+    };
+    if continuation_hits == 0 {
+        return lines.join("\n");
+    }
+
+    let mut stripped: Vec<&str> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == 0 {
+            if let Some((_, body)) = strip_quote_gutter(line) {
+                stripped.push(body);
+            } else {
+                // User started dragging inside the quote body (past the gutter bar) on line 0.
+                stripped.push(line.as_str());
+            }
+        } else if line.trim().is_empty() {
+            stripped.push("");
+        } else if let Some((_, body)) = strip_quote_gutter(line) {
+            stripped.push(body);
+        } else {
+            stripped.push(line.as_str());
+        }
+    }
+    join_soft_wrapped_quote(&stripped, gcol, pane_width)
+}
+
+/// If the user clicked directly on a blockquote left-gutter bar (`│`, `┃`, `▎`, `▏`, etc.)
+/// inside `pane`, locate the full contiguous quote block at that column and return
+/// `(top_row, bottom_row, cleaned_text)` for 1-click copy.
+pub fn extract_quote_block_at(
+    buf: &Buffer,
+    pane: Rect,
+    col: u16,
+    row: u16,
+) -> Option<(u16, u16, String)> {
+    if pane.width < 4 || pane.height == 0 {
+        return None;
+    }
+    let area = buf.area;
+    let max_x = area.x.saturating_add(area.width).saturating_sub(1);
+    let max_y = area.y.saturating_add(area.height).saturating_sub(1);
+    let pane_left = pane.x.min(max_x);
+    let pane_right = pane.x.saturating_add(pane.width).saturating_sub(1).min(max_x);
+    let pane_top = pane.y.min(max_y);
+    let pane_bottom = pane.y.saturating_add(pane.height).saturating_sub(1).min(max_y);
+    if col < pane_left || col > pane_right || row < pane_top || row > pane_bottom {
+        return None;
+    }
+
+    let row_quote_body = |r: u16| -> Option<String> {
+        let sym = buf[(col, r)].symbol();
+        let ch = sym.chars().next()?;
+        if !is_quote_gutter_char(ch) {
+            return None;
+        }
+        // Must have only spaces to the left of `col` inside `pane`.
+        for x in pane_left..col {
+            if buf[(x, r)].symbol().trim() != "" {
+                return None;
+            }
+        }
+        // Collect everything to the right of `col` and reject tables/boxes with a closing bar.
+        let mut after = String::new();
+        let mut x = col.saturating_add(1);
+        while x <= pane_right {
+            let s = buf[(x, r)].symbol();
+            if s.chars().any(is_quote_gutter_char) {
+                return None;
+            }
+            after.push_str(s);
+            let w = UnicodeWidthStr::width(s).max(1) as u16;
+            x = x.saturating_add(w);
+        }
+        let trimmed = after.trim_end_matches(' ');
+        if trimmed.is_empty() {
+            return Some(String::new());
+        }
+        trimmed.strip_prefix(' ').map(str::to_string)
+    };
+
+    row_quote_body(row)?;
+
+    let mut top = row;
+    while top > pane_top && row_quote_body(top - 1).is_some() {
+        top -= 1;
+    }
+    let mut bottom = row;
+    while bottom < pane_bottom && row_quote_body(bottom + 1).is_some() {
+        bottom += 1;
+    }
+
+    let bodies: Vec<String> = (top..=bottom)
+        .filter_map(row_quote_body)
+        .collect();
+    if bodies.iter().all(|b| b.trim().is_empty()) {
+        return None;
+    }
+    let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let gutter_cols = col.saturating_sub(pane_left) as usize;
+    let text = join_soft_wrapped_quote(&refs, gutter_cols, pane.width as usize);
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some((top, bottom, trimmed))
     }
 }
 
@@ -1824,5 +2063,62 @@ mod tests {
         assert_eq!(snap.streams[0].recent.len(), 1);
         assert_eq!(snap.streams[0].recent[0].kind, "said");
         assert_eq!(snap.streams[0].recent[0].label, "");
+    }
+
+    #[test]
+    fn blockquote_selection_strips_gutters_joins_wraps_and_supports_gutter_click() {
+        let pane = Rect::new(0, 0, 52, 6);
+        let mut buf = Buffer::empty(pane);
+        let rows = [
+            "Step 1 - Initial UI sample",
+            "  │ Give me an interactive UI sample for an invoice",
+            "  │ reconciliation screen, and open it in Chrome.",
+            "What you should see:",
+            "  │ col1 │ col2 │",
+            "  │ val1 │ val2 │",
+        ];
+        for (y, line) in rows.iter().enumerate() {
+            buf.set_string(0, y as u16, line, ratatui::style::Style::default());
+        }
+
+        // 1) Drag-selecting across both quote rows (starting past the `│` on row 1) strips `│`
+        //    and joins soft-wrapped prose into one clean sentence.
+        let sel = TextSelection {
+            pane,
+            anchor: (4, 1),
+            head: (51, 2),
+            dragging: false,
+            active: true,
+            pending_stage_click: None,
+        };
+        assert_eq!(
+            sel.extract_text(&buf),
+            "Give me an interactive UI sample for an invoice reconciliation screen, and open it in Chrome."
+        );
+        // Raw escape hatch preserves literal `│` gutter.
+        assert!(sel.extract_text_raw(&buf).contains("  │ reconciliation"));
+
+        // 2) Clicking directly on the `│` gutter bar (col 2, row 1 or 2) copies the whole quote block.
+        let (top, bot, text) = extract_quote_block_at(&buf, pane, 2, 2).expect("quote block hit");
+        assert_eq!((top, bot), (1, 2));
+        assert_eq!(
+            text,
+            "Give me an interactive UI sample for an invoice reconciliation screen, and open it in Chrome."
+        );
+
+        // 3) Markdown tables with closing `│` borders are untouched by both drag-copy and gutter-click.
+        let tbl_sel = TextSelection {
+            pane,
+            anchor: (0, 4),
+            head: (20, 5),
+            dragging: false,
+            active: true,
+            pending_stage_click: None,
+        };
+        assert_eq!(
+            tbl_sel.extract_text(&buf),
+            "  │ col1 │ col2 │\n  │ val1 │ val2 │"
+        );
+        assert!(extract_quote_block_at(&buf, pane, 2, 4).is_none());
     }
 }
