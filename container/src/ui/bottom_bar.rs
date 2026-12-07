@@ -96,7 +96,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, skimming: bool) {
             " Zen mode · Alt+z:exit zoom · Alt+j/k:switch · Alt+a:next urgent · Alt+p:palette · Alt+Q:quit "
         }
         _ => {
-            " Alt+p:palette · Alt+w:wall · Alt+u:usage · Alt+,:settings · Alt+n:new · Alt+N:project · Alt+t:shell · Alt+r:rename · Alt+x:close · Alt+d:diff · Alt+s:switch · Alt+?:help "
+            " Alt+p:palette · Alt+w:wall · Alt+u:usage · Alt+,:settings · Alt+n:new · Alt+t:shell · Alt+c:clear · F5:reload · Alt+r:rename · Alt+x:close · Alt+d:diff · Alt+s:switch · Alt+?:help "
         }
     };
 

@@ -271,7 +271,7 @@ pub fn render(
                             inner,
                             &format!("Could not attach to {}", stream.id),
                             &err,
-                            "Press Alt+Enter for raw tmux or Alt+r to refresh.",
+                            "Press Alt+Enter for raw tmux or F5 to reload.",
                         );
                     }
                 }

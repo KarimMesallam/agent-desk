@@ -1334,7 +1334,7 @@ impl PaletteState {
             ("Rename stream".into(), "Alt+r · live rename current stream", PaletteAction::RenameStream),
             ("Close / Park / Remove stream".into(), "Alt+x · stop or remove stream", PaletteAction::CloseStream),
             ("Restore parked/stopped stream".into(), "r · resume saved conversation in background", PaletteAction::RestoreStream),
-            ("Reload current harness".into(), "Alt+R · restart agent in-place on saved conversation", PaletteAction::ReloadStream),
+            ("Reload current harness".into(), "F5 / Ctrl+Space r · restart agent in-place on saved conversation", PaletteAction::ReloadStream),
             (restore_all_label, "A (in Rail/Wall) · reopen all unparked stopped streams after reboot", PaletteAction::RestoreAllStopped),
             ("Switch harness".into(), "Alt+s · hand off claude ↔ codex ↔ agy", PaletteAction::SwitchHarness),
             ("Broadcast directive".into(), "Alt+g / Ctrl+Space b · send to stream, project, or all", PaletteAction::BroadcastDirective),

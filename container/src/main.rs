@@ -1711,6 +1711,7 @@ fn handle_key(
             KeyCode::Char(',') => {
                 state.modal = Some(ModalState::Settings(SettingsForm::for_state(state)));
             }
+            KeyCode::Char('r') => request_reload_stream(state, workers),
             KeyCode::Char('$') => open_rename_modal(state),
             KeyCode::Char('X') => open_close_modal(state),
             KeyCode::Char('b') => {
@@ -1745,9 +1746,13 @@ fn handle_key(
         return;
     }
 
-    // F2 renames active stream anywhere
+    // F2 renames active stream anywhere; F5 reloads active harness in place
     if key.code == KeyCode::F(2) {
         open_rename_modal(state);
+        return;
+    }
+    if key.code == KeyCode::F(5) {
+        request_reload_stream(state, workers);
         return;
     }
 
@@ -1799,10 +1804,6 @@ fn handle_key(
             }
             KeyCode::Char('r') => {
                 open_rename_modal(state);
-                return;
-            }
-            KeyCode::Char('R') => {
-                request_reload_stream(state, workers);
                 return;
             }
             KeyCode::Char('x') => {
