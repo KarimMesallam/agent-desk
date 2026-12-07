@@ -3913,3 +3913,227 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertIn("updated git checkout", out.getvalue())
             self.assertTrue(any("pull" in c and "--ff-only" in c for c in seen_git_cmds))
             self.assertTrue(any(str(build_sh) in c for c in seen_git_cmds))
+
+    def test_opencode_like_custom_harness_flags_switch_restore_and_shared_gpu_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "webapp"
+            state = root / "state"
+            proj.mkdir()
+            state.mkdir()
+            desk.write_json(
+                state / "config.json",
+                {
+                    "harnesses": {
+                        "local-claude": {
+                            "binary": "claude-local",
+                            "claude_like": True,
+                            "exclusive_slot": "gpu",
+                        },
+                        "local-oc": {
+                            "binary": "opencode-local",
+                            "opencode_like": True,
+                            "exclusive_slot": "gpu",
+                            "label": "Local OC",
+                            "tag": "lo",
+                        },
+                    }
+                },
+            )
+            desk.write_json(
+                state / "streams.json",
+                {
+                    "webapp/oc": {
+                        "id": "webapp/oc",
+                        "project": "webapp",
+                        "stream": "oc",
+                        "dir": str(proj),
+                        "parked": True,
+                        "history": [desk.segment("local-oc", None)],
+                    }
+                },
+            )
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False):
+                self.assertEqual(
+                    desk.agent_command("local-oc", None, "webapp/oc", False, None, [], prompt="Check auth"),
+                    ["opencode-local", "--prompt", "Check auth"],
+                )
+                self.assertEqual(
+                    desk.agent_command("local-oc", None, "webapp/oc", True, None, []),
+                    ["opencode-local", "--continue"],
+                )
+                self.assertEqual(
+                    desk.agent_command("local-oc", None, "webapp/oc", False, None, [], yolo=True),
+                    ["opencode-local", "--auto"],
+                )
+                self.assertIn("local-oc", desk.switchable_harnesses())
+                self.assertNotIn("opencode", desk.switchable_harnesses())
+                self.assertEqual(desk.gpu_slot_harnesses(), {"local-claude", "local-oc"})
+
+                started: list[tuple[str, bool]] = []
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    mock.patch.object(desk, "remember_conversation", return_value=None),
+                    mock.patch.object(
+                        desk,
+                        "start",
+                        side_effect=lambda entry, resume=False, **kw: started.append((entry["id"], resume)),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(desk.main(["restore", "webapp/oc"]), 0)
+                self.assertEqual(started, [("webapp/oc", True)])
+
+                # Screen busy/idle detection for opencode and opencode_like harnesses.
+                oc_busy = (
+                    "  ┃  Build · Local Model\n"
+                    "  ╹" + "▀" * 40 + "\n"
+                    "   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt      53.5K (20%)  ctrl+p commands\n"
+                )
+                oc_idle = (
+                    "  ┃  Build · Local Model\n"
+                    "  ╹" + "▀" * 40 + "\n"
+                    "                              53.5K (20%)  ctrl+p commands\n"
+                )
+                oc_prose_quote = (
+                    "  Updated matcher so \"esc interrupt\" in a diff does not mark idle panes busy.\n"
+                    "  ┃\n"
+                    "  ┃  Build · Local Model\n"
+                    "  ╹" + "▀" * 40 + "\n"
+                    "                              53.5K (20%)  ctrl+p commands\n"
+                )
+                entry_oc = {
+                    "id": "webapp/oc",
+                    "project": "webapp",
+                    "stream": "oc",
+                    "dir": str(proj),
+                    "history": [desk.segment("local-oc", None)],
+                }
+                self.assertEqual(
+                    desk.state_of(entry_oc, {"webapp/oc": {"attached": True, "pane": "%40", "command": "opencode", "screen": oc_busy}}, {}),
+                    ("busy", "yes"),
+                )
+                self.assertEqual(
+                    desk.state_of(entry_oc, {"webapp/oc": {"attached": True, "pane": "%40", "command": "opencode", "screen": oc_idle}}, {}),
+                    ("idle", "yes"),
+                )
+                self.assertEqual(
+                    desk.state_of(entry_oc, {"webapp/oc": {"attached": True, "pane": "%40", "command": "opencode", "screen": oc_prose_quote}}, {}),
+                    ("idle", "yes"),
+                )
+
+                # Per-process OpenCode CLI config hides tabs + sidebar inside Desk while respecting explicit user overrides.
+                self.assertEqual(
+                    json.loads(desk._opencode_desk_cli_config(None)),
+                    {"tabs": {"mode": "off"}, "session": {"sidebar": "hide"}},
+                )
+                self.assertEqual(
+                    json.loads(desk._opencode_desk_cli_config('{"tabs":{"mode":"on"},"animations":false}')),
+                    {"tabs": {"mode": "on"}, "animations": False, "session": {"sidebar": "hide"}},
+                )
+
+                # start() injects OPENCODE_CLI_CONFIG_CONTENT for opencode_like streams.
+                tmux_calls: list[tuple] = []
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    mock.patch.object(desk, "kill_grouped_views"),
+                    mock.patch.object(
+                        desk,
+                        "tmux",
+                        side_effect=lambda *a, **kw: (tmux_calls.append(a), mock.Mock(stdout="%40\n"))[1],
+                    ),
+                ):
+                    desk.start(entry_oc, resume=False)
+                new_sess = next(c for c in tmux_calls if c and c[0] == "new-session")
+                self.assertTrue(
+                    any(
+                        isinstance(arg, str)
+                        and arg.startswith("OPENCODE_CLI_CONFIG_CONTENT=")
+                        and '"mode":"off"' in arg
+                        for arg in new_sess
+                    )
+                )
+
+    def test_gemini_pi_and_declarative_custom_harness_support(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "webapp"
+            state = root / "state"
+            proj.mkdir()
+            state.mkdir()
+            desk.write_json(
+                state / "config.json",
+                {
+                    "harnesses": {
+                        "my-agent": {
+                            "binary": "cursor-agent",
+                            "prompt_flag": "--message",
+                            "resume_args": ["--resume", "{conversation}"],
+                            "yolo_args": ["--force"],
+                            "busy_pattern": "thinking...|esc to stop",
+                            "switchable": True,
+                            "env": {"MY_AGENT_MODE": "desk"},
+                        }
+                    }
+                },
+            )
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False):
+                # Built-in Gemini CLI: UUID session, worktree, -i prompt, --yolo, (esc to cancel, Ns) busy.
+                self.assertEqual(
+                    desk.agent_command("gemini", "g-1", "webapp/g", False, "feat", [], prompt="Check tests", yolo=True),
+                    ["gemini", "--session-id", "g-1", "--worktree", "feat", "--yolo", "-i", "Check tests"],
+                )
+                self.assertEqual(
+                    desk.agent_command("gemini", "g-1", "webapp/g", True, None, []),
+                    ["gemini", "--resume", "g-1"],
+                )
+                self.assertTrue(desk.busy_on_screen("gemini", "⠋ Working (esc to cancel, 12s)\n╭───────╮\n│ >     │\n╰───────╯\n"))
+                self.assertFalse(desk.busy_on_screen("gemini", "╭───────╮\n│ >     │\n╰───────╯\n"))
+
+                # Built-in Pi: positional prompt, --continue on resume, Working.../Running... busy.
+                self.assertEqual(
+                    desk.agent_command("pi", None, "webapp/p", False, None, [], prompt="Fix parser"),
+                    ["pi", "Fix parser"],
+                )
+                self.assertEqual(
+                    desk.agent_command("pi", None, "webapp/p", True, None, []),
+                    ["pi", "--continue"],
+                )
+                self.assertTrue(desk.busy_on_screen("pi", "⠋ Working... (esc to interrupt)\n────────\n"))
+                self.assertTrue(desk.busy_on_screen("pi", "⠙ Running... (esc to cancel)\n────────\n"))
+                self.assertFalse(desk.busy_on_screen("pi", "24%/200k (auto)  claude-sonnet\n"))
+                self.assertEqual(desk.read_only_flags("pi"), ["--tools", "read,grep,find,ls"])
+
+                # Declarative custom harness: prompt_flag, resume_args, yolo_args, busy_pattern, switchable, env.
+                self.assertIn("my-agent", desk.switchable_harnesses())
+                self.assertEqual(
+                    desk.agent_command("my-agent", "c-9", "webapp/m", False, None, [], prompt="Review", yolo=True),
+                    ["cursor-agent", "--force", "--message", "Review"],
+                )
+                self.assertEqual(
+                    desk.agent_command("my-agent", "c-9", "webapp/m", True, None, []),
+                    ["cursor-agent", "--resume", "c-9"],
+                )
+                self.assertTrue(desk.busy_on_screen("my-agent", "status: esc to stop\n"))
+                self.assertFalse(desk.busy_on_screen("my-agent", "ready>\n"))
+
+                entry_custom = {
+                    "id": "webapp/m",
+                    "project": "webapp",
+                    "stream": "m",
+                    "dir": str(proj),
+                    "history": [desk.segment("my-agent", "c-9")],
+                }
+                tmux_calls: list[tuple] = []
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    mock.patch.object(desk, "kill_grouped_views"),
+                    mock.patch.object(
+                        desk,
+                        "tmux",
+                        side_effect=lambda *a, **kw: (tmux_calls.append(a), mock.Mock(stdout="%41\n"))[1],
+                    ),
+                ):
+                    desk.start(entry_custom, resume=False)
+                new_sess = next(c for c in tmux_calls if c and c[0] == "new-session")
+                self.assertIn("MY_AGENT_MODE=desk", new_sess)

@@ -241,7 +241,15 @@ fn read_local_snapshot_with_screens(
                     .map(|h| h.agent.as_str())
                     .unwrap_or("claude");
                 let is_claude_like = agent == "claude" || crate::config::harness_is_claude_like(agent);
-                if !matches!(agent, "agy" | "codex") && !is_claude_like {
+                let is_opencode_like = crate::config::harness_is_opencode_like(agent);
+                let is_gemini_like = crate::config::harness_is_gemini_like(agent);
+                let has_custom_busy = crate::config::harness_busy_pattern(agent).is_some();
+                if !matches!(agent, "agy" | "codex" | "pi")
+                    && !is_claude_like
+                    && !is_opencode_like
+                    && !is_gemini_like
+                    && !has_custom_busy
+                {
                     return None;
                 }
                 let sess_name = resolve_session_name(entry, &sessions)?;
@@ -442,9 +450,82 @@ fn claude_interrupt_footer_line(line: &str) -> bool {
         || stripped.starts_with("ctrl+c to interrupt ·")
 }
 
+fn opencode_screen_looks_busy(screen: &str) -> bool {
+    let tail: Vec<&str> = screen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(4)
+        .collect();
+    tail.into_iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("esc interrupt") {
+            return false;
+        }
+        let stripped = lower.trim_start();
+        stripped.starts_with("esc interrupt")
+            || lower.contains("ctrl+p commands")
+            || lower.contains("tab agents")
+            || line.chars().any(|ch| {
+                matches!(ch, '⬝' | '▪' | '■' | '□' | '▫')
+                    || ('\u{2800}'..='\u{28FF}').contains(&ch)
+            })
+    })
+}
+
+fn pi_screen_looks_busy(screen: &str) -> bool {
+    let tail: Vec<&str> = screen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(10)
+        .collect();
+    tail.into_iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        (lower.contains("working... (") && lower.contains("to interrupt)"))
+            || (lower.contains("running... (") && lower.contains("to cancel)"))
+    })
+}
+
+fn gemini_screen_looks_busy(screen: &str) -> bool {
+    let tail: Vec<&str> = screen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(12)
+        .collect();
+    tail.into_iter()
+        .any(|line| line.to_ascii_lowercase().contains("(esc to cancel,"))
+}
+
+fn custom_pattern_looks_busy(pattern: &str, screen: &str) -> bool {
+    let foot: String = screen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    if foot.is_empty() {
+        return false;
+    }
+    pattern
+        .split('|')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|p| foot.contains(&p.to_ascii_lowercase()))
+}
+
 fn screen_looks_busy(agent: &str, screen: &str) -> bool {
+    if let Some(pat) = crate::config::harness_busy_pattern(agent) {
+        return custom_pattern_looks_busy(&pat, screen);
+    }
     match agent {
         "codex" => screen.contains("esc to interrupt"),
+        "pi" => pi_screen_looks_busy(screen),
+        a if crate::config::harness_is_gemini_like(a) => gemini_screen_looks_busy(screen),
+        a if crate::config::harness_is_opencode_like(a) => opencode_screen_looks_busy(screen),
         a if a == "claude" || crate::config::harness_is_claude_like(a) => {
             let tail: Vec<&str> = screen
                 .lines()
@@ -941,6 +1022,45 @@ mod tests {
         crate::config::apply_in_memory(cfg);
         assert!(screen_looks_busy("local-gpu", busy_fullscreen_thinking));
         assert!(!screen_looks_busy("local-gpu", idle_done));
+
+        // OpenCode and custom `opencode_like` busy/idle status bar detection.
+        let oc_busy = "  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt    53.5K (20%)  ctrl+p commands\n";
+        let oc_idle = "  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n                            53.5K (20%)  ctrl+p commands\n";
+        let oc_prose = "  The status bar shows \"esc interrupt\" while working.\n  ┃\n  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n                            53.5K (20%)  ctrl+p commands\n";
+        assert!(screen_looks_busy("opencode", oc_busy));
+        assert!(!screen_looks_busy("opencode", oc_idle));
+        assert!(!screen_looks_busy("opencode", oc_prose));
+
+        let mut oc_cfg = crate::config::UserConfig::default();
+        oc_cfg.harnesses.insert(
+            "local-oc".into(),
+            crate::config::HarnessConfig {
+                opencode_like: Some(true),
+                ..Default::default()
+            },
+        );
+        crate::config::apply_in_memory(oc_cfg);
+        assert!(screen_looks_busy("local-oc", oc_busy));
+        assert!(!screen_looks_busy("local-oc", oc_idle));
+
+        // Gemini CLI, Pi, and declarative `busy_pattern` custom harness.
+        assert!(screen_looks_busy("gemini", "⠋ Responding (esc to cancel, 14s)\n╭──────╮\n"));
+        assert!(!screen_looks_busy("gemini", "╭──────╮\n│ >    │\n╰──────╯\n"));
+        assert!(screen_looks_busy("pi", "⠋ Working... (esc to interrupt)\n────────\n"));
+        assert!(screen_looks_busy("pi", "⠙ Running... (esc to cancel)\n────────\n"));
+        assert!(!screen_looks_busy("pi", "24%/200k (auto)  sonnet\n"));
+
+        let mut custom_cfg = crate::config::UserConfig::default();
+        custom_cfg.harnesses.insert(
+            "my-agent".into(),
+            crate::config::HarnessConfig {
+                busy_pattern: Some("thinking...|esc to stop".into()),
+                ..Default::default()
+            },
+        );
+        crate::config::apply_in_memory(custom_cfg);
+        assert!(screen_looks_busy("my-agent", "status: esc to stop\n"));
+        assert!(!screen_looks_busy("my-agent", "idle prompt>\n"));
         crate::config::apply_in_memory(crate::config::UserConfig::default());
     }
 }

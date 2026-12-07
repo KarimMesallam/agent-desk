@@ -1,6 +1,6 @@
 # agent-desk (`desk`)
 
-A native Rust TUI cockpit and CLI for running multiple CLI coding agents (`claude`, `codex`, `agy` (Antigravity), `opencode`, or custom local harnesses) in parallel across multiple repositories — backed by `tmux` so every agent survives terminal closes, SSH drops, and restarts.
+A native Rust TUI cockpit and CLI for running multiple CLI coding agents (`claude`, `codex`, `gemini`, `opencode`, `pi`, `agy` (Antigravity), or any custom CLI harness) in parallel across multiple repositories — backed by `tmux` so every agent survives terminal closes, SSH drops, and restarts.
 
 <p align="center">
   <img src="docs/assets/demo-cockpit.gif" alt="agent-desk cockpit demo: Quiet Linear fleet rail, clickable Markdown & code links, live Git Diff, read-only frosted skim preview, side-by-side split, Mission Control Wall, per-harness consumption limits, and Resume Past Chat" width="100%" />
@@ -63,7 +63,7 @@ When an agent needs a `sudo`, login, or interactive command run in its working f
 - Linux, macOS, or WSL2
 - `tmux` >= 3.2
 - `python3` >= 3.10
-- At least one CLI coding agent on `PATH` (`claude`, `codex`, `agy`, `opencode`, or a custom harness in `config.json`)
+- At least one CLI coding agent on `PATH` (`claude`, `codex`, `gemini`, `opencode`, `pi`, `agy`, or any custom harness in `config.json`)
 - Rust toolchain (`cargo`) only if building from source
 
 ## Install
@@ -211,7 +211,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 - **`default_worktree`**: Default state of the git worktree checkbox in `Alt+n` for Claude-like harnesses (`desk new` still uses `--worktree` explicitly).
 - **`project_order`**: Optional custom ordering of projects in the Rail and Settings (also editable live with `J`/`K` or `Shift+↑/↓`); when set, `#1..#99` stream jump numbers follow this project order.
 - **`project_colors`**: Optional palette overrides (`mint`, `blue`, `rose`, `amber`, `coral`, or `#RRGGBB`). Unlisted projects get a deterministic accent color.
-- **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or register custom harnesses (for example a local-GPU LLM wrapper with `"exclusive_slot": "gpu"` so only one stream holds your GPU at a time, and an optional `"health_url"` probed with a short timeout to display live online/offline status, context window, and loaded model name in `desk usage` and `desk-ui`).
+- **`harnesses.<name>`**: Override `extra_args` on built-in harnesses or plug in **any** CLI coding agent with declarative fields: `binary`, `prompt_flag` (e.g. `"-i"`, `"--prompt"`, `"--message"`), `resume_args` (e.g. `["--continue"]` or `["--resume", "{conversation}"]`), `yolo_args`, `busy_pattern` (substring or `|`-separated footer hints), `switchable`, `env` (per-stream env vars), `wall_trim_bottom` (trailing lines to trim on Wall tiles), `claude_like` / `opencode_like` / `gemini_like`, `exclusive_slot: "gpu"`, and `health_url`.
 - **`sound`**: Optional subtle sonar notification bell when an agent finishes or waits for input (`enabled`, `volume`, and `background_only`). Plays via `paplay`/`pw-play`/`aplay` on Linux/WSL and `afplay` on macOS with zero external audio files.
 - **`update_check`**: Optional 24h cached GitHub release check (defaults to `true`, never auto-installs; disable with `"update_check": false` in `config.json`, via Settings `Alt+,`, or `DESK_NO_UPDATE_CHECK=1`). Run `desk update` when you want to upgrade.
 - **Safe by default**: Agents never launch with permission-bypass flags unless you explicitly pass `--yolo` on `desk new` or add flags to `extra_args` in your own `config.json`.

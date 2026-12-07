@@ -644,19 +644,10 @@ fn build_new_stream_args(
     let trimmed = prompt.trim();
     if !trimmed.is_empty() {
         args.push("--".into());
-        match agent {
-            "agy" => {
-                args.push("-i".into());
-                args.push(trimmed.to_string());
-            }
-            "opencode" => {
-                args.push("--prompt".into());
-                args.push(trimmed.to_string());
-            }
-            _ => {
-                args.push(trimmed.to_string());
-            }
+        if let Some(flag) = crate::config::harness_prompt_flag(agent) {
+            args.push(flag);
         }
+        args.push(trimmed.to_string());
     }
     args
 }
@@ -723,5 +714,34 @@ mod tests {
             build_new_stream_args("webapp", "auth-fix", "agy", false, "   "),
             vec!["new", "webapp", "auth-fix", "--agent", "agy"]
         );
+
+        // Custom `opencode_like` harness inherits `--prompt` and no `--worktree`, and is switchable.
+        let mut cfg = crate::config::UserConfig::default();
+        cfg.harnesses.insert(
+            "local-oc".into(),
+            crate::config::HarnessConfig {
+                binary: Some("opencode-local".into()),
+                opencode_like: Some(true),
+                exclusive_slot: Some("gpu".into()),
+                ..Default::default()
+            },
+        );
+        crate::config::apply_in_memory(cfg);
+        assert!(crate::config::harness_is_opencode_like("local-oc"));
+        assert!(crate::config::switchable_agents().contains(&"local-oc".to_string()));
+        assert_eq!(
+            build_new_stream_args("webapp", "auth-fix", "local-oc", true, "Fix auth flow"),
+            vec![
+                "new",
+                "webapp",
+                "auth-fix",
+                "--agent",
+                "local-oc",
+                "--",
+                "--prompt",
+                "Fix auth flow",
+            ]
+        );
+        crate::config::apply_in_memory(crate::config::UserConfig::default());
     }
 }

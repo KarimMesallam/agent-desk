@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme;
 
-pub const DEFAULT_AGENTS: [&str; 4] = ["claude", "agy", "codex", "opencode"];
-pub const DEFAULT_SWITCHABLE: [&str; 3] = ["claude", "codex", "agy"];
+pub const DEFAULT_AGENTS: [&str; 6] = ["claude", "agy", "codex", "gemini", "opencode", "pi"];
+pub const DEFAULT_SWITCHABLE: [&str; 5] = ["claude", "codex", "agy", "gemini", "pi"];
 pub const PROJECT_COLOR_CHOICES: [&str; 6] = ["auto", "mint", "blue", "rose", "amber", "coral"];
 pub const BIDI_MODES: [&str; 3] = ["auto", "on", "off"];
 pub const CODE_OPENERS: [&str; 2] = ["browser", "editor"];
@@ -114,6 +114,40 @@ pub struct HarnessConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_like: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_like: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_like: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switchable: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub prompt_flag: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_loose_args"
+    )]
+    pub resume_args: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_loose_args"
+    )]
+    pub yolo_args: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub busy_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_trim_bottom: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_bidi: Option<bool>,
@@ -150,6 +184,15 @@ impl HarnessConfig {
         self.binary.is_none()
             && self.extra_args.is_empty()
             && self.claude_like.is_none()
+            && self.opencode_like.is_none()
+            && self.gemini_like.is_none()
+            && self.switchable.is_none()
+            && self.prompt_flag.is_none()
+            && self.resume_args.is_empty()
+            && self.yolo_args.is_empty()
+            && self.busy_pattern.is_none()
+            && self.wall_trim_bottom.is_none()
+            && self.env.is_empty()
             && self.worktree.is_none()
             && self.native_bidi.is_none()
             && self.exclusive_slot.is_none()
@@ -538,7 +581,13 @@ impl UserConfig {
         let mut extras: Vec<String> = self
             .harnesses
             .iter()
-            .filter(|(k, c)| c.claude_like == Some(true) && !DEFAULT_SWITCHABLE.contains(&k.as_str()))
+            .filter(|(k, c)| {
+                (c.claude_like == Some(true)
+                    || (c.opencode_like == Some(true) && k.as_str() != "opencode")
+                    || c.gemini_like == Some(true)
+                    || c.switchable == Some(true))
+                    && !DEFAULT_SWITCHABLE.contains(&k.as_str())
+            })
             .map(|(k, _)| k.clone())
             .collect();
         extras.sort();
@@ -569,11 +618,11 @@ impl UserConfig {
             if let Some(wt) = cfg.worktree {
                 return wt;
             }
-            if cfg.claude_like == Some(true) {
+            if cfg.claude_like == Some(true) || cfg.gemini_like == Some(true) {
                 return true;
             }
         }
-        agent == "claude"
+        matches!(agent, "claude" | "gemini")
     }
 
     pub fn harness_native_bidi(&self, agent: &str) -> bool {
@@ -600,6 +649,56 @@ impl UserConfig {
             .get(agent)
             .and_then(|c| c.claude_like)
             == Some(true)
+    }
+
+    pub fn harness_is_opencode_like(&self, agent: &str) -> bool {
+        if let Some(flag) = self.harnesses.get(agent).and_then(|c| c.opencode_like) {
+            return flag;
+        }
+        agent == "opencode"
+    }
+
+    pub fn harness_is_gemini_like(&self, agent: &str) -> bool {
+        if let Some(flag) = self.harnesses.get(agent).and_then(|c| c.gemini_like) {
+            return flag;
+        }
+        agent == "gemini"
+    }
+
+    pub fn harness_prompt_flag(&self, agent: &str) -> Option<String> {
+        if let Some(flag) = self
+            .harnesses
+            .get(agent)
+            .and_then(|c| c.prompt_flag.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(flag.to_string());
+        }
+        if agent == "agy" || self.harness_is_gemini_like(agent) {
+            return Some("-i".to_string());
+        }
+        if self.harness_is_opencode_like(agent) {
+            return Some("--prompt".to_string());
+        }
+        None
+    }
+
+    pub fn harness_busy_pattern(&self, agent: &str) -> Option<String> {
+        self.harnesses
+            .get(agent)
+            .and_then(|c| c.busy_pattern.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn harness_wall_trim_bottom(&self, agent: &str) -> usize {
+        self.harnesses
+            .get(agent)
+            .and_then(|c| c.wall_trim_bottom)
+            .unwrap_or(0)
+            .min(12)
     }
 
     pub fn gpu_harnesses(&self) -> Vec<(String, String)> {
@@ -641,7 +740,9 @@ impl UserConfig {
             "claude" => "cl".to_string(),
             "codex" => "cx".to_string(),
             "agy" => "ag".to_string(),
+            "gemini" => "gm".to_string(),
             "opencode" => "oc".to_string(),
+            "pi" => "pi".to_string(),
             other => {
                 let short: String = other.chars().take(2).collect();
                 if short.is_empty() { "??".to_string() } else { short }
@@ -839,6 +940,26 @@ pub fn harness_is_claude_like(agent: &str) -> bool {
     with_config(|c| c.harness_is_claude_like(agent))
 }
 
+pub fn harness_is_opencode_like(agent: &str) -> bool {
+    with_config(|c| c.harness_is_opencode_like(agent))
+}
+
+pub fn harness_is_gemini_like(agent: &str) -> bool {
+    with_config(|c| c.harness_is_gemini_like(agent))
+}
+
+pub fn harness_prompt_flag(agent: &str) -> Option<String> {
+    with_config(|c| c.harness_prompt_flag(agent))
+}
+
+pub fn harness_busy_pattern(agent: &str) -> Option<String> {
+    with_config(|c| c.harness_busy_pattern(agent))
+}
+
+pub fn harness_wall_trim_bottom(agent: &str) -> usize {
+    with_config(|c| c.harness_wall_trim_bottom(agent))
+}
+
 pub fn gpu_harnesses() -> Vec<(String, String)> {
     with_config(UserConfig::gpu_harnesses)
 }
@@ -1005,7 +1126,7 @@ mod tests {
     #[test]
     fn default_config_uses_standard_four_harnesses_without_gpu_slot() {
         let cfg = UserConfig::default();
-        assert_eq!(cfg.configured_agents(), vec!["claude", "agy", "codex", "opencode"]);
+        assert_eq!(cfg.configured_agents(), vec!["claude", "agy", "codex", "gemini", "opencode", "pi"]);
         assert_eq!(cfg.effective_default_agent(), "claude");
         assert!(!cfg.default_worktree);
         assert!(cfg.harness_supports_worktree("claude"));
@@ -1076,7 +1197,7 @@ mod tests {
         assert!(cfg.configured_agents().contains(&"local-llm".to_string()));
         assert_eq!(
             cfg.switchable_agents(),
-            vec!["claude", "codex", "agy", "local-llm"]
+            vec!["claude", "codex", "agy", "gemini", "pi", "local-llm"]
         );
         assert!(cfg.harness_supports_worktree("local-llm"));
         assert!(cfg.harness_native_bidi("local-llm"));

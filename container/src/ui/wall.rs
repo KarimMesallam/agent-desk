@@ -163,7 +163,7 @@ pub fn render(
         let (badge, badge_style) = theme::state_badge(label, fin_mins, state.spinner_frame);
         let mut right: Vec<Span<'static>> = Vec::new();
         let captured_opt = state.wall_tiles.get(&stream.id);
-        let cleaned_capture = captured_opt.map(|txt| clean_wall_capture(txt));
+        let cleaned_capture = captured_opt.map(|txt| clean_wall_capture_for(txt, Some(&stream.agent)));
         if let Some((_, Some(ctx_pct))) = &cleaned_capture {
             let pct_color = if *ctx_pct >= 90 {
                 theme::CORAL
@@ -388,6 +388,13 @@ fn render_bottom_anchored(frame: &mut Frame, area: Rect, lines: &[Line<'static>]
 /// while extracting context usage `%` (e.g. `27%`) for the tile header and preserving real drafts
 /// and numbered approval/question dialogs.
 pub fn clean_wall_capture(text: &Text<'static>) -> (Vec<Line<'static>>, Option<u8>) {
+    clean_wall_capture_for(text, None)
+}
+
+pub fn clean_wall_capture_for(
+    text: &Text<'static>,
+    agent: Option<&str>,
+) -> (Vec<Line<'static>>, Option<u8>) {
     let mut end = text.lines.len();
     while end > 0 && line_plain(&text.lines[end - 1]).trim().is_empty() {
         end -= 1;
@@ -415,7 +422,10 @@ pub fn clean_wall_capture(text: &Text<'static>) -> (Vec<Line<'static>>, Option<u
         if bot <= top + 1 || bot - top > 10 || raw.len() - bot > 9 {
             continue;
         }
-        let first_trimmed = plains[top + 1].trim_start();
+        let first_trimmed = plains[top + 1]
+            .trim_start()
+            .trim_start_matches('│')
+            .trim_start();
         let Some(first_ch) = first_trimmed.chars().next() else {
             continue;
         };
@@ -439,10 +449,36 @@ pub fn clean_wall_capture(text: &Text<'static>) -> (Vec<Line<'static>>, Option<u
         break;
     }
 
-    // 2) Fallback: strip standalone trailing harness footer / statusline rows even without 2 rules.
+    // 2) OpenCode input box (`┃` left-bar rows ending with a `╹▀▀▀▀…` bottom border + status bar).
+    if !matched_box
+        && let Some(bot) = (raw.len().saturating_sub(6)..raw.len())
+            .rev()
+            .find(|&i| is_opencode_bottom_rule(&plains[i]))
+    {
+        let mut top = bot;
+        while top > 0 && is_opencode_box_row(&plains[top - 1]) && bot - (top - 1) <= 12 {
+            top -= 1;
+        }
+        if top < bot {
+            matched_box = true;
+            // The last `┃` row right above `╹▀▀▀` is OpenCode's `Build · Model` byline.
+            let input_end = if bot - top >= 2 { bot - 1 } else { top };
+            let has_draft = input_end > top
+                && opencode_box_has_draft(&raw[top..input_end], &plains[top..input_end]);
+            cut = if has_draft { input_end } else { top };
+        }
+    }
+
+    // 3) Fallback: strip standalone trailing harness footer / statusline rows even without rules.
     if !matched_box {
         while cut > 0 && is_footer_chrome(&plains[cut - 1]) {
             cut -= 1;
+        }
+        if let Some(a) = agent {
+            let extra_trim = crate::config::harness_wall_trim_bottom(a);
+            if extra_trim > 0 && cut > extra_trim {
+                cut = cut.saturating_sub(extra_trim);
+            }
         }
     }
 
@@ -480,7 +516,7 @@ fn is_rule_line(s: &str) -> bool {
     let mut rule_chars = 0usize;
     let mut non_ws = 0usize;
     for ch in s.chars() {
-        if matches!(ch, '─' | '━' | '═') {
+        if matches!(ch, '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘') {
             rule_chars += 1;
             non_ws += 1;
         } else if !ch.is_whitespace() {
@@ -501,12 +537,16 @@ fn looks_like_numbered_option(s: &str) -> bool {
 
 fn prompt_box_has_draft(lines: &[Line<'static>], plains: &[String]) -> bool {
     for (idx, (line, plain)) in lines.iter().zip(plains.iter()).enumerate() {
+        let trimmed = plain
+            .trim()
+            .trim_start_matches('│')
+            .trim_end_matches('│')
+            .trim_start();
         let rest = if idx == 0 {
-            let trimmed = plain.trim_start();
             let skip = trimmed.chars().next().map_or(0, char::len_utf8);
             trimmed[skip..].trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}')
         } else {
-            plain.trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}')
+            trimmed.trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}')
         };
         if rest.is_empty() {
             continue;
@@ -525,6 +565,59 @@ fn prompt_box_has_draft(lines: &[Line<'static>], plains: &[String]) -> bool {
             if all_dim_or_muted {
                 continue;
             }
+        }
+        return true;
+    }
+    false
+}
+
+fn is_opencode_bottom_rule(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bar_chars = trimmed.chars().filter(|&ch| ch == '▀').count();
+    bar_chars >= 16 && (trimmed.starts_with('╹') || trimmed.starts_with('▀'))
+}
+
+fn is_opencode_box_row(s: &str) -> bool {
+    let mut leading_ws = 0usize;
+    for ch in s.chars() {
+        if ch == ' ' {
+            leading_ws += 1;
+            if leading_ws > 4 {
+                return false;
+            }
+            continue;
+        }
+        return ch == '┃';
+    }
+    false
+}
+
+fn opencode_box_has_draft(lines: &[Line<'static>], plains: &[String]) -> bool {
+    for (line, plain) in lines.iter().zip(plains.iter()) {
+        let trimmed = plain.trim_start();
+        let rest = trimmed
+            .strip_prefix('┃')
+            .unwrap_or(trimmed)
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}');
+        if rest.is_empty() {
+            continue;
+        }
+        let all_dim_or_muted = line.spans.iter().all(|sp| {
+            let t = sp
+                .content
+                .trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}' || c == '┃');
+            t.is_empty()
+                || sp.style.add_modifier.contains(Modifier::DIM)
+                || matches!(
+                    sp.style.fg,
+                    Some(ratatui::style::Color::DarkGray | ratatui::style::Color::Indexed(8 | 238..=248))
+                )
+        });
+        if all_dim_or_muted {
+            continue;
         }
         return true;
     }
@@ -570,15 +663,37 @@ fn extract_ctx_pct(tail: &[String]) -> Option<u8> {
         if t.starts_with("5h ") || t.starts_with("7d ") {
             continue;
         }
-        if !(t.contains('█') || t.contains('░')) {
-            continue;
+        if t.contains('█') || t.contains('░') {
+            for tok in t.split_whitespace() {
+                if let Some(num) = tok.strip_suffix('%')
+                    && let Ok(pct) = num.parse::<u8>()
+                    && pct <= 100
+                {
+                    return Some(pct);
+                }
+            }
         }
+        // Match OpenCode's status footer (`53.5K (20%)  ctrl+p commands`).
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("ctrl+p commands") || lower.contains("tab agents") {
+            for tok in t.split_whitespace() {
+                if let Some(inner) = tok.strip_prefix('(').and_then(|s| s.strip_suffix("%)"))
+                    && let Ok(pct) = inner.parse::<u8>()
+                    && pct <= 100
+                {
+                    return Some(pct);
+                }
+            }
+        }
+        // Match Pi's status footer (`24%/200k` or `24.3%/200k`).
         for tok in t.split_whitespace() {
-            if let Some(num) = tok.strip_suffix('%')
-                && let Ok(pct) = num.parse::<u8>()
-                && pct <= 100
-            {
-                return Some(pct);
+            if let Some((pct_part, _win)) = tok.split_once("%/") {
+                let whole = pct_part.split('.').next().unwrap_or("");
+                if let Ok(pct) = whole.parse::<u8>()
+                    && pct <= 100
+                {
+                    return Some(pct);
+                }
             }
         }
     }
@@ -647,5 +762,78 @@ mod tests {
         let joined: Vec<String> = c_menu.iter().map(line_plain).collect();
         assert!(joined.iter().any(|l| l.contains("1. Yes")));
         assert!(!joined.iter().any(|l| l.contains("INSERT ◐")));
+    }
+
+    #[test]
+    fn strips_opencode_chrome_and_extracts_ctx_pct_while_keeping_drafts() {
+        let bar = format!("  ╹{}", "▀".repeat(60));
+        let empty = Text::from(vec![
+            Line::from("  The village section is ready."),
+            Line::from(""),
+            Line::from("  ┃"),
+            Line::from("  ┃  Build · Local Model · high"),
+            Line::from(bar.clone()),
+            Line::from("   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt    53.5K (20%)  ctrl+p commands"),
+        ]);
+        let (cleaned, pct) = clean_wall_capture(&empty);
+        assert_eq!(pct, Some(20));
+        let rendered: Vec<String> = cleaned.iter().map(line_plain).collect();
+        assert_eq!(rendered, vec!["  The village section is ready."]);
+
+        let with_draft = Text::from(vec![
+            Line::from("  Done."),
+            Line::from("  ┃  now add snow particles"),
+            Line::from("  ┃  Build · Local Model · high"),
+            Line::from(bar),
+            Line::from("                             53.5K (20%)  ctrl+p commands"),
+        ]);
+        let (cleaned_d, pct_d) = clean_wall_capture(&with_draft);
+        assert_eq!(pct_d, Some(20));
+        let rendered_d: Vec<String> = cleaned_d.iter().map(line_plain).collect();
+        assert!(rendered_d.iter().any(|l| l.contains("now add snow particles")));
+        assert!(!rendered_d.iter().any(|l| l.contains("Build · Local Model")));
+    }
+
+    #[test]
+    fn strips_rounded_gemini_box_extracts_pi_ctx_and_honors_wall_trim_bottom() {
+        let top = format!("╭{}╮", "─".repeat(40));
+        let bot = format!("╰{}╯", "─".repeat(40));
+        let gemini = Text::from(vec![
+            Line::from("All 12 unit tests passed."),
+            Line::from(top),
+            Line::from("│ >                                      │"),
+            Line::from(bot),
+        ]);
+        let (cleaned_g, _) = clean_wall_capture(&gemini);
+        let rendered_g: Vec<String> = cleaned_g.iter().map(line_plain).collect();
+        assert_eq!(rendered_g, vec!["All 12 unit tests passed."]);
+
+        // Pi context percentage `24.3%/200k (auto)`.
+        let pi_text = Text::from(vec![
+            Line::from("Updated parser."),
+            Line::from("24.3%/200k (auto)  sonnet"),
+        ]);
+        let (_, pct_pi) = clean_wall_capture(&pi_text);
+        assert_eq!(pct_pi, Some(24));
+
+        // Custom `wall_trim_bottom` trims N trailing lines when no box matched.
+        let mut cfg = crate::config::UserConfig::default();
+        cfg.harnesses.insert(
+            "custom-tui".into(),
+            crate::config::HarnessConfig {
+                wall_trim_bottom: Some(2),
+                ..Default::default()
+            },
+        );
+        crate::config::apply_in_memory(cfg);
+        let custom = Text::from(vec![
+            Line::from("Real output line"),
+            Line::from("custom status bar 1"),
+            Line::from("custom status bar 2"),
+        ]);
+        let (cleaned_c, _) = clean_wall_capture_for(&custom, Some("custom-tui"));
+        let rendered_c: Vec<String> = cleaned_c.iter().map(line_plain).collect();
+        assert_eq!(rendered_c, vec!["Real output line"]);
+        crate::config::apply_in_memory(crate::config::UserConfig::default());
     }
 }

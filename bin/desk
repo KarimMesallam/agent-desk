@@ -42,25 +42,34 @@ DEFAULT_REPO_SLUG = "KarimMesallam/agent-desk"
 UPDATE_CHECK_TTL_SECS = 24 * 3600
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 RELEASE_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
-AGENTS = ("claude", "codex", "agy", "opencode")
+AGENTS = ("claude", "codex", "agy", "opencode", "gemini", "pi")
 DEFAULT_HARNESSES: dict[str, dict] = {
-    "claude": {"binary": "claude", "claude_like": True, "worktree": True, "extra_args": []},
-    "codex": {"binary": "codex", "claude_like": False, "worktree": False, "extra_args": []},
-    "agy": {"binary": "agy", "claude_like": False, "worktree": False, "extra_args": []},
-    "opencode": {"binary": "opencode", "claude_like": False, "worktree": False, "extra_args": []},
+    "claude": {"binary": "claude", "claude_like": True, "opencode_like": False, "gemini_like": False, "worktree": True, "extra_args": []},
+    "codex": {"binary": "codex", "claude_like": False, "opencode_like": False, "gemini_like": False, "worktree": False, "extra_args": []},
+    "agy": {"binary": "agy", "claude_like": False, "opencode_like": False, "gemini_like": False, "worktree": False, "extra_args": []},
+    "opencode": {"binary": "opencode", "claude_like": False, "opencode_like": True, "gemini_like": False, "worktree": False, "extra_args": []},
+    "gemini": {"binary": "gemini", "claude_like": False, "opencode_like": False, "gemini_like": True, "worktree": True, "extra_args": []},
+    "pi": {"binary": "pi", "claude_like": False, "opencode_like": False, "gemini_like": False, "worktree": False, "extra_args": []},
 }
 YOLO_ARGS: dict[str, list[str]] = {
     "claude": ["--dangerously-skip-permissions"],
     "agy": ["--dangerously-skip-permissions"],
     "codex": ["--full-auto"],
+    "opencode": ["--auto"],
+    "gemini": ["--yolo"],
 }
 # What runs a stream's agent: desk's own tmux sessions, or Agent of Empires (`aoe`), which brings worktrees, diff
 # review and sandboxes. Either way desk reaches the agent through its tmux pane.
 RUNNERS = ("tmux", "aoe")
 # The harnesses a stream can switch between (`desk switch`).
-SWITCHABLE = ("claude", "codex", "agy")
-# What Codex and agy show on screen while they work: they have no hooks, so their state is read from the screen.
-BUSY_ON_SCREEN = {"codex": "esc to interrupt", "agy": "esc to cancel"}
+SWITCHABLE = ("claude", "codex", "agy", "gemini", "pi")
+# What Codex, agy, Gemini CLI, and Pi show on screen while they work: they have no Claude hooks, so their state is read from the screen.
+BUSY_ON_SCREEN = {
+    "codex": "esc to interrupt",
+    "agy": "esc to cancel",
+    "gemini": "(esc to cancel,",
+    "pi": "Working... (",
+}
 # agy's other signs that it is working, around its prompt. Its "esc to cancel" hint gives way to another line
 # while a message waits in its queue, so the hint alone is not enough:
 #   - a turning mark at the start of a line, with what it is doing beside it;
@@ -165,6 +174,8 @@ def configured_harnesses() -> dict[str, dict]:
                     {
                         "binary": name,
                         "claude_like": False,
+                        "opencode_like": False,
+                        "gemini_like": False,
                         "worktree": False,
                         "extra_args": [],
                     },
@@ -183,6 +194,36 @@ def claude_like_harnesses() -> dict[str, str]:
     }
 
 
+def opencode_like_harnesses() -> dict[str, str]:
+    return {
+        name: str(spec.get("binary") or name)
+        for name, spec in configured_harnesses().items()
+        if spec.get("opencode_like")
+    }
+
+
+def gemini_like_harnesses() -> dict[str, str]:
+    return {
+        name: str(spec.get("binary") or name)
+        for name, spec in configured_harnesses().items()
+        if spec.get("gemini_like")
+    }
+
+
+def custom_busy_pattern(harness: str) -> str | None:
+    pat = (configured_harnesses().get(harness) or {}).get("busy_pattern")
+    return pat.strip() if isinstance(pat, str) and pat.strip() else None
+
+
+def screen_probed_harness(harness: str) -> bool:
+    return (
+        harness in BUSY_ON_SCREEN
+        or harness in opencode_like_harnesses()
+        or harness in gemini_like_harnesses()
+        or custom_busy_pattern(harness) is not None
+    )
+
+
 def gpu_slot_harnesses() -> set[str]:
     return {
         name
@@ -195,7 +236,13 @@ def switchable_harnesses() -> tuple[str, ...]:
     extras = sorted(
         name
         for name, spec in configured_harnesses().items()
-        if spec.get("claude_like") and name not in SWITCHABLE
+        if (
+            spec.get("claude_like")
+            or (spec.get("opencode_like") and name != "opencode")
+            or spec.get("gemini_like")
+            or spec.get("switchable") is True
+        )
+        and name not in SWITCHABLE
     )
     return (*SWITCHABLE, *extras)
 
@@ -205,6 +252,8 @@ def read_only_flags(agent: str) -> list[str]:
         return list(READ_ONLY[agent])
     if agent in claude_like_harnesses():
         return list(READ_ONLY["claude"])
+    if agent in gemini_like_harnesses():
+        return list(READ_ONLY["gemini"])
     return []
 
 
@@ -466,16 +515,25 @@ def agent_command(
     spec = harnesses[agent]
     binary = str(spec.get("binary") or agent)
     cfg_extra = [str(a) for a in (spec.get("extra_args") or [])]
-    yolo_extra = (
-        list(YOLO_ARGS.get("claude" if spec.get("claude_like") else agent, []))
-        if yolo
-        else []
-    )
+    if isinstance(spec.get("yolo_args"), list):
+        yolo_extra = [str(a) for a in spec["yolo_args"]] if yolo else []
+    else:
+        yolo_key = (
+            "claude"
+            if spec.get("claude_like")
+            else (
+                "opencode"
+                if spec.get("opencode_like")
+                else ("gemini" if spec.get("gemini_like") else agent)
+            )
+        )
+        yolo_extra = list(YOLO_ARGS.get(yolo_key, [])) if yolo else []
     extra_flags = [
         *cfg_extra,
         *[a for a in yolo_extra if a not in cfg_extra],
         *extra,
     ]
+    prompt_flag = spec.get("prompt_flag")
     first = [prompt] if prompt else []
     if spec.get("claude_like"):
         command = [binary]
@@ -493,11 +551,32 @@ def agent_command(
         command = [binary]
         command += ["--conversation", conversation] if resume and conversation else []
         first = ["-i", prompt] if prompt else []
-    elif agent == "opencode":
+    elif spec.get("opencode_like"):
         command = [binary, "--continue"] if resume else [binary]
         first = ["--prompt", prompt] if prompt else []
+    elif spec.get("gemini_like"):
+        command = [binary]
+        if resume:
+            command += ["--resume", conversation or "latest"]
+        elif conversation:
+            command += ["--session-id", conversation]
+        if worktree and not resume:
+            command += ["--worktree", worktree]
+        first = ["-i", prompt] if prompt else []
+    elif agent == "pi":
+        command = [binary, "--continue"] if resume else [binary]
     else:
         command = [binary]
+        if resume and isinstance(spec.get("resume_args"), list):
+            for tok in spec["resume_args"]:
+                val = str(tok)
+                if "{conversation}" in val:
+                    if not conversation:
+                        continue
+                    val = val.replace("{conversation}", conversation)
+                command.append(val)
+        if isinstance(prompt_flag, str) and prompt_flag.strip() and prompt:
+            first = [prompt_flag.strip(), prompt]
     return command + extra_flags + first
 
 
@@ -841,9 +920,91 @@ def agy_waiting_state(entry: dict, session: dict) -> str | None:
     return None
 
 
+OPENCODE_SPINNER_CHARS = frozenset("⬝▪■□▫")
+
+
+def _opencode_busy_on_screen(screen: str) -> bool:
+    """True when OpenCode's bottom status bar shows an active turn (`esc interrupt`)."""
+    tail = [line for line in screen.splitlines() if line.strip()][-4:]
+    for line in tail:
+        lower = line.lower()
+        if "esc interrupt" not in lower:
+            continue
+        stripped = lower.lstrip()
+        if (
+            stripped.startswith("esc interrupt")
+            or "ctrl+p commands" in lower
+            or "tab agents" in lower
+            or any(
+                ch in OPENCODE_SPINNER_CHARS or "\u2800" <= ch <= "\u28ff"
+                for ch in line
+            )
+        ):
+            return True
+    return False
+
+
+def _opencode_desk_cli_config(existing: str | None = None) -> str:
+    """Per-process OpenCode CLI config override injected inside Desk: hides the redundant inner
+    tab bar and sidebar while leaving standalone `opencode` outside Desk untouched."""
+    merged: dict = {}
+    if isinstance(existing, str) and existing.strip():
+        try:
+            parsed = json.loads(existing)
+            if isinstance(parsed, dict):
+                merged = parsed
+        except ValueError:
+            merged = {}
+    tabs = merged.get("tabs")
+    if not isinstance(tabs, dict):
+        merged["tabs"] = {"mode": "off"}
+    elif "mode" not in tabs and "enabled" not in tabs:
+        merged["tabs"] = {**tabs, "mode": "off"}
+    session = merged.get("session")
+    if not isinstance(session, dict):
+        merged["session"] = {"sidebar": "hide"}
+    elif "sidebar" not in session:
+        merged["session"] = {**session, "sidebar": "hide"}
+    return json.dumps(merged, separators=(",", ":"))
+
+
+def _pi_busy_on_screen(screen: str) -> bool:
+    """True when Pi's interactive loader (`Working... (esc to interrupt)` or `Running... (esc to cancel)`) is visible."""
+    tail = [line for line in screen.splitlines() if line.strip()][-10:]
+    for line in tail:
+        lower = line.lower()
+        if (
+            ("working... (" in lower and "to interrupt)" in lower)
+            or ("running... (" in lower and "to cancel)" in lower)
+        ):
+            return True
+    return False
+
+
+def _custom_busy_on_screen(pattern: str, screen: str) -> bool:
+    """Match a custom harness's `busy_pattern` (regex or literal) against the bottom 6 non-empty lines."""
+    foot = "\n".join([line for line in screen.splitlines() if line.strip()][-6:])
+    if not foot:
+        return False
+    try:
+        return bool(re.search(pattern, foot, re.IGNORECASE))
+    except re.error:
+        return pattern.lower() in foot.lower()
+
+
 def busy_on_screen(harness: str, screen: str) -> bool:
-    """Whether Codex or agy is working, read off its screen: neither reports its state as Claude Code does."""
-    if BUSY_ON_SCREEN[harness] in screen:
+    """Whether Codex, agy, OpenCode, Gemini CLI, Pi, or a custom `busy_pattern` harness is working."""
+    custom_pat = custom_busy_pattern(harness)
+    if custom_pat is not None:
+        return _custom_busy_on_screen(custom_pat, screen)
+    if harness in opencode_like_harnesses():
+        return _opencode_busy_on_screen(screen)
+    if harness == "pi":
+        return _pi_busy_on_screen(screen)
+    if harness in gemini_like_harnesses():
+        foot = "\n".join([line for line in screen.splitlines() if line.strip()][-12:])
+        return "(esc to cancel," in foot.lower()
+    if harness in BUSY_ON_SCREEN and BUSY_ON_SCREEN[harness] in screen:
         return True
     foot = "\n".join([line for line in screen.splitlines() if line.strip()][-12:])
     return harness == "agy" and bool(AGY_WORKING.search(foot))
@@ -990,7 +1151,7 @@ def state_of(
         waiting = agy_waiting_state(entry, open_sessions[name])
         if waiting:
             return (waiting, attached)
-    if harness in BUSY_ON_SCREEN:
+    if screen_probed_harness(harness):
         screen = open_sessions[name].get("screen")
         if screen is None:
             screen = tmux(
@@ -1467,17 +1628,33 @@ def start(
         prompt,
         yolo=yolo,
     )
+    env_flags = [
+        # the shell's own update question would otherwise sit in front of the agent
+        "-e",
+        "DISABLE_AUTO_UPDATE=true",
+        "-e",
+        f"DESK_STREAM={entry['id']}",
+    ]
+    harness = harness_of(entry)
+    spec = configured_harnesses().get(harness) or {}
+    if harness in opencode_like_harnesses():
+        env_flags += [
+            "-e",
+            "OPENCODE_CLI_CONFIG_CONTENT="
+            + _opencode_desk_cli_config(os.environ.get("OPENCODE_CLI_CONFIG_CONTENT")),
+        ]
+    custom_env = spec.get("env")
+    if isinstance(custom_env, dict):
+        for k, v in custom_env.items():
+            if isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and v is not None:
+                env_flags += ["-e", f"{k}={v}"]
     started = tmux(
         "new-session",
         "-d",
         "-P",
         "-F",
         "#{pane_id}",
-        # the shell's own update question would otherwise sit in front of the agent
-        "-e",
-        "DISABLE_AUTO_UPDATE=true",
-        "-e",
-        f"DESK_STREAM={entry['id']}",
+        *env_flags,
         "-s",
         name,
         "-c",
@@ -1924,7 +2101,11 @@ def cmd_new(args: argparse.Namespace) -> None:
             segment(
                 args.agent,
                 str(uuid.uuid4())
-                if args.agent in claude_like_harnesses() and runner == "tmux"
+                if (
+                    args.agent in claude_like_harnesses()
+                    or args.agent in gemini_like_harnesses()
+                )
+                and runner == "tmux"
                 else None,
             )
         ],
@@ -2766,7 +2947,7 @@ def cmd_ls(args: argparse.Namespace) -> None:
         if name not in sessions:
             continue
         harness = harness_of(entry)
-        if harness in BUSY_ON_SCREEN or (
+        if screen_probed_harness(harness) or (
             harness in claude_like
             and not agent_exited(sessions[name])
             and (conversation_of(entry) or "") not in agents
@@ -3374,6 +3555,8 @@ READ_ONLY = {
     "claude": ["--permission-mode", "plan"],
     "codex": ["--sandbox", "read-only", "--ask-for-approval", "never"],
     "agy": ["--mode", "plan"],
+    "gemini": ["--approval-mode", "plan"],
+    "pi": ["--tools", "read,grep,find,ls"],
 }
 # What each harness asks the first time it runs in a folder, and its "yes" option; a switch answers yes, since the
 # stream already works there. Codex and agy select yes first; Claude selects "No, exit" first.
@@ -3468,7 +3651,9 @@ def cmd_switch(args: argparse.Namespace) -> None:
         (seg for seg in reversed(entry["history"]) if seg["agent"] == to), None
     )
     conversation = before and before.get("conversation")
-    if not conversation and to in claude_like_harnesses():
+    if not conversation and (
+        to in claude_like_harnesses() or to in gemini_like_harnesses()
+    ):
         conversation = str(uuid.uuid4())
     seg = segment(to, conversation)
     if path:
@@ -3812,11 +3997,29 @@ def cmd_restore(args: argparse.Namespace) -> None:
             kill_session_tree(exited_session)
             sessions.pop(exited_session, None)
         conversation = remember_conversation(registry, entry)
+        harness_spec = harnesses.get(harness) or {}
+        can_resume_without_id = (
+            harness in opencode_like_harnesses()
+            or harness in gemini_like_harnesses()
+            or harness == "pi"
+            or (
+                isinstance(harness_spec.get("resume_args"), list)
+                and bool(harness_spec.get("resume_args"))
+            )
+        )
         resume = (
             bool(entry.get("aoe"))
             if runner_of(entry) == "aoe"
-            else bool(conversation)
-            and (harness not in claude_like_harnesses() or has_conversation(conversation))
+            else (
+                can_resume_without_id
+                or (
+                    bool(conversation)
+                    and (
+                        harness not in claude_like_harnesses()
+                        or has_conversation(conversation)
+                    )
+                )
+            )
         )
         try:
             start(entry, resume=resume)
@@ -4810,7 +5013,9 @@ def _attach_harness_summary(
         ("claude", "Claude", "claude"),
         ("agy", "Gemini (agy)", "gemini"),
         ("codex", "Codex", "codex"),
+        ("gemini", "Gemini CLI", None),
         ("opencode", "OpenCode", None),
+        ("pi", "Pi", None),
     ]
     seen_agents = {a for a, _, _ in ordered_defs}
     for name, spec in harnesses.items():
@@ -5109,13 +5314,15 @@ def remove_agy_hooks(
 
 
 def harness_skill_links() -> list[tuple[str, Path]]:
-    """Standard per-harness skill discovery paths for `claude`, `agy`, `codex`, and `opencode`."""
+    """Standard per-harness skill discovery paths for built-in harnesses."""
     home_dir = Path.home()
     return [
         ("claude", home_dir / ".claude" / "skills" / "desk"),
         ("agy", home_dir / ".gemini" / "config" / "skills" / "desk"),
         ("codex", home_dir / ".codex" / "skills" / "desk"),
         ("opencode", home_dir / ".config" / "opencode" / "skills" / "desk"),
+        ("gemini", home_dir / ".gemini" / "skills" / "desk"),
+        ("pi", home_dir / ".pi" / "agent" / "skills" / "desk"),
     ]
 
 
@@ -5126,6 +5333,8 @@ def _harness_config_root(harness: str) -> Path:
         "agy": home_dir / ".gemini" / "config",
         "codex": home_dir / ".codex",
         "opencode": home_dir / ".config" / "opencode",
+        "gemini": home_dir / ".gemini",
+        "pi": home_dir / ".pi",
     }[harness]
 
 
@@ -6091,7 +6300,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--to",
         required=True,
-        help="target harness (claude, codex, agy, or a configured claude_like harness)",
+        help="target harness (claude, codex, agy, or a configured claude_like / opencode_like harness)",
     )
     p.add_argument("--note", help="a word for the new agent, put in the handoff file")
     p.add_argument(

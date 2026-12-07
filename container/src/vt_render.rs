@@ -197,7 +197,10 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
         let grid_row = &grid[Line(row as i32)];
         let mut rule_chars = 0usize;
         for c in 0..cols {
-            if matches!(grid_row[Column(c)].c, '─' | '━' | '═') {
+            if matches!(
+                grid_row[Column(c)].c,
+                '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
+            ) {
                 rule_chars += 1;
             }
         }
@@ -210,7 +213,7 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
         .filter(|&r| is_rule_row(r))
         .collect();
     if rule_rows.len() < 2 {
-        return None;
+        return inspect_opencode_prompt_box(grid, screen_lines, cols);
     }
 
     // Check pairs from the bottom up (prompt box sits near the bottom with 1..=28 inner rows).
@@ -221,15 +224,15 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
             continue;
         }
         let first_row = &grid[Line((top + 1) as i32)];
-        // Prompt marker (`❯`, `>`, `›`) appears at the left edge (col 0..=4).
+        // Prompt marker (`❯`, `>`, `›`) appears at the left edge (col 0..=6, allowing optional `│` border).
         let mut prompt_col = None;
-        for c in 0..cols.min(5) {
+        for c in 0..cols.min(7) {
             let ch = first_row[Column(c)].c;
             if matches!(ch, '❯' | '>' | '›') {
                 prompt_col = Some(c);
                 break;
             }
-            if !ch.is_whitespace() && ch != '\u{a0}' {
+            if !ch.is_whitespace() && ch != '\u{a0}' && ch != '│' {
                 break;
             }
         }
@@ -259,7 +262,7 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
                     continue;
                 }
                 let ch = cell.c;
-                if ch == '\0' || ch == '\u{a0}' || ch.is_whitespace() {
+                if ch == '\0' || ch == '\u{a0}' || ch == '│' || ch.is_whitespace() {
                     continue;
                 }
                 if !is_placeholder_cell(cell.flags, cell.fg) {
@@ -283,7 +286,107 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
         });
     }
 
-    None
+    inspect_opencode_prompt_box(grid, screen_lines, cols)
+}
+
+/// Detect OpenCode v2's prompt box: contiguous `┃` left-bar rows sitting directly above a
+/// `╹▀▀▀▀…` bottom border near the viewport bottom, with the bottom-most `┃` row carrying the
+/// `Build · Model` byline and the rows above it holding the prompt input.
+fn inspect_opencode_prompt_box(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    screen_lines: usize,
+    cols: usize,
+) -> Option<PromptBoxState> {
+    let is_bottom_bar = |row: usize| -> bool {
+        let r = &grid[Line(row as i32)];
+        let mut bar_chars = 0usize;
+        let mut saw_corner_or_bar = false;
+        for c in 0..cols {
+            let ch = r[Column(c)].c;
+            if !saw_corner_or_bar {
+                if ch == '\0' || ch.is_whitespace() {
+                    continue;
+                }
+                if ch == '╹' || ch == '▀' {
+                    saw_corner_or_bar = true;
+                    if ch == '▀' {
+                        bar_chars += 1;
+                    }
+                } else {
+                    return false;
+                }
+            } else if ch == '▀' {
+                bar_chars += 1;
+            }
+        }
+        bar_chars >= 16
+    };
+    let bar_col_of = |row: usize| -> Option<usize> {
+        let r = &grid[Line(row as i32)];
+        for c in 0..cols.min(5) {
+            let ch = r[Column(c)].c;
+            if ch == '┃' {
+                return Some(c);
+            }
+            if ch != '\0' && !ch.is_whitespace() {
+                return None;
+            }
+        }
+        None
+    };
+
+    let search_from = screen_lines.saturating_sub(6);
+    let bot = (search_from..screen_lines).rev().find(|&r| is_bottom_bar(r))?;
+    let mut top = bot;
+    let mut left_col = None;
+    while top > 0 && bot - (top - 1) <= 29 {
+        if let Some(col) = bar_col_of(top - 1) {
+            left_col = Some(col);
+            top -= 1;
+        } else {
+            break;
+        }
+    }
+    let bar_col = left_col?;
+    // Need at least 1 input row + 1 byline row (`Build · ...`) above `╹▀▀▀`.
+    if bot.saturating_sub(top) < 2 {
+        return None;
+    }
+    let input_end = bot - 1;
+    let mut has_draft = false;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for row_idx in top..input_end {
+        let r = &grid[Line(row_idx as i32)];
+        for c in (bar_col + 1)..cols {
+            let cell = &r[Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let ch = cell.c;
+            if ch == '\0' || ch == '\u{a0}' || ch.is_whitespace() {
+                continue;
+            }
+            if !is_placeholder_cell(cell.flags, cell.fg) {
+                has_draft = true;
+                hash ^= (row_idx as u64).wrapping_mul(31) ^ (ch as u64);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    let cursor_row = grid.cursor.point.line.0;
+    let cursor_line_in_box = if cursor_row >= top as i32 && cursor_row < input_end as i32 {
+        Some((cursor_row as usize) - top)
+    } else {
+        None
+    };
+    Some(PromptBoxState {
+        has_draft,
+        inner_lines: input_end - top,
+        cursor_line_in_box,
+        content_hash: hash,
+    })
 }
 
 /// Returns:
@@ -423,5 +526,37 @@ mod tests {
         assert!(box_st.has_draft);
         assert_eq!(box_st.inner_lines, 3);
         assert_eq!(box_st.cursor_line_in_box, Some(1));
+
+        // 7) OpenCode prompt box (`┃` left bar + `╹▀▀▀` bottom border): empty vs typed draft
+        let oc_bar = format!("  ╹{}", "▀".repeat(40));
+        let mut t7 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
+        let empty_oc = format!(
+            "\x1b[6;1H  ┃\r\n  ┃  Build · Local Model\r\n{oc_bar}\r\n   53.5K (20%)  ctrl+p commands"
+        );
+        p.advance(&mut t7, empty_oc.as_bytes());
+        assert_eq!(detect_prompt_draft(&t7), Some(false));
+
+        let mut t8 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
+        let draft_oc = format!(
+            "\x1b[5;1H  ┃  line one\r\n  ┃  line two\r\n  ┃  Build · Local Model\r\n{oc_bar}\x1b[6;10H"
+        );
+        p.advance(&mut t8, draft_oc.as_bytes());
+        let oc_st = inspect_prompt_box(&t8).expect("opencode box detected");
+        assert!(oc_st.has_draft);
+        assert_eq!(oc_st.inner_lines, 2);
+        assert_eq!(oc_st.cursor_line_in_box, Some(1));
+
+        // 8) Rounded box (Gemini CLI / Qwen Code): empty vs typed draft
+        let rtop = format!("╭{}╮", "─".repeat(40));
+        let rbot = format!("╰{}╯", "─".repeat(40));
+        let mut t9 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
+        let empty_gem = format!("\x1b[6;1H{rtop}\r\n│ >                                      │\r\n{rbot}");
+        p.advance(&mut t9, empty_gem.as_bytes());
+        assert_eq!(detect_prompt_draft(&t9), Some(false));
+
+        let mut t10 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
+        let draft_gem = format!("\x1b[6;1H{rtop}\r\n│ > inspect the router                   │\r\n{rbot}");
+        p.advance(&mut t10, draft_gem.as_bytes());
+        assert_eq!(detect_prompt_draft(&t10), Some(true));
     }
 }
