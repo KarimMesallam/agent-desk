@@ -7,6 +7,7 @@ use crate::model::{AppState, SavedChat, StreamInfo};
 pub const RUNNERS: [&str; 2] = ["tmux", "aoe"];
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum ModalState {
     NewStream(NewStreamForm),
     NewProject(NewProjectForm),

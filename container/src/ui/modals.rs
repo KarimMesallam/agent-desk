@@ -1345,7 +1345,7 @@ fn render_settings(
         let y = area.y + area.height.saturating_sub(h) / 2;
         Rect::new(x, y, w, h)
     } else if area.width < 104 {
-        let w = area.width.saturating_sub(4).min(96).max(24).min(area.width);
+        let w = area.width.saturating_sub(4).clamp(24, 96).min(area.width);
         let h = 21u16.min(area.height.saturating_sub(2)).max(10).min(area.height);
         let x = area.x + area.width.saturating_sub(w) / 2;
         let y = area.y + area.height.saturating_sub(h) / 2;

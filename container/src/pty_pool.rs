@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
@@ -80,6 +80,78 @@ impl EventListener for PtyEventProxy {
     }
 }
 
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Tracks DEC Private Mode 2026 (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized update frames
+/// across arbitrary `read()` chunk boundaries so `desk-ui` never paints torn mid-redraw frames.
+#[derive(Debug, Default)]
+struct SyncUpdateTracker {
+    in_sync: bool,
+    sync_started: Option<Instant>,
+    tail: [u8; 7],
+    tail_len: usize,
+}
+
+impl SyncUpdateTracker {
+    /// Process a chunk of raw PTY bytes at `now` and return `true` if a redraw should be emitted
+    /// now, or `false` if redraw should be deferred until `\x1b[?2026l` (or `SYNC_UPDATE_TIMEOUT`).
+    fn process(&mut self, chunk: &[u8], now: Instant) -> bool {
+        let mut combined = Vec::with_capacity(self.tail_len + chunk.len());
+        combined.extend_from_slice(&self.tail[..self.tail_len]);
+        combined.extend_from_slice(chunk);
+
+        let mut saw_end = false;
+        let mut i = 0;
+        while i + SYNC_BEGIN.len() <= combined.len() {
+            let slice = &combined[i..i + SYNC_BEGIN.len()];
+            if slice == SYNC_BEGIN {
+                if !self.in_sync {
+                    self.in_sync = true;
+                    self.sync_started = Some(now);
+                }
+                i += SYNC_BEGIN.len();
+            } else if slice == SYNC_END {
+                self.in_sync = false;
+                self.sync_started = None;
+                saw_end = true;
+                i += SYNC_END.len();
+            } else {
+                i += 1;
+            }
+        }
+
+        // Preserve up to 7 trailing bytes so a sequence split across two read() calls still matches.
+        let keep = combined.len().min(7);
+        self.tail[..keep].copy_from_slice(&combined[combined.len() - keep..]);
+        self.tail_len = keep;
+
+        if !self.in_sync {
+            return true;
+        }
+        // Stalled-app safety fallback: if an app opened DEC 2026 and kept streaming >50ms without
+        // closing it, flush anyway so the pane never freezes.
+        if self
+            .sync_started
+            .is_some_and(|started| now.saturating_duration_since(started) >= SYNC_UPDATE_TIMEOUT)
+        {
+            self.in_sync = false;
+            self.sync_started = None;
+            return true;
+        }
+        saw_end
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        if self.in_sync {
+            self.sync_started.map(|s| s + SYNC_UPDATE_TIMEOUT)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct LivePty {
     pub term: Arc<Mutex<Term<PtyEventProxy>>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -88,6 +160,7 @@ pub struct LivePty {
     alive: Arc<AtomicBool>,
     size: Mutex<(u16, u16)>,
     last_used: Mutex<Instant>,
+    sync_deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 impl LivePty {
@@ -143,6 +216,11 @@ impl LivePty {
             "-w",
             "-u",
             "@desk_fit",
+            ";",
+            "set-option",
+            "-sq",
+            "terminal-features[99]",
+            "xterm*:sync",
         ]);
         // Critical: strip outer TMUX so launching inside tmux never refuses to nest.
         cmd.env_remove("TMUX");
@@ -220,8 +298,10 @@ impl LivePty {
             notify: notify.clone(),
         };
 
-        let mut cfg = TermConfig::default();
-        cfg.scrolling_history = 10_000;
+        let cfg = TermConfig {
+            scrolling_history: 10_000,
+            ..TermConfig::default()
+        };
         let term = Arc::new(Mutex::new(Term::new(
             cfg,
             &GridSize {
@@ -232,27 +312,40 @@ impl LivePty {
         )));
 
         let alive = Arc::new(AtomicBool::new(true));
+        let sync_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let term_reader = Arc::clone(&term);
         let alive_reader = Arc::clone(&alive);
+        let sync_deadline_reader = Arc::clone(&sync_deadline);
         let key_reader = key.clone();
 
         thread::Builder::new()
             .name(format!("pty-{}", key))
             .spawn(move || {
                 let mut parser: Processor = Processor::new();
+                let mut sync_tracker = SyncUpdateTracker::default();
                 let mut buf = [0u8; 16 * 1024];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            let now = Instant::now();
                             if let Ok(mut t) = term_reader.lock() {
                                 parser.advance(&mut *t, &buf[..n]);
                             }
-                            let _ = notify.try_send(PtyNotice::Redraw(key_reader.clone()));
+                            let should_redraw = sync_tracker.process(&buf[..n], now);
+                            if let Ok(mut dl) = sync_deadline_reader.lock() {
+                                *dl = sync_tracker.deadline();
+                            }
+                            if should_redraw {
+                                let _ = notify.try_send(PtyNotice::Redraw(key_reader.clone()));
+                            }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
+                }
+                if let Ok(mut dl) = sync_deadline_reader.lock() {
+                    *dl = None;
                 }
                 alive_reader.store(false, Ordering::SeqCst);
                 let _ = notify.try_send(PtyNotice::Exited(key_reader));
@@ -267,6 +360,7 @@ impl LivePty {
             alive,
             size: Mutex::new((cols, rows)),
             last_used: Mutex::new(Instant::now()),
+            sync_deadline,
         })
     }
 
@@ -434,6 +528,38 @@ impl PtyPool {
 
     pub fn detach(&mut self, session_name: &str) {
         self.views.remove(session_name);
+    }
+
+    /// Earliest pending DEC 2026 sync-update timeout deadline across all live PTYs.
+    pub fn next_sync_deadline(&self) -> Option<Instant> {
+        self.views
+            .values()
+            .chain(self.shells.values())
+            .filter_map(|p| p.sync_deadline.lock().ok().and_then(|d| *d))
+            .min()
+    }
+
+    /// Clear and return PTY keys whose DEC 2026 sync-update deadline has expired so stalled
+    /// apps never leave a pane frozen waiting for `\x1b[?2026l`.
+    pub fn drain_expired_sync_redraws(&self, now: Instant) -> Vec<String> {
+        let mut expired = Vec::new();
+        for (key, pty) in &self.views {
+            if let Ok(mut dl) = pty.sync_deadline.lock()
+                && dl.is_some_and(|d| now >= d)
+            {
+                *dl = None;
+                expired.push(key.clone());
+            }
+        }
+        for (stream_id, pty) in &self.shells {
+            if let Ok(mut dl) = pty.sync_deadline.lock()
+                && dl.is_some_and(|d| now >= d)
+            {
+                *dl = None;
+                expired.push(format!("shell:{stream_id}"));
+            }
+        }
+        expired
     }
 
     pub fn get_or_spawn_shell(
@@ -759,5 +885,35 @@ mod tests {
             "attaching to missing session created a phantom view: {listed:?} (res ok={})",
             res.is_ok()
         );
+    }
+
+    #[test]
+    fn sync_update_tracker_defers_across_split_chunks_and_flushes_on_end_or_timeout() {
+        let mut tr = SyncUpdateTracker::default();
+        let t0 = Instant::now();
+
+        // Normal output outside DEC 2026 redraws immediately.
+        assert!(tr.process(b"hello", t0));
+        assert!(tr.deadline().is_none());
+
+        // Split `\x1b[?2026h` across two chunks -> defers redraw and arms 50ms deadline.
+        assert!(tr.process(b"pre\x1b[?20", t0));
+        assert!(!tr.process(b"26hpartial frame", t0 + Duration::from_millis(5)));
+        assert!(tr.deadline().is_some());
+
+        // Subsequent mid-frame chunks stay deferred before timeout.
+        assert!(!tr.process(b"more rows", t0 + Duration::from_millis(20)));
+
+        // Split `\x1b[?2026l` across two chunks -> flushes immediately and clears deadline.
+        assert!(!tr.process(b"tail\x1b[?202", t0 + Duration::from_millis(25)));
+        assert!(tr.process(b"6l", t0 + Duration::from_millis(26)));
+        assert!(tr.deadline().is_none());
+
+        // Stalled app: open DEC 2026 without closing -> flushes once >= 50ms elapses.
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(!tr.process(b"\x1b[?2026hstalled", t1));
+        assert!(tr.deadline().is_some());
+        assert!(tr.process(b"still open", t1 + Duration::from_millis(55)));
+        assert!(tr.deadline().is_none());
     }
 }

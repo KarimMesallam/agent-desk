@@ -43,6 +43,7 @@ pub struct LayoutPrefs {
     pub shell_height: Option<u16>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_shell(
     area: Rect,
     mode: WorkspaceMode,

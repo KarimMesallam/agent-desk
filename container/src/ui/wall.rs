@@ -387,6 +387,7 @@ fn render_bottom_anchored(frame: &mut Frame, area: Rect, lines: &[Line<'static>]
 /// multi-line statusline / bypass-permissions bar, and `? for shortcuts`) from Wall previews,
 /// while extracting context usage `%` (e.g. `27%`) for the tile header and preserving real drafts
 /// and numbered approval/question dialogs.
+#[cfg(test)]
 pub fn clean_wall_capture(text: &Text<'static>) -> (Vec<Line<'static>>, Option<u8>) {
     clean_wall_capture_for(text, None)
 }

@@ -697,7 +697,7 @@ fn resolve_existing_file_path_cached(
 ) -> Option<PathBuf> {
     #[cfg(test)]
     {
-        return resolve_existing_file_path(candidate, base_dir, project_dirs);
+        resolve_existing_file_path(candidate, base_dir, project_dirs)
     }
 
     #[cfg(not(test))]
@@ -983,7 +983,7 @@ fn open_local_preview_file(
     #[cfg(test)]
     {
         let _ = (exe, preview_path, fragment);
-        return Ok(label);
+        Ok(label)
     }
 
     #[cfg(not(test))]
@@ -1402,7 +1402,7 @@ fn open_in_editor(
     #[cfg(test)]
     {
         let _ = (exe, args);
-        return Ok("editor");
+        Ok("editor")
     }
 
     #[cfg(not(test))]
@@ -1466,7 +1466,7 @@ pub fn open_url(url: &str) -> Result<&'static str, String> {
     #[cfg(test)]
     {
         let _ = exe;
-        return Ok(label);
+        Ok(label)
     }
 
     #[cfg(not(test))]

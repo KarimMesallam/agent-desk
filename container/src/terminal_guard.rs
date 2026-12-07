@@ -108,7 +108,6 @@ pub fn copy_to_clipboard(text: &str) {
     #[cfg(test)]
     {
         let _ = text;
-        return;
     }
     #[cfg(not(test))]
     {

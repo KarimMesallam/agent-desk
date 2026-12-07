@@ -5,9 +5,10 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{RenderableContent, TermMode};
 use alacritty_terminal::vte::ansi::{Color as VteColor, CursorShape, NamedColor};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use unicode_width::UnicodeWidthChar;
 
 use crate::links::LinkHit;
 
@@ -29,13 +30,14 @@ pub fn render_term<T: EventListener>(
         return osc8_links;
     }
 
-    // Clear target region with Desk's ground color first so stale cells never bleed through.
+    // Clear target region with Desk's ground color first so stale cells and skip flags never bleed through.
     let base_style = Style::default().fg(DEFAULT_FG).bg(DEFAULT_BG);
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
             let cell = &mut buf[(x, y)];
             cell.set_char(' ');
             cell.set_style(base_style);
+            cell.set_diff_option(CellDiffOption::default());
         }
     }
 
@@ -54,9 +56,21 @@ pub fn render_term<T: EventListener>(
 
         for col in 0..cols_to_draw {
             let cell = &grid_row[Column(col)];
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-            {
+            let buf_x = area.x + col as u16;
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                // Mark the trailing half of a 2-column glyph as skipped so ratatui's Buffer::diff
+                // does not reposition the cursor onto it and overwrite/desync the rest of the row.
+                let dst = &mut buf[(buf_x, buf_y)];
+                dst.set_char(' ');
+                dst.set_style(base_style);
+                dst.set_diff_option(CellDiffOption::Skip);
+                continue;
+            }
+            if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                let dst = &mut buf[(buf_x, buf_y)];
+                dst.set_char(' ');
+                dst.set_style(Style::default().fg(map_color(cell.fg)).bg(map_color(cell.bg)));
+                dst.set_diff_option(CellDiffOption::default());
                 continue;
             }
 
@@ -87,7 +101,6 @@ pub fn render_term<T: EventListener>(
             }
 
             let style = Style::default().fg(fg).bg(bg).add_modifier(mods);
-            let buf_x = area.x + col as u16;
 
             if let Some(hl) = cell.hyperlink() {
                 let uri = hl.uri();
@@ -108,17 +121,33 @@ pub fn render_term<T: EventListener>(
                 }
             }
 
+            // Sanitize control characters (notably literal `\t` stored by alacritty_terminal for
+            // copy-paste preservation) to `' '` so raw tabs never jump outer-terminal tab stops
+            // and leave ghost characters behind, and clamp 2-column glyphs at the right pane edge.
+            let mut ch = if cell.c.is_control() { ' ' } else { cell.c };
+            if col + 1 == cols_to_draw && ch.width().unwrap_or(0) > 1 {
+                ch = ' ';
+            }
+
             if let Some(extra) = cell.zerowidth()
                 && !extra.is_empty()
             {
                 let mut s = String::with_capacity(1 + extra.len());
-                s.push(cell.c);
+                s.push(ch);
                 for &zw in extra {
-                    s.push(zw);
+                    if !zw.is_control() {
+                        s.push(zw);
+                    }
                 }
-                buf[(buf_x, buf_y)].set_symbol(&s).set_style(style);
+                let dst = &mut buf[(buf_x, buf_y)];
+                dst.set_symbol(&s)
+                    .set_style(style)
+                    .set_diff_option(CellDiffOption::default());
             } else {
-                buf[(buf_x, buf_y)].set_char(cell.c).set_style(style);
+                let dst = &mut buf[(buf_x, buf_y)];
+                dst.set_char(ch)
+                    .set_style(style)
+                    .set_diff_option(CellDiffOption::default());
             }
         }
     }
@@ -606,5 +635,41 @@ mod tests {
         let pi_st = inspect_prompt_box(&t12).expect("pi box detected");
         assert!(pi_st.has_draft);
         assert_eq!(pi_st.cursor_line_in_box, Some(0));
+    }
+
+    #[test]
+    fn sanitizes_tabs_and_marks_wide_char_spacers_skipped_without_stale_cells() {
+        let mut term = Term::new(Config::default(), &SimpleDims(24, 4), VoidListener);
+        let mut p: Processor = Processor::new();
+        // Write old dense text on row 0, then overwrite with a tab-indented line (as in
+        // wrapped curl output) and a wide glyph on row 1 + a wide glyph at the right edge on row 2.
+        p.advance(
+            &mut term,
+            b"y a r . d 9 s l n h o .\r\x1b[2K\tEffectComposer\r\n\xe2\x9a\xa1ok\r\n\x1b[3;24H\xe2\x9a\xa1",
+        );
+
+        let area = Rect::new(0, 0, 24, 4);
+        let mut buf = Buffer::empty(area);
+        render_term(&term, area, &mut buf, false);
+
+        // No raw control chars (especially `\t`) may ever reach ratatui's Buffer.
+        for x in 0..24 {
+            let sym = buf[(x, 0)].symbol();
+            assert!(
+                !sym.chars().any(char::is_control),
+                "raw control char leaked at col {x}: {sym:?}"
+            );
+        }
+        // Tab expanded cleanly to col 8 (`EffectComposer`), leaving spaces in cols 0..8.
+        let row0: String = (0..22).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(row0, "        EffectComposer");
+
+        // Wide glyph at col 0 sets skip=true on its trailing spacer col 1 so Buffer::diff
+        // never moves the cursor back and overwrites the right half of the glyph.
+        assert_eq!(buf[(0, 1)].symbol(), "⚡");
+        assert_eq!(buf[(0, 1)].diff_option, CellDiffOption::default());
+        assert_eq!(buf[(1, 1)].diff_option, CellDiffOption::Skip);
+        assert_eq!(buf[(2, 1)].symbol(), "o");
+        assert_eq!(buf[(3, 1)].symbol(), "k");
     }
 }

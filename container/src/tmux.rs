@@ -93,7 +93,7 @@ impl TmuxClient {
                         .trim_start_matches('%')
                         .parse::<u32>()
                         .unwrap_or(u32::MAX);
-                    if (marked_agent && !*has_marked) || (!*has_marked && pane_num < cur_num) {
+                    if (pane_num < cur_num || marked_agent) && !*has_marked {
                         fact.pane_id = pane_id.to_string();
                         fact.command = command.to_string();
                         if marked_agent {

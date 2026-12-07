@@ -165,10 +165,10 @@ pub fn encode_mouse(event: MouseEvent, rel_col: u16, rel_row: u16, mode: TermMod
         | (mods.contains(KeyModifiers::CONTROL) as u8 * 16);
 
     let (btn, suffix) = match event.kind {
-        MouseEventKind::Down(MouseButton::Left) => (0 | mod_bits, 'M'),
+        MouseEventKind::Down(MouseButton::Left) => (mod_bits, 'M'),
         MouseEventKind::Down(MouseButton::Middle) => (1 | mod_bits, 'M'),
         MouseEventKind::Down(MouseButton::Right) => (2 | mod_bits, 'M'),
-        MouseEventKind::Up(MouseButton::Left) => (0 | mod_bits, 'm'),
+        MouseEventKind::Up(MouseButton::Left) => (mod_bits, 'm'),
         MouseEventKind::Up(MouseButton::Middle) => (1 | mod_bits, 'm'),
         MouseEventKind::Up(MouseButton::Right) => (2 | mod_bits, 'm'),
         MouseEventKind::Drag(MouseButton::Left) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {

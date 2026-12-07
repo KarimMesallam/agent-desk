@@ -241,11 +241,11 @@ fn reorder_segment(buf: &mut Buffer, y: u16, seg_start: u16, seg_end: u16) {
                 reordered.push(u);
             }
         } else {
-            for idx in u_start..u_end {
+            for item in &content[u_start..u_end] {
                 reordered.push(DisplayUnit {
-                    lead: content[idx].lead.clone(),
-                    trail: content[idx].trail.clone(),
-                    rep: content[idx].rep,
+                    lead: item.lead.clone(),
+                    trail: item.trail.clone(),
+                    rep: item.rep,
                 });
             }
         }

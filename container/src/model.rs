@@ -951,6 +951,7 @@ pub enum ClickTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum ResizeDrag {
     RailBorder,
     InspectorBorder,
@@ -1750,7 +1751,7 @@ mod tests {
         let mk = |id: &str, state: &str, dir: &str| StreamInfo {
             id: id.into(),
             project: "webapp".into(),
-            name: id.split('/').last().unwrap().into(),
+            name: id.split('/').next_back().unwrap().into(),
             number: Some(1),
             agent: "claude".into(),
             state: state.into(),

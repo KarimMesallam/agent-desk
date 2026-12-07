@@ -240,11 +240,30 @@ fn main() -> io::Result<()> {
         let a_idx = sel.recv(&action_out_rx);
         let t_idx = sel.recv(&anim_tick);
 
-        let oper = if dirty {
-            let wait = FRAME_PACING.saturating_sub(last_draw.elapsed());
+        let sync_wait = pty_pool
+            .next_sync_deadline()
+            .map(|dl| dl.saturating_duration_since(Instant::now()));
+        let timeout = match (dirty, sync_wait) {
+            (true, Some(sw)) => Some(FRAME_PACING.saturating_sub(last_draw.elapsed()).min(sw)),
+            (true, None) => Some(FRAME_PACING.saturating_sub(last_draw.elapsed())),
+            (false, Some(sw)) => Some(sw),
+            (false, None) => None,
+        };
+        let oper = if let Some(wait) = timeout {
             match sel.select_timeout(wait) {
                 Ok(op) => op,
-                Err(_) => continue,
+                Err(_) => {
+                    for key in pty_pool.drain_expired_sync_redraws(Instant::now()) {
+                        if handle_pty_notice(
+                            PtyNotice::Redraw(key),
+                            &mut state,
+                            last_areas.as_ref(),
+                        ) {
+                            dirty = true;
+                        }
+                    }
+                    continue;
+                }
             }
         } else {
             sel.select()
@@ -421,11 +440,10 @@ fn apply_action_outcome(
         state.pending_shell_stage.remove(&id);
         state.shell_cwd_overrides.remove(&id);
     }
-    if let Some(id) = outcome.detach_agent_only {
-        if let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target()) {
+    if let Some(id) = outcome.detach_agent_only
+        && let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target()) {
             pty_pool.detach(&sess);
         }
-    }
     if let Some((old_id, new_id)) = outcome.renamed {
         if let Some(sess) = state.fleet.streams.get(&old_id).and_then(|s| s.session_target()) {
             pty_pool.detach(&sess);

@@ -192,22 +192,20 @@ fn highlight_resize_border(buf: &mut Buffer, areas: &ShellAreas, drag: ResizeDra
             }
         }
         ResizeDrag::InspectorBorder => {
-            if let Some(insp) = areas.inspector {
-                if insp.x < x_end {
+            if let Some(insp) = areas.inspector
+                && insp.x < x_end {
                     for y in insp.y..insp.y.saturating_add(insp.height).min(y_end) {
                         buf[(insp.x, y)].set_fg(theme::AMBER);
                     }
                 }
-            }
         }
         ResizeDrag::ShellBorder => {
-            if let Some(sh) = areas.companion_shell {
-                if sh.y < y_end {
+            if let Some(sh) = areas.companion_shell
+                && sh.y < y_end {
                     for x in sh.x..sh.x.saturating_add(sh.width).min(x_end) {
                         buf[(x, sh.y)].set_fg(theme::AMBER);
                     }
                 }
-            }
         }
     }
 }
