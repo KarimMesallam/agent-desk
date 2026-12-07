@@ -67,8 +67,6 @@ SWITCHABLE = ("claude", "codex", "agy", "gemini", "pi")
 BUSY_ON_SCREEN = {
     "codex": "esc to interrupt",
     "agy": "esc to cancel",
-    "gemini": "(esc to cancel,",
-    "pi": "Working... (",
 }
 # agy's other signs that it is working, around its prompt. Its "esc to cancel" hint gives way to another line
 # while a message waits in its queue, so the hint alone is not enough:
@@ -210,17 +208,25 @@ def gemini_like_harnesses() -> dict[str, str]:
     }
 
 
-def custom_busy_pattern(harness: str) -> str | None:
-    pat = (configured_harnesses().get(harness) or {}).get("busy_pattern")
+def custom_busy_pattern(
+    harness: str, harnesses: dict[str, dict] | None = None
+) -> str | None:
+    specs = configured_harnesses() if harnesses is None else harnesses
+    pat = (specs.get(harness) or {}).get("busy_pattern")
     return pat.strip() if isinstance(pat, str) and pat.strip() else None
 
 
-def screen_probed_harness(harness: str) -> bool:
+def screen_probed_harness(
+    harness: str, harnesses: dict[str, dict] | None = None
+) -> bool:
+    specs = configured_harnesses() if harnesses is None else harnesses
+    spec = specs.get(harness) or {}
     return (
         harness in BUSY_ON_SCREEN
-        or harness in opencode_like_harnesses()
-        or harness in gemini_like_harnesses()
-        or custom_busy_pattern(harness) is not None
+        or harness == "pi"
+        or bool(spec.get("opencode_like"))
+        or bool(spec.get("gemini_like"))
+        or custom_busy_pattern(harness, specs) is not None
     )
 
 
@@ -568,13 +574,13 @@ def agent_command(
     else:
         command = [binary]
         if resume and isinstance(spec.get("resume_args"), list):
-            for tok in spec["resume_args"]:
-                val = str(tok)
-                if "{conversation}" in val:
-                    if not conversation:
-                        continue
-                    val = val.replace("{conversation}", conversation)
-                command.append(val)
+            raw_resume = [str(tok) for tok in spec["resume_args"]]
+            needs_conv = any("{conversation}" in tok for tok in raw_resume)
+            if not needs_conv or conversation:
+                command += [
+                    tok.replace("{conversation}", conversation or "")
+                    for tok in raw_resume
+                ]
         if isinstance(prompt_flag, str) and prompt_flag.strip() and prompt:
             first = [prompt_flag.strip(), prompt]
     return command + extra_flags + first
@@ -982,26 +988,32 @@ def _pi_busy_on_screen(screen: str) -> bool:
 
 
 def _custom_busy_on_screen(pattern: str, screen: str) -> bool:
-    """Match a custom harness's `busy_pattern` (regex or literal) against the bottom 6 non-empty lines."""
-    foot = "\n".join([line for line in screen.splitlines() if line.strip()][-6:])
+    """Match a custom harness's `busy_pattern` (case-insensitive literal or `|`-separated
+    alternatives, matching `desk-ui`) against the bottom 6 non-empty lines."""
+    foot = "\n".join([line for line in screen.splitlines() if line.strip()][-6:]).lower()
     if not foot:
         return False
-    try:
-        return bool(re.search(pattern, foot, re.IGNORECASE))
-    except re.error:
-        return pattern.lower() in foot.lower()
+    return any(
+        part.strip().lower() in foot
+        for part in pattern.split("|")
+        if part.strip()
+    )
 
 
-def busy_on_screen(harness: str, screen: str) -> bool:
+def busy_on_screen(
+    harness: str, screen: str, harnesses: dict[str, dict] | None = None
+) -> bool:
     """Whether Codex, agy, OpenCode, Gemini CLI, Pi, or a custom `busy_pattern` harness is working."""
-    custom_pat = custom_busy_pattern(harness)
+    specs = configured_harnesses() if harnesses is None else harnesses
+    spec = specs.get(harness) or {}
+    custom_pat = custom_busy_pattern(harness, specs)
     if custom_pat is not None:
         return _custom_busy_on_screen(custom_pat, screen)
-    if harness in opencode_like_harnesses():
+    if spec.get("opencode_like"):
         return _opencode_busy_on_screen(screen)
     if harness == "pi":
         return _pi_busy_on_screen(screen)
-    if harness in gemini_like_harnesses():
+    if spec.get("gemini_like"):
         foot = "\n".join([line for line in screen.splitlines() if line.strip()][-12:])
         return "(esc to cancel," in foot.lower()
     if harness in BUSY_ON_SCREEN and BUSY_ON_SCREEN[harness] in screen:
@@ -1136,7 +1148,10 @@ def _claude_effective_status(session_id: str | None, seen: dict) -> str:
 
 
 def state_of(
-    entry: dict, open_sessions: dict[str, dict], agents: dict[str, dict]
+    entry: dict,
+    open_sessions: dict[str, dict],
+    agents: dict[str, dict],
+    harnesses: dict[str, dict] | None = None,
 ) -> tuple[str, str]:
     """(state, attached) for one registry entry, from what tmux and the agent report."""
     name = session_name(entry, open_sessions)
@@ -1151,14 +1166,15 @@ def state_of(
         waiting = agy_waiting_state(entry, open_sessions[name])
         if waiting:
             return (waiting, attached)
-    if screen_probed_harness(harness):
+    specs = configured_harnesses() if harnesses is None else harnesses
+    if screen_probed_harness(harness, specs):
         screen = open_sessions[name].get("screen")
         if screen is None:
             screen = tmux(
                 "capture-pane", "-p", "-t", open_sessions[name]["pane"], check=False
             ).stdout
         return (
-            "busy" if busy_on_screen(harness, screen) else "idle",
+            "busy" if busy_on_screen(harness, screen, specs) else "idle",
             attached,
         )
     seen = agents.get(conversation_of(entry) or "")
@@ -2941,13 +2957,16 @@ def cmd_ls(args: argparse.Namespace) -> None:
     if park_when_read(registry, sessions, agents):
         sessions = open_sessions()
     screen_panes = []
-    claude_like = claude_like_harnesses()
+    specs = configured_harnesses()
+    claude_like = {
+        k for k, v in specs.items() if v.get("claude_like")
+    }
     for entry in registry.values():
         name = session_name(entry, sessions)
         if name not in sessions:
             continue
         harness = harness_of(entry)
-        if screen_probed_harness(harness) or (
+        if screen_probed_harness(harness, specs) or (
             harness in claude_like
             and not agent_exited(sessions[name])
             and (conversation_of(entry) or "") not in agents
@@ -3998,25 +4017,42 @@ def cmd_restore(args: argparse.Namespace) -> None:
             sessions.pop(exited_session, None)
         conversation = remember_conversation(registry, entry)
         harness_spec = harnesses.get(harness) or {}
-        can_resume_without_id = (
+        same_dir_peer = any(
+            other["id"] != entry["id"]
+            and other.get("dir") == entry.get("dir")
+            and harness_of(other) == harness
+            for other in registry.values()
+        )
+        custom_resume = harness_spec.get("resume_args")
+        custom_needs_conv = isinstance(custom_resume, list) and any(
+            "{conversation}" in str(tok) for tok in custom_resume
+        )
+        can_resume_by_dir = not same_dir_peer and (
             harness in opencode_like_harnesses()
-            or harness in gemini_like_harnesses()
             or harness == "pi"
             or (
-                isinstance(harness_spec.get("resume_args"), list)
-                and bool(harness_spec.get("resume_args"))
+                isinstance(custom_resume, list)
+                and bool(custom_resume)
+                and not custom_needs_conv
             )
+        )
+        has_gemini_session = bool(conversation) and any(
+            (Path.home() / ".gemini" / "tmp").glob(f"*/chats/*{conversation}*")
         )
         resume = (
             bool(entry.get("aoe"))
             if runner_of(entry) == "aoe"
             else (
-                can_resume_without_id
-                or (
-                    bool(conversation)
-                    and (
-                        harness not in claude_like_harnesses()
-                        or has_conversation(conversation)
+                has_gemini_session
+                if harness in gemini_like_harnesses()
+                else (
+                    can_resume_by_dir
+                    or (
+                        bool(conversation)
+                        and (
+                            harness not in claude_like_harnesses()
+                            or has_conversation(conversation)
+                        )
                     )
                 )
             )
@@ -5459,7 +5495,7 @@ def cmd_init(args: argparse.Namespace) -> None:
                 should_link = (
                     harness == "claude"
                     or harness in detected_names
-                    or _harness_config_root(harness).is_dir()
+                    or (harness != "gemini" and _harness_config_root(harness).is_dir())
                 )
                 if not should_link and str(link_path) not in prev_links_by_path:
                     continue

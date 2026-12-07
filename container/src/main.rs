@@ -2027,6 +2027,25 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             }
             KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 6,
             KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 5) % 6,
+            KeyCode::Left if f.field == 2 && key.modifiers.contains(KeyModifiers::SHIFT) => {
+                reorder_new_stream_agent(f, -1, state);
+            }
+            KeyCode::Right if f.field == 2 && key.modifiers.contains(KeyModifiers::SHIFT) => {
+                reorder_new_stream_agent(f, 1, state);
+            }
+            KeyCode::Char('<') if f.field == 2 => reorder_new_stream_agent(f, -1, state),
+            KeyCode::Char('>') if f.field == 2 => reorder_new_stream_agent(f, 1, state),
+            KeyCode::Char('d') if f.field == 2 => {
+                let chosen = f.selected_agent().to_string();
+                let label = config::harness_display_label(&chosen);
+                match config::mutate_and_save(|cfg| {
+                    cfg.default_agent = Some(chosen.clone());
+                    Ok(())
+                }) {
+                    Ok(_) => state.toast = Some(Toast::success(format!("Default agent → {label}"))),
+                    Err(e) => state.toast = Some(Toast::error(e)),
+                }
+            }
             KeyCode::Left => match f.field {
                 0 if !f.projects.is_empty() => {
                     f.project_idx = (f.project_idx + f.projects.len() - 1) % f.projects.len();
@@ -2975,6 +2994,32 @@ fn select_stream_from_picker(state: &mut AppState, id: &str) {
         state.should_quit = true;
     } else {
         state.open_stream(id);
+    }
+}
+
+fn reorder_new_stream_agent(f: &mut NewStreamForm, delta: isize, state: &mut AppState) {
+    if f.agents.len() < 2 {
+        return;
+    }
+    let idx = f.agent_idx.min(f.agents.len() - 1);
+    let next = idx as isize + delta;
+    if next < 0 || next as usize >= f.agents.len() {
+        return;
+    }
+    let next_idx = next as usize;
+    f.agents.swap(idx, next_idx);
+    f.agent_idx = next_idx;
+    let new_order = f.agents.clone();
+    let label = config::harness_display_label(f.selected_agent());
+    match config::mutate_and_save(|cfg| {
+        cfg.agent_order = new_order.clone();
+        Ok(())
+    }) {
+        Ok(_) => {
+            let dir = if delta < 0 { "earlier" } else { "later" };
+            state.toast = Some(Toast::success(format!("{label} moved {dir} in agent order")));
+        }
+        Err(e) => state.toast = Some(Toast::error(e)),
     }
 }
 

@@ -37,6 +37,39 @@ where
 
 /// Deserialize `extra_args` loosely like Python's `[str(a) for a in extra_args]`,
 /// accepting strings, numbers, and booleans (ignoring `null`).
+fn deserialize_opt_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v as usize),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<usize>().ok(),
+        _ => None,
+    })
+}
+
+fn deserialize_loose_env<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Object(map)) = val else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let s = match v {
+            serde_json::Value::String(s) => s,
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        out.insert(k, s);
+    }
+    Ok(out)
+}
+
 fn deserialize_loose_args<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -143,9 +176,17 @@ pub struct HarnessConfig {
         deserialize_with = "deserialize_opt_string"
     )]
     pub busy_pattern: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_usize"
+    )]
     pub wall_trim_bottom: Option<usize>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_loose_env"
+    )]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
@@ -319,6 +360,12 @@ pub struct UserConfig {
     pub project_colors: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_order: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_loose_args"
+    )]
+    pub agent_order: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harnesses: BTreeMap<String, HarnessConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -552,6 +599,22 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
 }
 
 impl UserConfig {
+    pub fn agent_rank(&self, agent: &str) -> usize {
+        self.agent_order
+            .iter()
+            .position(|a| a == agent)
+            .unwrap_or(usize::MAX)
+    }
+
+    fn apply_agent_order(&self, mut agents: Vec<String>) -> Vec<String> {
+        if self.agent_order.is_empty() {
+            return agents;
+        }
+        let mut sorted: Vec<(usize, String)> = agents.drain(..).enumerate().collect();
+        sorted.sort_by_key(|(orig_idx, name)| (self.agent_rank(name), *orig_idx));
+        sorted.into_iter().map(|(_, name)| name).collect()
+    }
+
     pub fn configured_agents(&self) -> Vec<String> {
         let mut agents: Vec<String> = DEFAULT_AGENTS.iter().map(|s| (*s).to_string()).collect();
         let mut extras: Vec<String> = self
@@ -562,7 +625,7 @@ impl UserConfig {
             .collect();
         extras.sort();
         agents.extend(extras);
-        agents
+        self.apply_agent_order(agents)
     }
 
     pub fn effective_default_agent(&self) -> String {
@@ -592,7 +655,7 @@ impl UserConfig {
             .collect();
         extras.sort();
         agents.extend(extras);
-        agents
+        self.apply_agent_order(agents)
     }
 
     pub fn project_color_override(&self, project: &str) -> Option<Color> {
@@ -734,7 +797,7 @@ impl UserConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return tag.chars().take(2).collect();
+            return tag.chars().take(5).collect();
         }
         match agent {
             "claude" => "cl".to_string(),
@@ -747,6 +810,27 @@ impl UserConfig {
                 let short: String = other.chars().take(2).collect();
                 if short.is_empty() { "??".to_string() } else { short }
             }
+        }
+    }
+
+    pub fn harness_display_label(&self, agent: &str) -> String {
+        if let Some(label) = self
+            .harnesses
+            .get(agent)
+            .and_then(|c| c.label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return label.to_string();
+        }
+        match agent {
+            "claude" => "Claude".to_string(),
+            "agy" => "Antigravity (agy)".to_string(),
+            "codex" => "Codex".to_string(),
+            "gemini" => "Gemini CLI".to_string(),
+            "opencode" => "OpenCode".to_string(),
+            "pi" => "Pi".to_string(),
+            other => other.to_string(),
         }
     }
 
@@ -970,6 +1054,10 @@ pub fn has_gpu_harness() -> bool {
 
 pub fn harness_tag(agent: &str) -> String {
     with_config(|c| c.harness_tag(agent))
+}
+
+pub fn harness_display_label(agent: &str) -> String {
+    with_config(|c| c.harness_display_label(agent))
 }
 
 pub fn sound_enabled() -> bool {
@@ -1222,6 +1310,31 @@ mod tests {
             reparsed.files.extra.get("future_files_opt"),
             Some(&serde_json::json!(true))
         );
+
+        // Loose env values (numbers/booleans), numeric-string wall_trim_bottom, multi-char tags,
+        // display labels, and custom agent_order all parse cleanly without falling back to defaults.
+        let loose_raw = r##"{
+            "agent_order": ["pi", "local-oc", "claude"],
+            "harnesses": {
+                "local-oc": {
+                    "binary": "opencode-local",
+                    "opencode_like": true,
+                    "label": "OpenCode (Local)",
+                    "tag": "⚡oc",
+                    "wall_trim_bottom": "3",
+                    "env": {"PORT": 8081, "DEBUG": true, "MODE": "desk"}
+                }
+            }
+        }"##;
+        let loose = parse_config_strict(loose_raw).expect("loose env and wall_trim_bottom must parse");
+        assert_eq!(loose.harness_wall_trim_bottom("local-oc"), 3);
+        assert_eq!(loose.harnesses["local-oc"].env.get("PORT").map(String::as_str), Some("8081"));
+        assert_eq!(loose.harnesses["local-oc"].env.get("DEBUG").map(String::as_str), Some("true"));
+        assert_eq!(loose.harness_tag("local-oc"), "⚡oc");
+        assert_eq!(loose.harness_display_label("local-oc"), "OpenCode (Local)");
+        assert_eq!(loose.harness_display_label("claude"), "Claude");
+        let ordered = loose.configured_agents();
+        assert_eq!(&ordered[..3], &["pi", "local-oc", "claude"]);
     }
 
     #[test]

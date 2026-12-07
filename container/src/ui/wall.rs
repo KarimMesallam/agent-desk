@@ -405,14 +405,14 @@ pub fn clean_wall_capture_for(
 
     let raw = &text.lines[..end];
     let plains: Vec<String> = raw.iter().map(line_plain).collect();
-    let ctx_pct = extract_ctx_pct(&plains[plains.len().saturating_sub(10)..]);
+    let ctx_pct = extract_ctx_pct(&plains[plains.len().saturating_sub(10)..], agent);
 
     let mut cut = raw.len();
 
-    // 1) Look for a harness input box (`───` … `❯`/`>`/`›` … `───`) near the bottom of the pane.
+    // 1) Look for a harness input box (`───` or `╭─`/`╰─` … `❯`/`>`/`›` … `───` or `╰─`) near the bottom.
     let search_from = raw.len().saturating_sub(18);
     let rules: Vec<usize> = (search_from..raw.len())
-        .filter(|&i| is_rule_line(&plains[i]))
+        .filter(|&i| is_box_rule_line(&plains[i]))
         .collect();
 
     let mut matched_box = false;
@@ -513,6 +513,23 @@ fn line_plain(line: &Line<'_>) -> String {
 }
 
 fn is_rule_line(s: &str) -> bool {
+    let mut rule_chars = 0usize;
+    let mut non_ws = 0usize;
+    for ch in s.chars() {
+        if matches!(ch, '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘') {
+            return false;
+        }
+        if matches!(ch, '─' | '━' | '═') {
+            rule_chars += 1;
+            non_ws += 1;
+        } else if !ch.is_whitespace() {
+            non_ws += 1;
+        }
+    }
+    rule_chars >= 16 && rule_chars * 2 >= non_ws
+}
+
+fn is_box_rule_line(s: &str) -> bool {
     let mut rule_chars = 0usize;
     let mut non_ws = 0usize;
     for ch in s.chars() {
@@ -656,8 +673,8 @@ fn is_footer_chrome(plain: &str) -> bool {
     false
 }
 
-fn extract_ctx_pct(tail: &[String]) -> Option<u8> {
-    for line in tail {
+fn extract_ctx_pct(tail: &[String], agent: Option<&str>) -> Option<u8> {
+    for line in tail.iter().rev() {
         let t = line.trim();
         // Match Claude Code statusline's context bar row (`████░░░░ 27% 274k/1M`), not `5h`/`7d` rate rows.
         if t.starts_with("5h ") || t.starts_with("7d ") {
@@ -685,14 +702,22 @@ fn extract_ctx_pct(tail: &[String]) -> Option<u8> {
                 }
             }
         }
-        // Match Pi's status footer (`24%/200k` or `24.3%/200k`).
-        for tok in t.split_whitespace() {
-            if let Some((pct_part, _win)) = tok.split_once("%/") {
-                let whole = pct_part.split('.').next().unwrap_or("");
-                if let Ok(pct) = whole.parse::<u8>()
-                    && pct <= 100
-                {
-                    return Some(pct);
+        // Match Pi's status footer (`24%/200k` or `24.3%/200k`), gated on `pi` so prose never matches.
+        if agent == Some("pi") {
+            for tok in t.split_whitespace() {
+                if let Some((pct_part, win)) = tok.split_once("%/") {
+                    let win_ok = win
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit())
+                        && (win.contains('k') || win.contains('K') || win.contains('M'));
+                    let whole = pct_part.split('.').next().unwrap_or("");
+                    if win_ok
+                        && let Ok(pct) = whole.parse::<u8>()
+                        && pct <= 100
+                    {
+                        return Some(pct);
+                    }
                 }
             }
         }
@@ -808,13 +833,24 @@ mod tests {
         let rendered_g: Vec<String> = cleaned_g.iter().map(line_plain).collect();
         assert_eq!(rendered_g, vec!["All 12 unit tests passed."]);
 
-        // Pi context percentage `24.3%/200k (auto)`.
+        // Pi context percentage `24.3%/200k (auto)` — gated on `pi` so prose never matches.
         let pi_text = Text::from(vec![
             Line::from("Updated parser."),
             Line::from("24.3%/200k (auto)  sonnet"),
         ]);
-        let (_, pct_pi) = clean_wall_capture(&pi_text);
+        let (_, pct_pi) = clean_wall_capture_for(&pi_text, Some("pi"));
         assert_eq!(pct_pi, Some(24));
+        let prose_pct = Text::from(vec![Line::from("coverage 85%/90% target")]);
+        assert_eq!(clean_wall_capture_for(&prose_pct, Some("claude")).1, None);
+        assert_eq!(clean_wall_capture_for(&prose_pct, Some("pi")).1, None);
+
+        // Standalone tool/code `╰────╯` box at the end of output must NOT be stripped as chrome.
+        let tool_box = Text::from(vec![
+            Line::from("Done."),
+            Line::from(format!("╰{}╯", "─".repeat(30))),
+        ]);
+        let (cleaned_tb, _) = clean_wall_capture(&tool_box);
+        assert_eq!(cleaned_tb.len(), 2);
 
         // Custom `wall_trim_bottom` trims N trailing lines when no box matched.
         let mut cfg = crate::config::UserConfig::default();

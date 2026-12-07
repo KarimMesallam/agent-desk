@@ -4114,8 +4114,70 @@ class ContainerIntegration(unittest.TestCase):
                     desk.agent_command("my-agent", "c-9", "webapp/m", True, None, []),
                     ["cursor-agent", "--resume", "c-9"],
                 )
+                # When `{conversation}` is required by resume_args and conversation is None, omit dangling `--resume`.
+                self.assertEqual(
+                    desk.agent_command("my-agent", None, "webapp/m", True, None, []),
+                    ["cursor-agent"],
+                )
                 self.assertTrue(desk.busy_on_screen("my-agent", "status: esc to stop\n"))
                 self.assertFalse(desk.busy_on_screen("my-agent", "ready>\n"))
+
+                # Literal `|`-alternation with regex metacharacters (`(`) works identically to Rust.
+                desk.write_json(
+                    state / "config.json",
+                    {
+                        "harnesses": {
+                            "my-agent": {
+                                "binary": "cursor-agent",
+                                "busy_pattern": "Working... (|esc to stop",
+                                "env": {"MY_AGENT_MODE": "desk"},
+                            },
+                            "local-oc": {
+                                "binary": "opencode-local",
+                                "opencode_like": True,
+                            },
+                        }
+                    },
+                )
+                self.assertTrue(desk.busy_on_screen("my-agent", "Working... (5s)\n"))
+                self.assertTrue(desk.busy_on_screen("my-agent", "esc to stop\n"))
+
+                # Two opencode_like streams sharing one directory must NOT pass `--continue` on restore
+                # (prevents stream A from hijacking stream B's conversation).
+                desk.write_json(
+                    state / "streams.json",
+                    {
+                        "webapp/oc-a": {
+                            "id": "webapp/oc-a",
+                            "project": "webapp",
+                            "stream": "oc-a",
+                            "dir": str(proj),
+                            "parked": True,
+                            "history": [desk.segment("local-oc", None)],
+                        },
+                        "webapp/oc-b": {
+                            "id": "webapp/oc-b",
+                            "project": "webapp",
+                            "stream": "oc-b",
+                            "dir": str(proj),
+                            "parked": False,
+                            "history": [desk.segment("local-oc", None)],
+                        },
+                    },
+                )
+                started_shared: list[tuple[str, bool]] = []
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value={}),
+                    mock.patch.object(desk, "remember_conversation", return_value=None),
+                    mock.patch.object(
+                        desk,
+                        "start",
+                        side_effect=lambda entry, resume=False, **kw: started_shared.append((entry["id"], resume)),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(desk.main(["restore", "webapp/oc-a"]), 0)
+                self.assertEqual(started_shared, [("webapp/oc-a", False)])
 
                 entry_custom = {
                     "id": "webapp/m",

@@ -175,27 +175,45 @@ fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStr
         _ => "Focus Cockpit",
     };
 
+    let selected_agent = f.selected_agent();
+    let is_default_agent = selected_agent == config::default_agent();
+    let agent_label = if is_default_agent {
+        format!("{}  ★ default", config::harness_display_label(selected_agent))
+    } else {
+        config::harness_display_label(selected_agent)
+    };
+    let status_hint = agent_status_hint(state, selected_agent, None);
+    let agent_hint = if f.field == 2 {
+        if status_hint.is_empty() {
+            "←/→ pick · d default · </> order".to_string()
+        } else {
+            format!("{status_hint} · d default · </> order")
+        }
+    } else {
+        status_hint
+    };
+
     let mut lines = vec![
         Line::from(""),
         field_line("Project", proj.to_string(), f.field == 0, "←/→ cycle · Alt+N new project"),
         field_line("Name", f.name.clone(), f.field == 1, "lowercase, digits, .- _"),
         field_line(
             "Agent",
-            f.selected_agent().to_string(),
+            agent_label,
             f.field == 2,
-            agent_status_hint(state, f.selected_agent(), None).as_str(),
+            agent_hint.as_str(),
         ),
         field_line(
             "Worktree",
-            if !config::harness_supports_worktree(f.selected_agent()) {
-                "[ ] project folder (worktree: claude-like harnesses only)".to_string()
+            if !config::harness_supports_worktree(selected_agent) {
+                "[ ] project folder (worktree: claude/gemini harnesses only)".to_string()
             } else if f.worktree {
                 "[x] isolated git worktree".to_string()
             } else {
                 "[ ] project folder".to_string()
             },
             f.field == 3,
-            if config::harness_supports_worktree(f.selected_agent()) {
+            if config::harness_supports_worktree(selected_agent) {
                 "Space toggle"
             } else {
                 ""
@@ -841,11 +859,20 @@ fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!(" Stream: {}  (currently {})", f.stream_id, f.from_agent),
+            format!(
+                " Stream: {}  (currently {})",
+                f.stream_id,
+                config::harness_display_label(&f.from_agent)
+            ),
             Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        field_line("Target", f.selected_target().to_string(), f.field == 0, &target_hint),
+        field_line(
+            "Target",
+            config::harness_display_label(f.selected_target()),
+            f.field == 0,
+            &target_hint,
+        ),
         field_line("Note", f.note.clone(), f.field == 1, "(optional note in handoff)"),
         field_line(
             "Interrupt",
