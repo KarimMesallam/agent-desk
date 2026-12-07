@@ -29,15 +29,15 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
 
     frame.render_widget(Block::default().style(Style::default().bg(theme::GROUND)), area);
 
-    let hide_bottom_bar = matches!(
+    let compact_mobile = matches!(
         crate::layout::Breakpoint::from_width(area.width),
         crate::layout::Breakpoint::S | crate::layout::Breakpoint::Xs
-    ) && state.focus != crate::model::FocusTarget::Rail
-        && state.mode != crate::model::WorkspaceMode::Wall
-        && state.toast.is_none()
-        && state.leader_since.is_none()
-        && state.leader_num_prefix.is_none()
-        && state.selection.is_none();
+    );
+    // Keep mobile Stage height stable (no SIGWINCH resize jitter when toasts/leader appear);
+    // transient toasts & leader hints render as a 1-row overlay at the bottom edge instead.
+    let hide_bottom_bar = compact_mobile
+        && state.focus != crate::model::FocusTarget::Rail
+        && state.mode != crate::model::WorkspaceMode::Wall;
 
     let areas = compute_shell(
         area,
@@ -89,8 +89,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
             target: ClickTarget::CompanionShell,
         });
         osc8_links.extend(stage::render_companion_shell(frame, shell_area, state, pty_pool));
-        let compact_shell = shell_area.width < 85;
-        let inner_rect = if compact_shell && shell_area.height > 1 {
+        let inner_rect = if compact_mobile && shell_area.height > 1 {
             Some(Rect::new(
                 shell_area.x,
                 shell_area.y + 1,
@@ -145,7 +144,17 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
         WallPlan::default()
     };
 
-    bottom_bar::render(frame, areas.bottom_bar, state, skim_rect.is_some());
+    if areas.bottom_bar.height > 0 {
+        bottom_bar::render(frame, areas.bottom_bar, state, skim_rect.is_some());
+    } else if area.height >= 2
+        && (state.toast.is_some()
+            || state.leader_since.is_some()
+            || state.leader_num_prefix.is_some()
+            || state.resize_drag.is_some())
+    {
+        let overlay = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+        bottom_bar::render(frame, overlay, state, skim_rect.is_some());
+    }
 
     // Apply translucent frosted grey veil over skimmed preview pane before modals so modals stay crisp.
     if let Some(rect) = skim_rect {

@@ -193,7 +193,7 @@ pub fn render(
             ));
         }
 
-        let compact_edge = total_slots == 1 && slot_area.width < 85;
+        let compact_edge = total_slots == 1 && frame.area().width < 85;
         let mut block = Block::default()
             .title(Line::from(title_spans))
             .borders(if compact_edge { Borders::TOP } else { Borders::ALL })
@@ -403,7 +403,7 @@ pub fn render_companion_shell(
             ))
             .alignment(Alignment::Right),
         )
-        .borders(if area.width < 85 { Borders::TOP } else { Borders::ALL })
+        .borders(if frame.area().width < 85 { Borders::TOP } else { Borders::ALL })
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if focused {
             theme::AMBER

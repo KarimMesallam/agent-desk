@@ -40,7 +40,7 @@ if [[ -z "\$SRC" || ! -f "\$SRC" ]]; then
     exit 1
 fi
 
-BASE="\$(basename "\$SRC" | tr -c 'A-Za-z0-9._-' '_')"
+BASE="\$(printf %s "\$(basename "\$SRC")" | tr -c 'A-Za-z0-9._-' '_')"
 REMOTE="/tmp/desk-uploads/\$(date +%s)-\${BASE}"
 
 ssh "\$HOST" "mkdir -p /tmp/desk-uploads"

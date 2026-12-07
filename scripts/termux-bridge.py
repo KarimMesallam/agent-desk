@@ -66,7 +66,11 @@ def find_latest_screenshot() -> Path | None:
         except OSError:
             continue
         for entry in entries:
-            if not entry.is_file() or entry.suffix.lower() not in IMAGE_EXTS:
+            if (
+                entry.name.startswith(".")
+                or not entry.is_file()
+                or entry.suffix.lower() not in IMAGE_EXTS
+            ):
                 continue
             try:
                 st = entry.stat()
@@ -128,6 +132,10 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path != "/open":
             self._send_json(404, {"error": "not found"})
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(415, {"error": "Content-Type must be application/json"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
