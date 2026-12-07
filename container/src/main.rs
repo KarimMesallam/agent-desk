@@ -195,6 +195,7 @@ fn main() -> io::Result<()> {
     let mut last_areas: Option<ShellAreas> = None;
     let mut last_wall_plan = WallPlan::default();
     let mut last_git_dir = String::new();
+    let mut last_active_stream = String::new();
     let mut dirty = true;
     let mut urgent_redraw = true;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
@@ -202,6 +203,16 @@ fn main() -> io::Result<()> {
 
     while !state.should_quit && !term_flag.load(Ordering::Relaxed) {
         state.expire_toast();
+
+        if let Some(id) = state.active_stream_id()
+            && id != last_active_stream
+        {
+            last_active_stream = id.to_string();
+            if let Some(dir) = config::config_file().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join("active_stream"), format!("{id}\n"));
+            }
+        }
 
         if let Some(dir) = state.active_stream().and_then(|s| s.dir.as_deref())
             && dir != last_git_dir
@@ -565,6 +576,14 @@ fn apply_action_outcome(
         && state.focus == FocusTarget::Rail
     {
         state.sync_rail_cursor_to_row(Some(&row));
+    }
+    if let Some(text) = outcome.paste_into_focused {
+        if let Some(pty) = focused_pty(state, pty_pool) {
+            let bytes = input_encode::encode_paste(&text, pty.mode());
+            pty.write_bytes(&bytes);
+        } else {
+            copy_to_clipboard(text.trim());
+        }
     }
     if !outcome.message.is_empty() {
         state.toast = Some(if outcome.ok {
@@ -1724,6 +1743,7 @@ fn handle_key(
             KeyCode::Char('z') => state.toggle_zen(),
             KeyCode::Char('t') => toggle_shell(state),
             KeyCode::Char('c') => clear_active_prompt(state, pty_pool, false),
+            KeyCode::Char('v') => request_pull_mobile_screenshot(state, workers),
             KeyCode::Char('n') => {
                 state.modal = Some(ModalState::NewStream(NewStreamForm::for_state(state, None)));
             }
@@ -1893,6 +1913,10 @@ fn handle_key(
             }
             KeyCode::Char('c') => {
                 clear_active_prompt(state, pty_pool, false);
+                return;
+            }
+            KeyCode::Char('v') => {
+                request_pull_mobile_screenshot(state, workers);
                 return;
             }
             KeyCode::Char('b') => {
@@ -2782,6 +2806,9 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
         PaletteAction::ToggleShell => toggle_shell(state),
         PaletteAction::ClearPrompt => {
             state.pending_clear_prompt_trigger = true;
+        }
+        PaletteAction::PullMobileScreenshot => {
+            request_pull_mobile_screenshot(state, workers);
         }
         PaletteAction::ToggleSound => {
             state.sound_muted = !state.sound_muted;
@@ -3686,6 +3713,20 @@ fn copy_and_toast(state: &mut AppState, text: &str) {
         format!("Copied {char_count} chars")
     };
     state.toast = Some(Toast::success(msg));
+}
+
+fn request_pull_mobile_screenshot(state: &mut AppState, workers: &Workers) {
+    let has_target = state.focus == FocusTarget::CompanionShell
+        || (state.mode != WorkspaceMode::Wall
+            && state.active_stream().is_some_and(|s| s.is_open_live()));
+    if !has_target {
+        state.toast = Some(Toast::info(
+            "Open a live stream before pulling a screenshot.",
+        ));
+        return;
+    }
+    state.toast = Some(Toast::info("Pulling latest screenshot from phone…"));
+    let _ = workers.action_tx.try_send(ActionCmd::PullMobileScreenshot);
 }
 
 fn open_link_and_toast(state: &mut AppState, url: &str) {

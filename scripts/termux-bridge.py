@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Lightweight Termux companion bridge for Agent Desk over SSH RemoteForward.
+
+Listens strictly on 127.0.0.1:19876 on Android (Termux) and is exposed to the
+remote Desk host only through SSH `RemoteForward 19876 127.0.0.1:19876`.
+
+Endpoints:
+  GET  /health            -> 200 {"ok": true}
+  POST /open              -> {"url": "https://..."} -> launches `termux-open-url`
+  GET  /latest-screenshot -> raw bytes of newest Android screenshot + X-Filename
+"""
+
+from __future__ import annotations
+
+import hmac
+import http.server
+import json
+import mimetypes
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("DESK_BRIDGE_PORT", "19876"))
+TOKEN = os.environ.get("DESK_BRIDGE_TOKEN", "").strip()
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def screenshot_dirs() -> list[Path]:
+    custom = os.environ.get("DESK_SCREENSHOT_DIR", "").strip()
+    dirs: list[Path] = []
+    if custom:
+        dirs.append(Path(custom).expanduser())
+    home = Path.home()
+    dirs.extend(
+        [
+            Path("/sdcard/Pictures/Screenshots"),
+            Path("/sdcard/DCIM/Screenshots"),
+            home / "storage" / "pictures" / "Screenshots",
+            home / "storage" / "dcim" / "Screenshots",
+            home / "storage" / "shared" / "Pictures" / "Screenshots",
+            home / "storage" / "shared" / "DCIM" / "Screenshots",
+        ]
+    )
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for d in dirs:
+        try:
+            resolved = d.resolve()
+        except OSError:
+            resolved = d
+        if resolved not in seen and d.is_dir():
+            seen.add(resolved)
+            out.append(d)
+    return out
+
+
+def find_latest_screenshot() -> Path | None:
+    best_path: Path | None = None
+    best_mtime = -1.0
+    for d in screenshot_dirs():
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file() or entry.suffix.lower() not in IMAGE_EXTS:
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if st.st_size <= 0 or st.st_size > MAX_IMAGE_BYTES:
+                continue
+            if st.st_mtime > best_mtime:
+                best_mtime = st.st_mtime
+                best_path = entry
+    return best_path
+
+
+class BridgeHandler(http.server.BaseHTTPRequestHandler):
+    def _authorized(self) -> bool:
+        if not TOKEN:
+            return True
+        got = self.headers.get("X-Desk-Token", "")
+        return hmac.compare_digest(got, TOKEN)
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        if not self._authorized():
+            self._send_json(403, {"error": "unauthorized"})
+            return
+        if self.path == "/health":
+            self._send_json(200, {"ok": True})
+            return
+        if self.path == "/latest-screenshot":
+            shot = find_latest_screenshot()
+            if shot is None:
+                self._send_json(404, {"error": "no screenshots found (run termux-setup-storage?)"})
+                return
+            try:
+                data = shot.read_bytes()
+            except OSError as exc:
+                self._send_json(500, {"error": f"could not read screenshot: {exc}"})
+                return
+            ctype, _ = mimetypes.guess_type(shot.name)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype or "application/octet-stream")
+            self.send_header("X-Filename", shot.name)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        if not self._authorized():
+            self._send_json(403, {"error": "unauthorized"})
+            return
+        if self.path != "/open":
+            self._send_json(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 16384:
+            self._send_json(400, {"error": "invalid body length"})
+            return
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "invalid json"})
+            return
+        url = str(payload.get("url", "")).strip()
+        if not url.startswith(("http://", "https://")) or any(
+            ord(c) < 32 for c in url
+        ):
+            self._send_json(400, {"error": "only http(s) URLs are allowed"})
+            return
+        try:
+            subprocess.Popen(
+                ["termux-open-url", url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self._send_json(500, {"error": f"termux-open-url failed: {exc}"})
+            return
+        self._send_json(200, {"ok": True})
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        sys.stderr.write(f"[desk-bridge] {fmt % args}\n")
+
+
+def main() -> int:
+    srv = http.server.ThreadingHTTPServer((HOST, PORT), BridgeHandler)
+    sys.stderr.write(f"[desk-bridge] listening on http://{HOST}:{PORT}\n")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

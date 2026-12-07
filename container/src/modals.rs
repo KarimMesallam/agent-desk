@@ -1297,6 +1297,7 @@ pub enum PaletteAction {
     ToggleGitDiff,
     ToggleShell,
     ClearPrompt,
+    PullMobileScreenshot,
     ToggleSound,
     ToggleZen,
     NextUrgent,
@@ -1363,6 +1364,7 @@ impl PaletteState {
             ("Toggle Live Git Diff".into(), "Alt+d · status, diff, commits", PaletteAction::ToggleGitDiff),
             ("Toggle Companion Shell".into(), "Alt+t · shell in stream folder", PaletteAction::ToggleShell),
             ("Clear prompt safely".into(), "Alt+c / Ctrl+Space c · clear multiline draft without exiting agent", PaletteAction::ClearPrompt),
+            ("Pull latest screenshot from phone".into(), "Alt+v / Ctrl+Space v · fetch Android screenshot via Termux bridge", PaletteAction::PullMobileScreenshot),
             (
                 if state.sound_muted {
                     "Unmute notification bell".into()

@@ -29,6 +29,16 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
 
     frame.render_widget(Block::default().style(Style::default().bg(theme::GROUND)), area);
 
+    let hide_bottom_bar = matches!(
+        crate::layout::Breakpoint::from_width(area.width),
+        crate::layout::Breakpoint::S | crate::layout::Breakpoint::Xs
+    ) && state.focus != crate::model::FocusTarget::Rail
+        && state.mode != crate::model::WorkspaceMode::Wall
+        && state.toast.is_none()
+        && state.leader_since.is_none()
+        && state.leader_num_prefix.is_none()
+        && state.selection.is_none();
+
     let areas = compute_shell(
         area,
         state.mode,
@@ -41,6 +51,7 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
             rail_width: state.rail_width,
             inspector_width: state.inspector_width,
             shell_height: state.shell_height,
+            hide_bottom_bar,
         },
     );
 
@@ -78,22 +89,32 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
             target: ClickTarget::CompanionShell,
         });
         osc8_links.extend(stage::render_companion_shell(frame, shell_area, state, pty_pool));
-        if shell_area.width > 2 && shell_area.height > 2 {
+        let compact_shell = shell_area.width < 85;
+        let inner_rect = if compact_shell && shell_area.height > 1 {
+            Some(Rect::new(
+                shell_area.x,
+                shell_area.y + 1,
+                shell_area.width,
+                shell_area.height - 1,
+            ))
+        } else if shell_area.width > 2 && shell_area.height > 2 {
+            Some(Rect::new(
+                shell_area.x + 1,
+                shell_area.y + 1,
+                shell_area.width - 2,
+                shell_area.height - 2,
+            ))
+        } else {
+            None
+        };
+        if let Some(rect) = inner_rect {
             let shell_key = state.active_shell_key();
             let shell_dir = state
                 .shell_cwd_overrides
                 .get(&shell_key)
                 .cloned()
                 .or_else(|| state.active_stream().and_then(|s| s.dir.clone()));
-            link_panes.push((
-                Rect::new(
-                    shell_area.x + 1,
-                    shell_area.y + 1,
-                    shell_area.width - 2,
-                    shell_area.height - 2,
-                ),
-                shell_dir,
-            ));
+            link_panes.push((rect, shell_dir));
         }
     }
 

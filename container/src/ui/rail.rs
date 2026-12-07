@@ -33,9 +33,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let focused = state.focus == FocusTarget::Rail;
     let divider_color = if focused { theme::AMBER } else { theme::RAIL_RULE };
 
-    // Frameless dark sidebar separated from Stage by a single right hairline divider.
+    // Frameless dark sidebar separated from Stage by a single right hairline divider
+    // (on full-width narrow/mobile screens, drop the right divider for edge-to-edge width).
+    let full_width = area.width >= frame.area().width;
     let block = Block::default()
-        .borders(Borders::RIGHT)
+        .borders(if full_width { Borders::NONE } else { Borders::RIGHT })
         .border_style(Style::default().fg(divider_color))
         .style(Style::default().bg(theme::RAIL_BG));
     let inner = block.inner(area);

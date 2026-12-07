@@ -4308,6 +4308,34 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise Refused("nothing was sent")
 
 
+def cmd_paste(args: argparse.Namespace) -> None:
+    """Bracketed-paste text into the active (or --stream) Desk stream without pressing Enter."""
+    registry = read_json(registry_file())
+    sessions = open_sessions()
+    target = (args.stream or "").strip()
+    if not target:
+        active_file = user_config_file().with_name("active_stream")
+        if active_file.is_file():
+            target = active_file.read_text(encoding="utf-8", errors="ignore").strip()
+    if not target:
+        target = detect_current_stream(registry) or ""
+    if not target:
+        raise Refused("no active stream found (pass --stream <project/name>)")
+    entry = lookup(registry, target)
+    name = session_name(entry, sessions)
+    if name not in sessions:
+        raise Refused(f"{entry['id']} is not open")
+    if runner_of(entry) == "tmux" and agent_exited(sessions[name]):
+        raise Refused(f"{entry['id']}: its agent has exited")
+    text = " ".join(args.text)
+    if not text:
+        raise Refused("nothing to paste")
+    pane = agent_pane(entry["id"])
+    tmux("set-buffer", "-b", "desk-paste", "--", text)
+    tmux("paste-buffer", "-p", "-d", "-b", "desk-paste", "-t", pane)
+    print(f"pasted into {entry['id']}")
+
+
 def cmd_park(args: argparse.Namespace) -> None:
     registry = read_json(registry_file())
     entry = lookup(registry, args.stream)
@@ -6807,6 +6835,19 @@ def parser() -> argparse.ArgumentParser:
         "--interrupt", action="store_true", help="stop the agent's current turn first"
     )
     p.set_defaults(run=cmd_send)
+
+    p = sub.add_parser(
+        "paste",
+        help="bracketed-paste text (e.g. an uploaded screenshot path) into the active stream without pressing Enter",
+    )
+    p.add_argument(
+        "--stream",
+        "-s",
+        default=None,
+        help="target stream id (defaults to currently focused Desk stream)",
+    )
+    p.add_argument("text", nargs="+")
+    p.set_defaults(run=cmd_paste)
 
     p = sub.add_parser("park", help="stop a stream's agent and keep its conversation")
     p.add_argument("stream")

@@ -4568,3 +4568,62 @@ class ContainerIntegration(unittest.TestCase):
                     req_data["cmd"],
                     "winget install -e --id BlenderFoundation.Blender",
                 )
+
+    def test_paste_targets_active_stream_without_pressing_enter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "webapp"
+            proj.mkdir()
+            state = root / "state"
+            state.mkdir()
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False):
+                desk.write_json(desk.config_file(), {"webapp": str(proj)})
+                desk.write_json(
+                    desk.registry_file(),
+                    {
+                        "webapp/mobile": {
+                            "id": "webapp/mobile",
+                            "project": "webapp",
+                            "stream": "mobile",
+                            "dir": str(proj),
+                            "parked": False,
+                            "history": [desk.segment("claude", None)],
+                        }
+                    },
+                )
+                (state / "active_stream").write_text("webapp/mobile\n", encoding="utf-8")
+                tmux_calls: list[tuple[str, ...]] = []
+                with (
+                    mock.patch.object(
+                        desk,
+                        "open_sessions",
+                        return_value={
+                            desk.tmux_name("webapp/mobile"): {
+                                "command": "claude",
+                                "pane": "%1",
+                            }
+                        },
+                    ),
+                    mock.patch.object(desk, "agent_exited", return_value=False),
+                    mock.patch.object(
+                        desk,
+                        "tmux",
+                        side_effect=lambda *a, **_kw: tmux_calls.append(a),
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()) as out_buf,
+                ):
+                    rc = desk.main(["paste", "/tmp/desk-uploads/shot.png"])
+                self.assertEqual(rc, 0)
+                self.assertIn("pasted into webapp/mobile", out_buf.getvalue())
+                self.assertEqual(
+                    tmux_calls[-2],
+                    ("set-buffer", "-b", "desk-paste", "--", "/tmp/desk-uploads/shot.png"),
+                )
+                self.assertEqual(
+                    tmux_calls[-1],
+                    ("paste-buffer", "-p", "-d", "-b", "desk-paste", "-t", "%1"),
+                )
+                self.assertFalse(
+                    any("Enter" in call for call in tmux_calls),
+                    "desk paste must never press Enter",
+                )

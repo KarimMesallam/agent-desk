@@ -886,6 +886,12 @@ pub fn open_file_link(
         return open_url(&url);
     }
 
+    #[cfg(not(test))]
+    if is_ssh_session() && std::env::var("DESK_BROWSER").ok().filter(|v| !v.trim().is_empty()).is_none() {
+        crate::terminal_guard::emit_osc52(abs_path);
+        return Ok("phone clipboard (path)");
+    }
+
     let content =
         std::fs::read_to_string(path).map_err(|e| format!("Could not read {abs_path}: {e}"))?;
     let title = path
@@ -1454,11 +1460,179 @@ pub fn resolve_browser_launcher() -> Option<(String, &'static str)> {
     None
 }
 
+/// True when Desk is running inside an SSH session (e.g. Termux over Tailscale).
+#[cfg(not(test))]
+pub fn is_ssh_session() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
+}
+
+/// Base URL of the SSH-forwarded Termux/mobile companion bridge (`DESK_MOBILE_BRIDGE`).
+pub fn mobile_bridge_url() -> String {
+    std::env::var("DESK_MOBILE_BRIDGE")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:19876".to_string())
+}
+
+/// Rewrite `http(s)://localhost...` or `http(s)://127.0.0.1...` URLs to the SSH server's IP
+/// (3rd field of `$SSH_CONNECTION`, e.g. the host's Tailscale IP) so links openable on the host
+/// also resolve from a remote phone browser.
+pub fn rewrite_localhost_for_ssh(url: &str, ssh_connection: Option<&str>) -> String {
+    let Some(conn) = ssh_connection else {
+        return url.to_string();
+    };
+    let Some(server_ip) = conn.split_whitespace().nth(2) else {
+        return url.to_string();
+    };
+    if server_ip.is_empty() || matches!(server_ip, "127.0.0.1" | "::1" | "localhost") {
+        return url.to_string();
+    }
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https://", r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        ("http://", r)
+    } else {
+        return url.to_string();
+    };
+    let after_host = if let Some(tail) = rest.strip_prefix("localhost") {
+        Some(tail)
+    } else {
+        rest.strip_prefix("127.0.0.1")
+    };
+    let Some(tail) = after_host else {
+        return url.to_string();
+    };
+    if !tail.is_empty() && !matches!(tail.as_bytes()[0], b':' | b'/' | b'?' | b'#') {
+        return url.to_string();
+    }
+    let host = if server_ip.contains(':') {
+        format!("[{server_ip}]")
+    } else {
+        server_ip.to_string()
+    };
+    format!("{scheme}{host}{tail}")
+}
+
+#[cfg(not(test))]
+fn try_open_via_mobile_bridge(url: &str, bridge_base: &str) -> Result<(), String> {
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_millis(900)))
+            .build(),
+    );
+    let endpoint = format!("{}/open", bridge_base.trim_end_matches('/'));
+    let mut req = agent.post(&endpoint).header("Content-Type", "application/json");
+    if let Ok(tok) = std::env::var("DESK_BRIDGE_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        req = req.header("X-Desk-Token", tok.trim());
+    }
+    let body = serde_json::json!({ "url": url }).to_string();
+    req.send(body.as_bytes())
+        .map_err(|e| format!("bridge error: {e}"))?;
+    Ok(())
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("screenshot.png");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    if trimmed.is_empty() {
+        return "screenshot.png".to_string();
+    }
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif")) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.png")
+    }
+}
+
+/// Pull the latest screenshot from the Termux/mobile companion bridge (`GET /latest-screenshot`)
+/// and save it into `dest_dir` (e.g. `/tmp/desk-uploads`).
+pub fn pull_mobile_screenshot(bridge_base: &str, dest_dir: &Path) -> Result<PathBuf, String> {
+    const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(6)))
+            .build(),
+    );
+    let endpoint = format!("{}/latest-screenshot", bridge_base.trim_end_matches('/'));
+    let mut req = agent.get(&endpoint);
+    if let Ok(tok) = std::env::var("DESK_BRIDGE_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        req = req.header("X-Desk-Token", tok.trim());
+    }
+    let mut resp = req.call().map_err(|e| {
+        format!("Phone bridge offline ({e}). Start desk-bridge in Termux with RemoteForward.")
+    })?;
+    let raw_name = resp
+        .headers()
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("screenshot.png")
+        .to_string();
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_IMAGE_BYTES)
+        .read_to_vec()
+        .map_err(|e| format!("Failed reading screenshot from phone bridge: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Phone bridge returned an empty screenshot.".to_string());
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Could not create {}: {e}", dest_dir.display()))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let safe_name = sanitize_upload_filename(&raw_name);
+    let out_path = dest_dir.join(format!("{ts}-{safe_name}"));
+    std::fs::write(&out_path, &bytes)
+        .map_err(|e| format!("Could not save {}: {e}", out_path.display()))?;
+    Ok(out_path)
+}
+
 /// Open an `http://` or `https://` URL in the host browser on a detached thread without blocking UI.
+/// Inside an SSH session (without `DESK_BROWSER`), rewrites `localhost`/`127.0.0.1` to the SSH
+/// server IP, tries the SSH-forwarded Termux/mobile bridge, and falls back to OSC 52 clipboard.
 pub fn open_url(url: &str) -> Result<&'static str, String> {
     if !is_safe_http_url(url) {
         return Err("Only http:// and https:// links can be opened.".to_string());
     }
+
+    #[cfg(not(test))]
+    if is_ssh_session() && std::env::var("DESK_BROWSER").ok().filter(|v| !v.trim().is_empty()).is_none() {
+        let rewritten =
+            rewrite_localhost_for_ssh(url, std::env::var("SSH_CONNECTION").ok().as_deref());
+        let bridge = mobile_bridge_url();
+        if try_open_via_mobile_bridge(&rewritten, &bridge).is_ok() {
+            return Ok("phone browser");
+        }
+        crate::terminal_guard::emit_osc52(&rewritten);
+        return Ok("phone clipboard");
+    }
+
     let Some((exe, label)) = resolve_browser_launcher() else {
         return Err("No browser launcher found (set DESK_BROWSER to override).".to_string());
     };
@@ -1682,5 +1856,73 @@ mod tests {
         let err = spawn_editor_command("desk-definitely-nonexistent-editor-xyz-999", &[])
             .unwrap_err();
         assert!(err.contains("Could not launch editor"));
+    }
+
+    #[test]
+    fn rewrites_localhost_urls_to_ssh_tailscale_ip_and_sanitizes_filenames() {
+        let ssh = Some("100.64.0.12 54321 100.88.1.9 22");
+        assert_eq!(
+            rewrite_localhost_for_ssh("http://127.0.0.1:7456/demo.html?x=1", ssh),
+            "http://100.88.1.9:7456/demo.html?x=1"
+        );
+        assert_eq!(
+            rewrite_localhost_for_ssh("http://localhost:4000/files?path=%2Ftmp%2Fa.md", ssh),
+            "http://100.88.1.9:4000/files?path=%2Ftmp%2Fa.md"
+        );
+        assert_eq!(
+            rewrite_localhost_for_ssh("https://localhost/app", ssh),
+            "https://100.88.1.9/app"
+        );
+        // Non-localhost domains and localhost-prefix hostnames stay untouched.
+        assert_eq!(
+            rewrite_localhost_for_ssh("https://github.com/KarimMesallam/agent-desk", ssh),
+            "https://github.com/KarimMesallam/agent-desk"
+        );
+        assert_eq!(
+            rewrite_localhost_for_ssh("http://localhost.example.com:8080/", ssh),
+            "http://localhost.example.com:8080/"
+        );
+        // IPv6 SSH server IP gets bracketed.
+        assert_eq!(
+            rewrite_localhost_for_ssh("http://127.0.0.1:3000", Some("fd7a::1 1234 fd7a::2 22")),
+            "http://[fd7a::2]:3000"
+        );
+        assert_eq!(
+            sanitize_upload_filename("../../Screenshot 2026-12-07.png"),
+            "Screenshot_2026-12-07.png"
+        );
+        assert_eq!(sanitize_upload_filename("...hidden"), "hidden.png");
+    }
+
+    #[test]
+    fn pulls_latest_screenshot_from_local_bridge_into_dest_dir() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let fake_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let payload = fake_png.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nX-Filename: Screenshot_2026.png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&payload).unwrap();
+        });
+
+        let tmp = std::env::temp_dir().join(format!("desk-mobile-shot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let saved = pull_mobile_screenshot(&format!("http://127.0.0.1:{port}"), &tmp).unwrap();
+        srv.join().unwrap();
+
+        assert!(saved.is_file());
+        assert!(saved.file_name().unwrap().to_string_lossy().ends_with("-Screenshot_2026.png"));
+        assert_eq!(std::fs::read(&saved).unwrap(), fake_png);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

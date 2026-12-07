@@ -41,6 +41,8 @@ pub struct LayoutPrefs {
     pub rail_width: Option<u16>,
     pub inspector_width: Option<u16>,
     pub shell_height: Option<u16>,
+    /// Collapse the bottom shortcut strip on narrow/mobile screens when idle (no toast/leader).
+    pub hide_bottom_bar: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,12 +58,13 @@ pub fn compute_shell(
 ) -> ShellAreas {
     let bp = Breakpoint::from_width(area.width);
 
+    let bottom_h = if prefs.hide_bottom_bar { 0 } else { 1 };
     let [top_bar, body, bottom_bar] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(1),
+            Constraint::Length(bottom_h),
         ])
         .areas(area);
 
@@ -330,6 +333,7 @@ mod tests {
                 rail_width: Some(52),
                 inspector_width: Some(90),
                 shell_height: None,
+                hide_bottom_bar: false,
             },
         );
         assert_eq!(custom.rail.unwrap().width, 52);
@@ -379,6 +383,24 @@ mod tests {
         assert_eq!(s.breakpoint, Breakpoint::S);
         assert!(s.rail.is_none());
         assert_eq!(s.stage_slots[0].width, 55);
+
+        // Mobile compact mode collapses idle bottom bar to reclaim a full row for Stage.
+        let mobile = compute_shell(
+            Rect::new(0, 0, 48, 24),
+            WorkspaceMode::Focus,
+            FocusTarget::Stage(0),
+            1,
+            true,
+            true,
+            false,
+            LayoutPrefs {
+                hide_bottom_bar: true,
+                ..LayoutPrefs::default()
+            },
+        );
+        assert_eq!(mobile.bottom_bar.height, 0);
+        assert_eq!(mobile.stage_slots[0].height, 23);
+        assert_eq!(mobile.stage_slots[0].width, 48);
     }
 
     #[test]

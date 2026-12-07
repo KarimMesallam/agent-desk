@@ -107,6 +107,8 @@ pub enum ActionCmd {
         dir: Option<String>,
         park_first: Option<String>,
     },
+    /// Pull the latest screenshot from the SSH-forwarded Termux/mobile bridge into `/tmp/desk-uploads/`.
+    PullMobileScreenshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +134,8 @@ pub struct ActionOutcome {
     pub finished_restores: Vec<String>,
     pub usage: Option<UsageState>,
     pub saved_chats: Option<Vec<SavedChat>>,
+    /// Bracketed-paste text into the currently focused PTY (never presses Enter).
+    pub paste_into_focused: Option<String>,
 }
 
 pub fn desk_bin() -> String {
@@ -630,6 +634,26 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                     ..Default::default()
                 },
                 Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::PullMobileScreenshot => {
+            let bridge = crate::links::mobile_bridge_url();
+            let dest_dir = std::env::temp_dir().join("desk-uploads");
+            match crate::links::pull_mobile_screenshot(&bridge, &dest_dir) {
+                Ok(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("screenshot.png")
+                        .to_string();
+                    ActionOutcome {
+                        ok: true,
+                        message: format!("Attached screenshot: {name}"),
+                        paste_into_focused: Some(format!("{} ", path.display())),
+                        ..Default::default()
+                    }
+                }
+                Err(err) => err_outcome(err),
             }
         }
         ActionCmd::MarkSeen(_) | ActionCmd::ConsumeShellRequest(_) => ActionOutcome {
