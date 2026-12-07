@@ -1835,6 +1835,22 @@ fn render_settings(
                     swatch: None,
                 },
                 SettingRow {
+                    label: "Input device".into(),
+                    value: v
+                        .input_device
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("auto")
+                        .to_string(),
+                    value_color: theme::BLUE,
+                    hint: if f.voice_devices.is_empty() {
+                        "Enter device name (or auto)".into()
+                    } else {
+                        format!("←→ cycle {} detected mics · Enter custom", f.voice_devices.len())
+                    },
+                    swatch: None,
+                },
+                SettingRow {
                     label: "Auto-send".into(),
                     value: if v.auto_send { "On" } else { "Off" }.into(),
                     value_color: if v.auto_send { theme::AMBER } else { theme::QUIET },

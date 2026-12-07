@@ -889,6 +889,7 @@ pub struct SettingsForm {
     pub confirm_delete_project: Option<String>,
     pub editing: Option<String>,
     pub status_msg: Option<(String, bool)>,
+    pub voice_devices: Vec<String>,
 }
 
 impl SettingsForm {
@@ -932,6 +933,11 @@ impl SettingsForm {
             confirm_delete_project: None,
             editing: None,
             status_msg: load_err,
+            voice_devices: if cfg!(test) {
+                Vec::new()
+            } else {
+                crate::voice::list_input_devices()
+            },
         }
     }
 
@@ -941,7 +947,7 @@ impl SettingsForm {
             SettingsTab::Interface => 8,
             SettingsTab::Harnesses => 10,
             SettingsTab::Projects => self.projects.len().max(1),
-            SettingsTab::Voice => 8,
+            SettingsTab::Voice => 9,
         }
     }
 
@@ -1029,6 +1035,7 @@ impl SettingsForm {
             (SettingsTab::Voice, 3) => Some(self.cfg.voice.api_key.clone().unwrap_or_default()),
             (SettingsTab::Voice, 4) => Some(self.cfg.voice.effective_language()),
             (SettingsTab::Voice, 5) => Some(self.cfg.voice.vocabulary.clone().unwrap_or_default()),
+            (SettingsTab::Voice, 6) => Some(self.cfg.voice.input_device.clone().unwrap_or_default()),
             _ => None,
         }
     }
@@ -1140,12 +1147,13 @@ impl SettingsForm {
                 self.sync_projects_from_map(&updated, Some(&name));
                 Ok(true)
             }
-            (SettingsTab::Voice, row @ 2..=5) => {
+            (SettingsTab::Voice, row @ 2..=6) => {
                 let msg = match row {
                     2 => "Saved voice model",
                     3 => "Saved voice API key",
                     4 => "Saved voice language hint",
-                    _ => "Saved voice vocabulary hints",
+                    5 => "Saved voice vocabulary hints",
+                    _ => "Saved voice input device",
                 };
                 self.apply_cfg_mutation(msg, None, |cfg| {
                     match row {
@@ -1153,6 +1161,7 @@ impl SettingsForm {
                         3 => cfg.voice.api_key = opt_val,
                         4 => cfg.voice.language = opt_val,
                         5 => cfg.voice.vocabulary = opt_val,
+                        6 => cfg.voice.input_device = opt_val,
                         _ => {}
                     }
                     Ok(())

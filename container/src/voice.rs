@@ -22,6 +22,7 @@ pub struct ActiveRecording {
 #[derive(Debug)]
 enum RecordingBackend {
     Local { child: Child, path: PathBuf },
+    WindowsFfmpeg { child: Child, path: PathBuf },
     #[cfg_attr(test, allow(dead_code))]
     MobileBridge { bridge_base: String },
 }
@@ -42,10 +43,11 @@ impl ActiveRecording {
     }
 }
 
-/// Start capturing audio from either the Termux SSH bridge (when in an SSH session) or
-/// the local desktop microphone (`parecord` / `pw-record` / `ffmpeg` / `rec`).
+/// Start capturing audio from the Termux SSH bridge (over SSH), Windows DirectShow `ffmpeg.exe`
+/// (on WSL2, bypassing dead WSLg `RDPSource`), or local PulseAudio/PipeWire/SoX.
 pub fn start_recording(
     max_seconds: u32,
+    input_device: Option<&str>,
     target_stream_id: Option<String>,
     target_was_shell: bool,
 ) -> Result<ActiveRecording, String> {
@@ -62,7 +64,17 @@ pub fn start_recording(
         });
     }
 
-    let (child, path) = spawn_local_recorder()?;
+    if let Some((child, path)) = try_spawn_windows_dshow_recorder(input_device) {
+        return Ok(ActiveRecording {
+            started_at: Instant::now(),
+            max_seconds,
+            target_stream_id,
+            target_was_shell,
+            backend: RecordingBackend::WindowsFfmpeg { child, path },
+        });
+    }
+
+    let (child, path) = spawn_local_recorder(input_device)?;
     Ok(ActiveRecording {
         started_at: Instant::now(),
         max_seconds,
@@ -70,6 +82,192 @@ pub fn start_recording(
         target_was_shell,
         backend: RecordingBackend::Local { child, path },
     })
+}
+
+fn is_wsl() -> bool {
+    std::env::var_os("WSL_INTEROP").is_some()
+        || std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::fs::read_to_string("/proc/version")
+            .map(|s| s.to_ascii_lowercase().contains("microsoft"))
+            .unwrap_or(false)
+}
+
+fn find_win_ffmpeg() -> Option<String> {
+    if !is_wsl() {
+        return None;
+    }
+    if let Ok(out) = Command::new("which")
+        .arg("ffmpeg.exe")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Some(p);
+        }
+    }
+    const CANDIDATES: &[&str] = &[
+        "/mnt/c/Program Files (x86)/Common Files/AutoPod/ffmpeg/bin/ffmpeg.exe",
+        "/mnt/c/Program Files/ffmpeg/bin/ffmpeg.exe",
+        "/mnt/c/ffmpeg/bin/ffmpeg.exe",
+    ];
+    for c in CANDIDATES {
+        if std::path::Path::new(c).is_file() {
+            return Some((*c).to_string());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/mnt/c/Users") {
+        for ent in entries.flatten() {
+            let p = ent
+                .path()
+                .join("AppData/Local/Microsoft/WinGet/Links/ffmpeg.exe");
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_dshow_audio_devices(stderr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if !trimmed.ends_with("(audio)") {
+            continue;
+        }
+        if let Some(first_q) = trimmed.find('"')
+            && let Some(rest) = trimmed.get(first_q + 1..)
+            && let Some(end_q) = rest.find('"')
+        {
+            let name = rest[..end_q].trim();
+            if !name.is_empty() && !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn pick_auto_win_device(devices: &[String]) -> Option<String> {
+    if devices.is_empty() {
+        return None;
+    }
+    // Prefer real microphones over virtual cables and line-in jacks.
+    let score = |name: &str| -> i32 {
+        let low = name.to_ascii_lowercase();
+        let mut s = 0;
+        if low.contains("mic") || low.contains("microphone") || low.contains("headset") {
+            s += 20;
+        }
+        if low.contains("broadcast") {
+            s += 5;
+        }
+        if low.contains("cable") || low.contains("virtual") {
+            s -= 15;
+        }
+        if low.starts_with("line ") || low.starts_with("front line") {
+            s -= 10;
+        }
+        s
+    };
+    devices
+        .iter()
+        .max_by_key(|d| score(d))
+        .cloned()
+}
+
+/// Discover available microphone / input device names on this host (Windows DirectShow on WSL2,
+/// or PulseAudio non-monitor sources on Linux).
+pub fn list_input_devices() -> Vec<String> {
+    if let Some(exe) = find_win_ffmpeg() {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        if std::path::Path::new("/mnt/c").is_dir() {
+            cmd.current_dir("/mnt/c");
+        }
+        if let Ok(out) = cmd.output() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let devs = parse_dshow_audio_devices(&stderr);
+            if !devs.is_empty() {
+                return devs;
+            }
+        }
+    }
+    if let Ok(out) = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return stdout
+            .lines()
+            .filter_map(|l| l.split('\t').nth(1))
+            .filter(|name| !name.ends_with(".monitor"))
+            .map(str::to_string)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn try_spawn_windows_dshow_recorder(input_device: Option<&str>) -> Option<(Child, PathBuf)> {
+    let exe = find_win_ffmpeg()?;
+    let device = match input_device.map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+        Some(explicit) => explicit.to_string(),
+        None => {
+            let devs = list_input_devices();
+            pick_auto_win_device(&devs)?
+        }
+    };
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let linux_path =
+        std::env::temp_dir().join(format!("desk-voice-win-{}-{ts_ms}.wav", std::process::id()));
+    let wsl_out = Command::new("wslpath")
+        .args(["-w", &linux_path.to_string_lossy()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !wsl_out.status.success() {
+        return None;
+    }
+    let win_path = String::from_utf8_lossy(&wsl_out.stdout).trim().to_string();
+    if win_path.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "dshow",
+        "-i",
+        &format!("audio={device}"),
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-y",
+        &win_path,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    if std::path::Path::new("/mnt/c").is_dir() {
+        cmd.current_dir("/mnt/c");
+    }
+    let child = cmd.spawn().ok()?;
+    Some((child, linux_path))
 }
 
 #[cfg(not(test))]
@@ -95,24 +293,29 @@ fn start_mobile_bridge_recording(bridge_base: &str, max_seconds: u32) -> Result<
     Ok(())
 }
 
-fn spawn_local_recorder() -> Result<(Child, PathBuf), String> {
+fn spawn_local_recorder(input_device: Option<&str>) -> Result<(Child, PathBuf), String> {
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = std::env::temp_dir().join(format!("desk-voice-{}-{ts_ms}.wav", std::process::id()));
     let path_str = path.to_string_lossy().into_owned();
+    let explicit_dev = input_device
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto");
+
+    let mut parecord_args = vec![
+        "--file-format=wav".into(),
+        "--rate=16000".into(),
+        "--channels=1".into(),
+    ];
+    if let Some(dev) = explicit_dev {
+        parecord_args.push(format!("--device={dev}"));
+    }
+    parecord_args.push(path_str.clone());
 
     let candidates: [(&str, Vec<String>); 4] = [
-        (
-            "parecord",
-            vec![
-                "--file-format=wav".into(),
-                "--rate=16000".into(),
-                "--channels=1".into(),
-                path_str.clone(),
-            ],
-        ),
+        ("parecord", parecord_args),
         (
             "pw-record",
             vec![
@@ -170,7 +373,8 @@ fn spawn_local_recorder() -> Result<(Child, PathBuf), String> {
 /// Abort an in-progress recording and discard any temporary audio file.
 pub fn cancel_recording(rec: ActiveRecording) {
     match rec.backend {
-        RecordingBackend::Local { mut child, path } => {
+        RecordingBackend::Local { mut child, path }
+        | RecordingBackend::WindowsFfmpeg { mut child, path } => {
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&path);
@@ -199,6 +403,44 @@ pub fn cancel_recording(rec: ActiveRecording) {
     }
 }
 
+/// Detect digital silence in a 16-bit PCM WAV file so silent mics never get sent to Gemini.
+pub fn is_pcm_wav_silent(bytes: &[u8]) -> bool {
+    if bytes.len() < 48 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    // Locate the `data` chunk cleanly (ffmpeg may include a `LIST`/`INFO` chunk before `data`).
+    let mut pos = 12usize;
+    let mut data_slice: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if chunk_id == b"data" {
+            let end = pos.saturating_add(chunk_len).min(bytes.len());
+            data_slice = Some(&bytes[pos..end]);
+            break;
+        }
+        pos = pos.saturating_add(chunk_len + (chunk_len & 1));
+    }
+    let Some(pcm) = data_slice else {
+        return false;
+    };
+    if pcm.len() < 32 {
+        return true;
+    }
+    let peak = pcm
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    peak < 120
+}
+
 /// Stop an in-progress recording cleanly, returning the captured audio bytes.
 pub fn finish_recording(rec: ActiveRecording) -> Result<RecordedAudio, String> {
     let duration_secs = rec.started_at.elapsed().as_secs_f32();
@@ -208,6 +450,48 @@ pub fn finish_recording(rec: ActiveRecording) -> Result<RecordedAudio, String> {
     }
 
     match rec.backend {
+        RecordingBackend::WindowsFfmpeg { mut child, path } => {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"q\n");
+                let _ = stdin.flush();
+            }
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("Could not read Windows recording: {e}"))?;
+            let _ = std::fs::remove_file(&path);
+            if bytes.len() <= 44 {
+                return Err("Recorded audio is empty — pick your mic in Alt+, → Voice.".into());
+            }
+            if bytes.len() as u64 > MAX_AUDIO_BYTES {
+                return Err("Recording exceeded 20 MB limit.".into());
+            }
+            if is_pcm_wav_silent(&bytes) {
+                return Err(
+                    "Microphone captured silence — pick your mic in Alt+, → Voice → Input device."
+                        .into(),
+                );
+            }
+            Ok(RecordedAudio {
+                bytes,
+                format: "wav".into(),
+                mime: "audio/wav".into(),
+                duration_secs,
+            })
+        }
         RecordingBackend::Local { mut child, path } => {
             // Send SIGINT so parecord / pw-record / ffmpeg finalize WAV headers cleanly.
             let pid = child.id().to_string();
@@ -241,6 +525,12 @@ pub fn finish_recording(rec: ActiveRecording) -> Result<RecordedAudio, String> {
             }
             if bytes.len() as u64 > MAX_AUDIO_BYTES {
                 return Err("Recording exceeded 20 MB limit.".into());
+            }
+            if is_pcm_wav_silent(&bytes) {
+                return Err(
+                    "Microphone captured silence — pick your mic in Alt+, → Voice → Input device."
+                        .into(),
+                );
             }
             Ok(RecordedAudio {
                 bytes,
@@ -505,6 +795,34 @@ mod tests {
         // 1-second clip with 20 hallucinated words is rejected.
         let hallucinated = "one ".repeat(20);
         assert!(sanitize_transcript(&hallucinated, 1.0).is_err());
+
+        let dshow = r#"
+[dshow @ 0001] "OBS Virtual Camera" (video)
+[dshow @ 0001] "CABLE Output (VB-Audio Virtual Cable)" (audio)
+[dshow @ 0001] "Mic/Inst (Samson G-Track Pro)" (audio)
+[dshow @ 0001] "Front Line (Realtek USB Audio)" (audio)
+"#;
+        let devs = parse_dshow_audio_devices(dshow);
+        assert_eq!(devs.len(), 3);
+        assert_eq!(
+            pick_auto_win_device(&devs).as_deref(),
+            Some("Mic/Inst (Samson G-Track Pro)")
+        );
+
+        // Silent 16-bit PCM WAV is rejected; audible WAV passes.
+        let mut silent_wav = Vec::new();
+        silent_wav.extend_from_slice(b"RIFF");
+        silent_wav.extend_from_slice(&(36u32 + 64).to_le_bytes());
+        silent_wav.extend_from_slice(b"WAVEfmt ");
+        silent_wav.extend_from_slice(&16u32.to_le_bytes());
+        silent_wav.extend_from_slice(&[1, 0, 1, 0, 0x80, 0x3E, 0, 0, 0, 0x7D, 0, 0, 2, 0, 16, 0]);
+        silent_wav.extend_from_slice(b"data");
+        silent_wav.extend_from_slice(&64u32.to_le_bytes());
+        silent_wav.extend_from_slice(&[0u8; 64]);
+        assert!(is_pcm_wav_silent(&silent_wav));
+        silent_wav[50] = 0x20;
+        silent_wav[51] = 0x10;
+        assert!(!is_pcm_wav_silent(&silent_wav));
     }
 
     #[test]

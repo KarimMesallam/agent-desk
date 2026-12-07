@@ -381,6 +381,13 @@ pub struct VoiceConfig {
         deserialize_with = "deserialize_opt_string"
     )]
     pub vocabulary: Option<String>,
+    /// Optional microphone / input device name (e.g. Windows DirectShow or PulseAudio source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub input_device: Option<String>,
     /// When true, automatically press Enter after pasting the transcript (default: false).
     #[serde(
         default,
@@ -404,6 +411,7 @@ impl Default for VoiceConfig {
             api_key: None,
             language: None,
             vocabulary: None,
+            input_device: None,
             auto_send: false,
             max_seconds: None,
             extra: BTreeMap::new(),
@@ -419,6 +427,7 @@ impl VoiceConfig {
             && self.api_key.is_none()
             && self.language.is_none()
             && self.vocabulary.is_none()
+            && self.input_device.is_none()
             && !self.auto_send
             && self.max_seconds.is_none()
             && self.extra.is_empty()

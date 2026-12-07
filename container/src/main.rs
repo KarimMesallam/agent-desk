@@ -3872,7 +3872,12 @@ fn flush_voice_triggers(
     let target_shell = state.focus == FocusTarget::CompanionShell;
     let target_stream = state.active_stream_id().map(str::to_string);
     let max_secs = cfg.effective_max_seconds();
-    match voice::start_recording(max_secs, target_stream, target_shell) {
+    match voice::start_recording(
+        max_secs,
+        cfg.input_device.as_deref(),
+        target_stream,
+        target_shell,
+    ) {
         Ok(rec) => {
             state.voice_recording_since = Some((rec.started_at, rec.max_seconds));
             *active_voice = Some(rec);
@@ -4688,6 +4693,24 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             });
         }
         (SettingsTab::Voice, 6) => {
+            let mut choices: Vec<String> = vec!["auto".to_string()];
+            choices.extend(f.voice_devices.iter().cloned());
+            let cur = f
+                .cfg
+                .voice
+                .input_device
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("auto");
+            let idx = choices.iter().position(|c| c == cur).unwrap_or(0);
+            let next = ((idx as isize + delta).rem_euclid(choices.len() as isize)) as usize;
+            let chosen = choices[next].clone();
+            let _ = f.apply_cfg_mutation(&format!("Voice mic → {chosen}"), None, |cfg| {
+                cfg.voice.input_device = if chosen == "auto" { None } else { Some(chosen) };
+                Ok(())
+            });
+        }
+        (SettingsTab::Voice, 7) => {
             let next = !f.cfg.voice.auto_send;
             let _ = f.apply_cfg_mutation(
                 if next {
@@ -4702,7 +4725,7 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
                 },
             );
         }
-        (SettingsTab::Voice, 7) => {
+        (SettingsTab::Voice, 8) => {
             const CAPS: &[u32] = &[60, 120, 180, 300];
             let cur = f.cfg.voice.effective_max_seconds();
             let idx = CAPS.iter().position(|&c| c == cur).unwrap_or(1);
