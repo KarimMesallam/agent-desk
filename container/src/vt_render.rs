@@ -671,5 +671,8 @@ mod tests {
         assert_eq!(buf[(1, 1)].diff_option, CellDiffOption::Skip);
         assert_eq!(buf[(2, 1)].symbol(), "o");
         assert_eq!(buf[(3, 1)].symbol(), "k");
+        // Wide glyph at the very right edge (col 23) wraps to next line; col 23 stays a clean space.
+        assert_eq!(buf[(23, 2)].symbol(), " ");
+        assert_eq!(buf[(23, 2)].diff_option, CellDiffOption::default());
     }
 }

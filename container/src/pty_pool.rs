@@ -80,80 +80,11 @@ impl EventListener for PtyEventProxy {
     }
 }
 
-const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
-const SYNC_END: &[u8] = b"\x1b[?2026l";
 const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(50);
-
-/// Tracks DEC Private Mode 2026 (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized update frames
-/// across arbitrary `read()` chunk boundaries so `desk-ui` never paints torn mid-redraw frames.
-#[derive(Debug, Default)]
-struct SyncUpdateTracker {
-    in_sync: bool,
-    sync_started: Option<Instant>,
-    tail: [u8; 7],
-    tail_len: usize,
-}
-
-impl SyncUpdateTracker {
-    /// Process a chunk of raw PTY bytes at `now` and return `true` if a redraw should be emitted
-    /// now, or `false` if redraw should be deferred until `\x1b[?2026l` (or `SYNC_UPDATE_TIMEOUT`).
-    fn process(&mut self, chunk: &[u8], now: Instant) -> bool {
-        let mut combined = Vec::with_capacity(self.tail_len + chunk.len());
-        combined.extend_from_slice(&self.tail[..self.tail_len]);
-        combined.extend_from_slice(chunk);
-
-        let mut saw_end = false;
-        let mut i = 0;
-        while i + SYNC_BEGIN.len() <= combined.len() {
-            let slice = &combined[i..i + SYNC_BEGIN.len()];
-            if slice == SYNC_BEGIN {
-                if !self.in_sync {
-                    self.in_sync = true;
-                    self.sync_started = Some(now);
-                }
-                i += SYNC_BEGIN.len();
-            } else if slice == SYNC_END {
-                self.in_sync = false;
-                self.sync_started = None;
-                saw_end = true;
-                i += SYNC_END.len();
-            } else {
-                i += 1;
-            }
-        }
-
-        // Preserve up to 7 trailing bytes so a sequence split across two read() calls still matches.
-        let keep = combined.len().min(7);
-        self.tail[..keep].copy_from_slice(&combined[combined.len() - keep..]);
-        self.tail_len = keep;
-
-        if !self.in_sync {
-            return true;
-        }
-        // Stalled-app safety fallback: if an app opened DEC 2026 and kept streaming >50ms without
-        // closing it, flush anyway so the pane never freezes.
-        if self
-            .sync_started
-            .is_some_and(|started| now.saturating_duration_since(started) >= SYNC_UPDATE_TIMEOUT)
-        {
-            self.in_sync = false;
-            self.sync_started = None;
-            return true;
-        }
-        saw_end
-    }
-
-    fn deadline(&self) -> Option<Instant> {
-        if self.in_sync {
-            self.sync_started.map(|s| s + SYNC_UPDATE_TIMEOUT)
-        } else {
-            None
-        }
-    }
-}
 
 pub struct LivePty {
     pub term: Arc<Mutex<Term<PtyEventProxy>>>,
+    parser: Arc<Mutex<Processor>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -190,6 +121,11 @@ impl LivePty {
             "-t",
             &target,
             ";",
+            "set-option",
+            "-sq",
+            "terminal-features[99]",
+            "xterm*:sync",
+            ";",
             "new-session",
             "-t",
             &target,
@@ -216,11 +152,6 @@ impl LivePty {
             "-w",
             "-u",
             "@desk_fit",
-            ";",
-            "set-option",
-            "-sq",
-            "terminal-features[99]",
-            "xterm*:sync",
         ]);
         // Critical: strip outer TMUX so launching inside tmux never refuses to nest.
         cmd.env_remove("TMUX");
@@ -312,8 +243,10 @@ impl LivePty {
         )));
 
         let alive = Arc::new(AtomicBool::new(true));
+        let parser: Arc<Mutex<Processor>> = Arc::new(Mutex::new(Processor::new()));
         let sync_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let term_reader = Arc::clone(&term);
+        let parser_reader = Arc::clone(&parser);
         let alive_reader = Arc::clone(&alive);
         let sync_deadline_reader = Arc::clone(&sync_deadline);
         let key_reader = key.clone();
@@ -321,20 +254,36 @@ impl LivePty {
         thread::Builder::new()
             .name(format!("pty-{}", key))
             .spawn(move || {
-                let mut parser: Processor = Processor::new();
-                let mut sync_tracker = SyncUpdateTracker::default();
                 let mut buf = [0u8; 16 * 1024];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             let now = Instant::now();
-                            if let Ok(mut t) = term_reader.lock() {
-                                parser.advance(&mut *t, &buf[..n]);
-                            }
-                            let should_redraw = sync_tracker.process(&buf[..n], now);
-                            if let Ok(mut dl) = sync_deadline_reader.lock() {
-                                *dl = sync_tracker.deadline();
+                            let mut should_redraw = true;
+                            if let (Ok(mut p), Ok(mut t)) =
+                                (parser_reader.lock(), term_reader.lock())
+                            {
+                                p.advance(&mut *t, &buf[..n]);
+                                if let Some(vte_dl) = p.sync_timeout().sync_timeout() {
+                                    // Drive DEC 2026 directly from vte's native sync buffer:
+                                    // cap the stall deadline at 50ms so a hung app never freezes.
+                                    let capped = vte_dl.min(now + SYNC_UPDATE_TIMEOUT);
+                                    if let Ok(mut dl) = sync_deadline_reader.lock() {
+                                        let effective = dl.unwrap_or(capped);
+                                        if now >= effective {
+                                            p.stop_sync(&mut *t);
+                                            *dl = None;
+                                            should_redraw = true;
+                                        } else {
+                                            *dl = Some(effective);
+                                            should_redraw = false;
+                                        }
+                                    }
+                                } else if let Ok(mut dl) = sync_deadline_reader.lock() {
+                                    *dl = None;
+                                    should_redraw = true;
+                                }
                             }
                             if should_redraw {
                                 let _ = notify.try_send(PtyNotice::Redraw(key_reader.clone()));
@@ -343,6 +292,11 @@ impl LivePty {
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
+                }
+                if let (Ok(mut p), Ok(mut t)) = (parser_reader.lock(), term_reader.lock())
+                    && p.sync_timeout().sync_timeout().is_some()
+                {
+                    p.stop_sync(&mut *t);
                 }
                 if let Ok(mut dl) = sync_deadline_reader.lock() {
                     *dl = None;
@@ -354,6 +308,7 @@ impl LivePty {
 
         Ok(Self {
             term,
+            parser,
             master: Mutex::new(pair.master),
             writer,
             child: Mutex::new(child),
@@ -376,6 +331,26 @@ impl LivePty {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    fn flush_expired_sync(&self, now: Instant) -> bool {
+        let expired = self
+            .sync_deadline
+            .lock()
+            .ok()
+            .is_some_and(|dl| dl.is_some_and(|d| now >= d));
+        if !expired {
+            return false;
+        }
+        if let (Ok(mut p), Ok(mut t)) = (self.parser.lock(), self.term.lock())
+            && p.sync_timeout().sync_timeout().is_some()
+        {
+            p.stop_sync(&mut *t);
+        }
+        if let Ok(mut dl) = self.sync_deadline.lock() {
+            *dl = None;
+        }
+        true
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) {
@@ -539,23 +514,17 @@ impl PtyPool {
             .min()
     }
 
-    /// Clear and return PTY keys whose DEC 2026 sync-update deadline has expired so stalled
-    /// apps never leave a pane frozen waiting for `\x1b[?2026l`.
+    /// Flush vte's buffered DEC 2026 sync bytes via `Processor::stop_sync` and return PTY keys
+    /// whose 50ms sync deadline has expired, so stalled apps never leave a pane frozen.
     pub fn drain_expired_sync_redraws(&self, now: Instant) -> Vec<String> {
         let mut expired = Vec::new();
         for (key, pty) in &self.views {
-            if let Ok(mut dl) = pty.sync_deadline.lock()
-                && dl.is_some_and(|d| now >= d)
-            {
-                *dl = None;
+            if pty.flush_expired_sync(now) {
                 expired.push(key.clone());
             }
         }
         for (stream_id, pty) in &self.shells {
-            if let Ok(mut dl) = pty.sync_deadline.lock()
-                && dl.is_some_and(|d| now >= d)
-            {
-                *dl = None;
+            if pty.flush_expired_sync(now) {
                 expired.push(format!("shell:{stream_id}"));
             }
         }
@@ -888,32 +857,41 @@ mod tests {
     }
 
     #[test]
-    fn sync_update_tracker_defers_across_split_chunks_and_flushes_on_end_or_timeout() {
-        let mut tr = SyncUpdateTracker::default();
-        let t0 = Instant::now();
+    fn vte_dec_2026_sync_buffers_until_end_or_stop_sync_flush() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::index::{Column, Line};
 
-        // Normal output outside DEC 2026 redraws immediately.
-        assert!(tr.process(b"hello", t0));
-        assert!(tr.deadline().is_none());
+        let mut term = Term::new(
+            TermConfig::default(),
+            &GridSize { cols: 20, rows: 4 },
+            VoidListener,
+        );
+        let mut parser: Processor = Processor::new();
 
-        // Split `\x1b[?2026h` across two chunks -> defers redraw and arms 50ms deadline.
-        assert!(tr.process(b"pre\x1b[?20", t0));
-        assert!(!tr.process(b"26hpartial frame", t0 + Duration::from_millis(5)));
-        assert!(tr.deadline().is_some());
+        // Enter DEC 2026 sync mode (split across two chunks) and write mid-frame content.
+        parser.advance(&mut term, b"\x1b[?20");
+        parser.advance(&mut term, b"26hhello");
+        assert!(
+            parser.sync_timeout().sync_timeout().is_some(),
+            "vte should report an active DEC 2026 sync timeout"
+        );
+        // While in sync, vte withholds bytes from the Term grid so no torn frame is visible.
+        assert_eq!(term.grid()[Line(0)][Column(0)].c, ' ');
 
-        // Subsequent mid-frame chunks stay deferred before timeout.
-        assert!(!tr.process(b"more rows", t0 + Duration::from_millis(20)));
+        // Simulating the 50ms stall fallback via `stop_sync` flushes buffered bytes into Term.
+        parser.stop_sync(&mut term);
+        assert!(parser.sync_timeout().sync_timeout().is_none());
+        let row0: String = (0..5)
+            .map(|c| term.grid()[Line(0)][Column(c)].c)
+            .collect();
+        assert_eq!(row0, "hello");
 
-        // Split `\x1b[?2026l` across two chunks -> flushes immediately and clears deadline.
-        assert!(!tr.process(b"tail\x1b[?202", t0 + Duration::from_millis(25)));
-        assert!(tr.process(b"6l", t0 + Duration::from_millis(26)));
-        assert!(tr.deadline().is_none());
-
-        // Stalled app: open DEC 2026 without closing -> flushes once >= 50ms elapses.
-        let t1 = t0 + Duration::from_millis(100);
-        assert!(!tr.process(b"\x1b[?2026hstalled", t1));
-        assert!(tr.deadline().is_some());
-        assert!(tr.process(b"still open", t1 + Duration::from_millis(55)));
-        assert!(tr.deadline().is_none());
+        // Normal `\x1b[?2026l` closes sync and applies the new frame atomically.
+        parser.advance(&mut term, b"\x1b[?2026h\rworld\x1b[?2026l");
+        assert!(parser.sync_timeout().sync_timeout().is_none());
+        let row0_after: String = (0..5)
+            .map(|c| term.grid()[Line(0)][Column(c)].c)
+            .collect();
+        assert_eq!(row0_after, "world");
     }
 }
