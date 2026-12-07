@@ -778,22 +778,24 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
         if pi_root.is_dir():
             for path in pi_root.glob("*/*.jsonl"):
                 try:
-                    mtime = path.stat().st_mtime
-                except OSError:
+                    with path.open(encoding="utf-8") as fh:
+                        first_line = fh.readline()
+                    hdr = json.loads(first_line) if first_line else None
+                except (OSError, ValueError):
                     continue
-                if mtime < since:
+                if not isinstance(hdr, dict) or hdr.get("type") != "session":
                     continue
-                meta = _pi_session_meta(path)
-                if not meta:
-                    continue
-                sid, cwd, preview = meta
+                sid = str(hdr.get("id") or "").strip()
+                cwd = str(hdr.get("cwd") or "").strip()
+                started_at = epoch(str(hdr.get("timestamp") or "1970-01-01T00:00:00"))
                 if (
-                    sid not in claimed
-                    and preview
+                    sid
+                    and sid not in claimed
                     and cwd
                     and os.path.realpath(cwd) == folder
+                    and started_at >= since
                 ):
-                    found.append((-mtime, sid))
+                    found.append((started_at, sid))
     return min(found)[1] if found else None
 
 
@@ -4358,6 +4360,9 @@ def _should_resume_entry(
     entry: dict,
     harnesses: dict[str, dict],
     conversation: str | None,
+    *,
+    is_reload: bool = False,
+    open_sess: dict[str, dict] | None = None,
 ) -> bool:
     """Decide whether `start()` should pass resume flags for `entry`."""
     if runner_of(entry) == "aoe":
@@ -4368,14 +4373,28 @@ def _should_resume_entry(
     if harness in claude_like_harnesses():
         return bool(conversation) and has_conversation(conversation)
     harness_spec = harnesses.get(harness) or {}
-    # Only other *active* (non-parked) peers in the same folder can collide on `--continue`.
-    same_dir_peer = any(
-        other["id"] != entry["id"]
-        and not other.get("parked")
-        and other.get("dir") == entry.get("dir")
-        and harness_of(other) == harness
-        for other in registry.values()
-    )
+    my_started = int(current(entry).get("started") or 0)
+    if is_reload:
+        # When reloading a live stream, only another *live* same-harness peer or a peer started
+        # after this stream can own a newer `--continue` session in the same folder.
+        sess = open_sess or {}
+        same_dir_peer = any(
+            other["id"] != entry["id"]
+            and other.get("dir") == entry.get("dir")
+            and harness_of(other) == harness
+            and (
+                session_name(other, sess) in sess
+                or int(current(other).get("started") or 0) > my_started
+            )
+            for other in registry.values()
+        )
+    else:
+        same_dir_peer = any(
+            other["id"] != entry["id"]
+            and other.get("dir") == entry.get("dir")
+            and harness_of(other) == harness
+            for other in registry.values()
+        )
     custom_resume = harness_spec.get("resume_args")
     custom_needs_conv = isinstance(custom_resume, list) and any(
         "{conversation}" in str(tok) for tok in custom_resume
@@ -4430,7 +4449,14 @@ def cmd_reload(args: argparse.Namespace) -> None:
     stop_agent(entry)
     sessions.pop(name, None)
 
-    resume = _should_resume_entry(registry, entry, harnesses, conversation)
+    resume = _should_resume_entry(
+        registry,
+        entry,
+        harnesses,
+        conversation,
+        is_reload=True,
+        open_sess=sessions,
+    )
     try:
         start(entry, resume=resume)
     except Refused as why:

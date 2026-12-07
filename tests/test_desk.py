@@ -4370,7 +4370,12 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertEqual(stopped, ["webapp/pi"])
                 self.assertEqual(reloaded, [("webapp/pi", True)])
 
-                # Parked opencode_like peer in same folder must NOT block live stream reload from resuming!
+                # Earlier parked opencode_like peer in same folder must NOT block reloading the newer live stream,
+                # whereas a *newer* peer (or live peer) DOES block `--continue` to avoid hijacking.
+                older_seg = desk.segment("local-oc", None)
+                older_seg["started"] = 1_700_000_000
+                newer_seg = desk.segment("local-oc", None)
+                newer_seg["started"] = 1_700_001_000
                 desk.write_json(
                     state / "streams.json",
                     {
@@ -4380,7 +4385,7 @@ class ContainerIntegration(unittest.TestCase):
                             "stream": "oc-live",
                             "dir": str(proj),
                             "parked": False,
-                            "history": [desk.segment("local-oc", None)],
+                            "history": [newer_seg],
                         },
                         "webapp/oc-parked": {
                             "id": "webapp/oc-parked",
@@ -4388,7 +4393,7 @@ class ContainerIntegration(unittest.TestCase):
                             "stream": "oc-parked",
                             "dir": str(proj),
                             "parked": True,
-                            "history": [desk.segment("local-oc", None)],
+                            "history": [older_seg],
                         },
                     },
                 )
@@ -4408,6 +4413,24 @@ class ContainerIntegration(unittest.TestCase):
                 ):
                     self.assertEqual(desk.main(["reload", "webapp/oc-live"]), 0)
                 self.assertEqual(oc_reloads, [True])
+
+                # Pi `find_conversation`: filters by header `timestamp >= started - 5` (never grabs an
+                # older session even if its file mtime is newer) and ignores claimed IDs.
+                pi_find_dir = root / ".pi_find" / "--webapp--"
+                pi_find_dir.mkdir(parents=True)
+                (pi_find_dir / "old.jsonl").write_text(
+                    json.dumps({"type": "session", "id": "pi-old", "cwd": str(proj), "timestamp": "2020-01-01T00:00:00Z"})
+                    + "\n"
+                )
+                (pi_find_dir / "new.jsonl").write_text(
+                    json.dumps({"type": "session", "id": "pi-new", "cwd": str(proj), "timestamp": "2026-12-07T10:00:00Z"})
+                    + "\n"
+                )
+                pi_seg = desk.segment("pi", None)
+                pi_seg["started"] = desk.epoch("2026-12-07T09:59:58Z")
+                pi_entry = {"id": "webapp/pi", "dir": str(proj), "history": [pi_seg]}
+                with mock.patch.dict(os.environ, {"PI_CODING_AGENT_SESSION_DIR": str(root / ".pi_find")}):
+                    self.assertEqual(desk.find_conversation(pi_entry, {"webapp/pi": pi_entry}), "pi-new")
 
                 # `needs_you_on_screen` across Gemini, OpenCode, Codex, and Pi
                 self.assertEqual(
