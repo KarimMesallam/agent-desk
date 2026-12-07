@@ -8,11 +8,22 @@ use crossbeam_channel::{Sender, bounded};
 
 const SAMPLE_RATE: u32 = 44_100;
 const DEBOUNCE: Duration = Duration::from_millis(1500);
-// Pad short chimes with silent lead-in and tail so suspended audio sinks (especially WSLg's
-// `module-rdp-sink`, which wakes from SUSPENDED over RDP on first packet) stabilize their clock
-// and buffer before sample 1 of the tone plays and drain cleanly without clipping the tail.
-const LEAD_IN_SECS: f64 = 0.28;
-const TAIL_SECS: f64 = 0.28;
+// On WSL, playback routes directly to native Windows `Media.SoundPlayer` (bypassing WSLg's
+// choppy `module-rdp-sink` RDP audio bridge), so only a tiny 30ms lead-in/tail is needed.
+// On native Linux PulseAudio/PipeWire, pad slightly more so waking sinks don't clip sample 1.
+const WSL_LEAD_IN_SECS: f64 = 0.03;
+const WSL_TAIL_SECS: f64 = 0.06;
+const LINUX_LEAD_IN_SECS: f64 = 0.14;
+const LINUX_TAIL_SECS: f64 = 0.20;
+
+#[derive(Debug, Clone)]
+struct PreparedWavs {
+    done: PathBuf,
+    wait: PathBuf,
+    /// When running on WSL2 with Windows interop available, the matching native Windows
+    /// (`C:\...\Temp\agent-desk-sonar-*.wav`) paths for glitch-free `Media.SoundPlayer` playback.
+    win_paths: Option<(String, String)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BellKind {
@@ -66,19 +77,27 @@ impl SoundPlayer {
                         };
                     }
                     SoundMsg::Play { kind, force } => {
-                        let Some((ref done_path, ref wait_path)) = paths else {
+                        let Some(ref prepared) = paths else {
                             continue;
                         };
                         let now = Instant::now();
-                        let (path, last) = match kind {
-                            BellKind::Done => (done_path, &mut last_done),
-                            BellKind::Waiting => (wait_path, &mut last_wait),
+                        let (path, win_path, last) = match kind {
+                            BellKind::Done => (
+                                &prepared.done,
+                                prepared.win_paths.as_ref().map(|(d, _)| d.as_str()),
+                                &mut last_done,
+                            ),
+                            BellKind::Waiting => (
+                                &prepared.wait,
+                                prepared.win_paths.as_ref().map(|(_, w)| w.as_str()),
+                                &mut last_wait,
+                            ),
                         };
                         if !force && last.is_some_and(|t| now.duration_since(t) < DEBOUNCE) {
                             continue;
                         }
                         *last = Some(now);
-                        play_wav(path);
+                        play_wav(path, win_path);
                     }
                 }
             }
@@ -113,28 +132,134 @@ fn write_wav_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-fn prepare_wav_files(volume: f64) -> Option<(PathBuf, PathBuf)> {
+#[cfg(target_os = "linux")]
+fn is_wsl() -> bool {
+    if std::env::var_os("WSL_INTEROP").is_some() || std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        return true;
+    }
+    std::fs::read_to_string("/proc/version")
+        .map(|s| s.to_ascii_lowercase().contains("microsoft"))
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_wsl() -> bool {
+    false
+}
+
+/// Resolve Windows `%TEMP%` as `(linux_path, windows_path)` when running under WSL2 with interop.
+#[cfg(target_os = "linux")]
+fn resolve_wsl_windows_temp() -> Option<(PathBuf, String)> {
+    if !is_wsl() {
+        return None;
+    }
+    let out = Command::new("cmd.exe")
+        .args(["/C", "echo", "%TEMP%"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let win_temp = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if win_temp.is_empty() || win_temp.contains("%TEMP%") {
+        return None;
+    }
+    let lin = Command::new("wslpath")
+        .args(["-u", &win_temp])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !lin.status.success() {
+        return None;
+    }
+    let linux_dir = PathBuf::from(String::from_utf8_lossy(&lin.stdout).trim());
+    if !linux_dir.is_dir() {
+        return None;
+    }
+    Some((linux_dir, win_temp))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_wsl_windows_temp() -> Option<(PathBuf, String)> {
+    None
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn prepare_wav_files(volume: f64) -> Option<PreparedWavs> {
+    let vol_tag = (volume * 100.0).round() as u32;
+    let done_name = format!("agent-desk-sonar-done-v{vol_tag}.wav");
+    let wait_name = format!("agent-desk-sonar-waiting-v{vol_tag}.wav");
+
+    if let Some((win_linux_dir, win_temp)) = resolve_wsl_windows_temp() {
+        let done = win_linux_dir.join(&done_name);
+        let wait = win_linux_dir.join(&wait_name);
+        let done_bytes = synthesize_wav_padded(BellKind::Done, volume, WSL_LEAD_IN_SECS, WSL_TAIL_SECS);
+        let wait_bytes = synthesize_wav_padded(BellKind::Waiting, volume, WSL_LEAD_IN_SECS, WSL_TAIL_SECS);
+        if write_wav_atomic(&done, &done_bytes).is_ok()
+            && write_wav_atomic(&wait, &wait_bytes).is_ok()
+        {
+            let sep = if win_temp.ends_with('\\') { "" } else { "\\" };
+            let win_done = format!("{win_temp}{sep}{done_name}");
+            let win_wait = format!("{win_temp}{sep}{wait_name}");
+            return Some(PreparedWavs {
+                done,
+                wait,
+                win_paths: Some((win_done, win_wait)),
+            });
+        }
+    }
+
     let dir = std::env::var("XDG_RUNTIME_DIR")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
-    let vol_tag = (volume * 100.0).round() as u32;
-    let done = dir.join(format!("agent-desk-sonar-done-v{vol_tag}.wav"));
-    let wait = dir.join(format!("agent-desk-sonar-waiting-v{vol_tag}.wav"));
+    let done = dir.join(&done_name);
+    let wait = dir.join(&wait_name);
     write_wav_atomic(&done, &synthesize_wav(BellKind::Done, volume)).ok()?;
     write_wav_atomic(&wait, &synthesize_wav(BellKind::Waiting, volume)).ok()?;
-    Some((done, wait))
+    Some(PreparedWavs {
+        done,
+        wait,
+        win_paths: None,
+    })
 }
 
-fn play_wav(path: &Path) {
+fn play_wav(path: &Path, win_path: Option<&str>) {
+    // On WSL2, play directly through Windows native `Media.SoundPlayer` (WASAPI/WinMM) so audio
+    // completely bypasses WSLg's choppy `module-rdp-sink` RDP bridge.
+    if let Some(wp) = win_path {
+        let cmd = format!("(New-Object Media.SoundPlayer {}).PlaySync()", ps_single_quote(wp));
+        let ok = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &cmd,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return;
+        }
+    }
+
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("afplay", &[])];
     #[cfg(not(target_os = "macos"))]
     let candidates: &[(&str, &[&str])] = &[
-        // Use a generous buffer (250ms) so virtual/RDP sinks (WSLg `module-rdp-sink`) never
-        // underrun or jitter mid-chime; fall back to default paplay/pw-play/aplay if unsupported.
         ("paplay", &["--latency-msec=250"]),
         ("paplay", &[]),
         ("pw-play", &[]),
@@ -158,20 +283,24 @@ fn play_wav(path: &Path) {
 
 /// Synthesize a gentle, click-free 16-bit stereo 44.1 kHz WAV for the Cockpit Sonar cues.
 pub fn synthesize_wav(kind: BellKind, volume: f64) -> Vec<u8> {
+    synthesize_wav_padded(kind, volume, LINUX_LEAD_IN_SECS, LINUX_TAIL_SECS)
+}
+
+fn synthesize_wav_padded(kind: BellKind, volume: f64, lead_in: f64, tail: f64) -> Vec<u8> {
     let vol = volume.clamp(0.0, 2.0);
     let samples = match kind {
         BellKind::Done => {
-            let total = LEAD_IN_SECS + 0.34 + TAIL_SECS;
+            let total = lead_in + 0.34 + tail;
             let mut buf = vec![0.0f64; (total * SAMPLE_RATE as f64) as usize];
-            add_sonar_note(&mut buf, LEAD_IN_SECS + 0.00, 659.25, 0.14, 0.17 * vol, 14.0);
-            add_sonar_note(&mut buf, LEAD_IN_SECS + 0.08, 987.77, 0.22, 0.16 * vol, 11.0);
+            add_sonar_note(&mut buf, lead_in + 0.00, 659.25, 0.14, 0.17 * vol, 14.0);
+            add_sonar_note(&mut buf, lead_in + 0.08, 987.77, 0.22, 0.16 * vol, 11.0);
             buf
         }
         BellKind::Waiting => {
-            let total = LEAD_IN_SECS + 0.42 + TAIL_SECS;
+            let total = lead_in + 0.42 + tail;
             let mut buf = vec![0.0f64; (total * SAMPLE_RATE as f64) as usize];
-            add_sonar_note(&mut buf, LEAD_IN_SECS + 0.00, 783.99, 0.14, 0.17 * vol, 16.0);
-            add_sonar_note(&mut buf, LEAD_IN_SECS + 0.14, 783.99, 0.20, 0.18 * vol, 12.0);
+            add_sonar_note(&mut buf, lead_in + 0.00, 783.99, 0.14, 0.17 * vol, 16.0);
+            add_sonar_note(&mut buf, lead_in + 0.14, 783.99, 0.20, 0.18 * vol, 12.0);
             buf
         }
     };
@@ -255,7 +384,7 @@ mod tests {
             assert!(max_sample > 1000, "sonar wav should be audible");
             assert!(max_sample < 12_000, "sonar wav should stay gentle/minor at volume 1.0");
             // Verify silent lead-in padding exists so waking sinks don't clip sample 1.
-            let lead_in_bytes = ((LEAD_IN_SECS * SAMPLE_RATE as f64) as usize) * 4;
+            let lead_in_bytes = ((LINUX_LEAD_IN_SECS * SAMPLE_RATE as f64) as usize) * 4;
             assert!(
                 wav[44..44 + lead_in_bytes.saturating_sub(16)]
                     .iter()
@@ -263,6 +392,10 @@ mod tests {
                 "sonar wav should begin with digital silence lead-in"
             );
         }
+        assert_eq!(
+            ps_single_quote(r"C:\Users\O'Brien\Temp\bell.wav"),
+            r"'C:\Users\O''Brien\Temp\bell.wav'"
+        );
         assert_eq!(BellKind::merge(Some(BellKind::Done), Some(BellKind::Waiting)), Some(BellKind::Waiting));
         assert_eq!(BellKind::merge(Some(BellKind::Waiting), Some(BellKind::Done)), Some(BellKind::Waiting));
         assert_eq!(BellKind::merge(None, Some(BellKind::Done)), Some(BellKind::Done));
