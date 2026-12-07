@@ -98,7 +98,7 @@ impl SoundPlayer {
                             continue;
                         }
                         *last = Some(now);
-                        play_wav(path, win_path);
+                        play_bell(kind, cur_vol, path, win_path);
                     }
                 }
             }
@@ -240,6 +240,46 @@ fn prepare_wav_files(volume: f64) -> Option<PreparedWavs> {
         wait,
         win_paths: None,
     })
+}
+
+#[cfg(not(test))]
+fn try_play_via_mobile_bridge(kind: BellKind, volume: f64) -> bool {
+    let bridge = crate::links::mobile_bridge_url();
+    let endpoint = format!("{}/bell", bridge.trim_end_matches('/'));
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_millis(900)))
+            .build(),
+    );
+    let kind_str = match kind {
+        BellKind::Done => "done",
+        BellKind::Waiting => "waiting",
+    };
+    let mut req = agent
+        .post(&endpoint)
+        .header("Content-Type", "application/json");
+    if let Ok(tok) = std::env::var("DESK_BRIDGE_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        req = req.header("X-Desk-Token", tok.trim());
+    }
+    let body = serde_json::json!({ "kind": kind_str, "volume": volume }).to_string();
+    req.send(body.as_bytes()).is_ok()
+}
+
+fn play_bell(kind: BellKind, volume: f64, path: &Path, win_path: Option<&str>) {
+    #[cfg(not(test))]
+    if crate::links::is_ssh_session() {
+        if !try_play_via_mobile_bridge(kind, volume) {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(b"\x07");
+            let _ = out.flush();
+        }
+        return;
+    }
+    let _ = (kind, volume);
+    play_wav(path, win_path);
 }
 
 fn play_wav(path: &Path, win_path: Option<&str>) {

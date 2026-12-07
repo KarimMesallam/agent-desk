@@ -15,10 +15,15 @@ from __future__ import annotations
 import hmac
 import http.server
 import json
+import math
 import mimetypes
 import os
+import shutil
+import struct
 import subprocess
 import sys
+import tempfile
+import wave
 from pathlib import Path
 
 HOST = "127.0.0.1"
@@ -26,6 +31,67 @@ PORT = int(os.environ.get("DESK_BRIDGE_PORT", "19876"))
 TOKEN = os.environ.get("DESK_BRIDGE_TOKEN", "").strip()
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+BELL_SAMPLE_RATE = 44100
+
+
+def _synth_sonar_wav(kind: str, volume: float) -> bytes:
+    """Synthesize Desk's gentle sonar chimes (done: E5->B5 glide, waiting: G5 double blip)."""
+    vol = max(0.05, min(2.0, volume))
+    n_samples = int(BELL_SAMPLE_RATE * 0.55)
+    pcm = bytearray(n_samples * 2)
+    for i in range(n_samples):
+        t = i / BELL_SAMPLE_RATE
+        sample = 0.0
+        if kind == "waiting":
+            # Two soft G5 (784 Hz) blips at 0.03s and 0.21s
+            for start in (0.03, 0.21):
+                dt = t - start
+                if 0.0 <= dt < 0.14:
+                    env = math.sin(math.pi * min(1.0, dt / 0.015)) * math.exp(-dt * 18.0)
+                    sample += 0.26 * env * math.sin(2.0 * math.pi * 784.0 * dt)
+        else:
+            # Subtle rising two-note sonar glide (E5 659 Hz -> B5 988 Hz)
+            for start, freq, dur in ((0.03, 659.25, 0.22), (0.14, 987.77, 0.34)):
+                dt = t - start
+                if 0.0 <= dt < dur:
+                    env = math.sin(math.pi * min(1.0, dt / 0.018)) * math.exp(-dt * 9.0)
+                    sample += 0.22 * env * math.sin(2.0 * math.pi * freq * dt)
+        val = max(-32767, min(32767, int(sample * vol * 32767.0)))
+        struct.pack_into("<h", pcm, i * 2, val)
+    import io
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(BELL_SAMPLE_RATE)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def play_bell_on_android(kind: str, volume: float) -> str:
+    vol_tag = round(max(0.05, min(2.0, volume)) * 100)
+    wav_path = Path(tempfile.gettempdir()) / f"desk-android-bell-{kind}-v{vol_tag}.wav"
+    if not wav_path.is_file():
+        tmp = wav_path.with_suffix(".tmp")
+        tmp.write_bytes(_synth_sonar_wav(kind, volume))
+        tmp.replace(wav_path)
+
+    for cmd, label in (
+        (["play-audio", str(wav_path)], "play-audio"),
+        (["termux-media-player", "play", str(wav_path)], "termux-media-player"),
+        (["mpv", "--no-video", "--really-quiet", str(wav_path)], "mpv"),
+        (["termux-vibrate", "-d", "90"], "termux-vibrate"),
+    ):
+        if shutil.which(cmd[0]):
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return label
+    return "none"
 
 
 def screenshot_dirs() -> list[Path]:
@@ -130,7 +196,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if not self._authorized():
             self._send_json(403, {"error": "unauthorized"})
             return
-        if self.path != "/open":
+        if self.path not in ("/open", "/bell"):
             self._send_json(404, {"error": "not found"})
             return
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -149,6 +215,20 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, {"error": "invalid json"})
+            return
+        if self.path == "/bell":
+            kind = str(payload.get("kind", "done")).strip().lower()
+            if kind not in ("done", "waiting"):
+                kind = "done"
+            try:
+                volume = float(payload.get("volume", 1.0))
+            except (TypeError, ValueError):
+                volume = 1.0
+            player = play_bell_on_android(kind, volume)
+            if player == "none":
+                self._send_json(503, {"error": "no audio player (pkg install play-audio)"})
+                return
+            self._send_json(200, {"ok": True, "player": player})
             return
         url = str(payload.get("url", "")).strip()
         if not url.startswith(("http://", "https://")) or any(
