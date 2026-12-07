@@ -605,7 +605,7 @@ fn apply_action_outcome(
     if let Some(text) = outcome.paste_into_focused {
         let target_pty = if let Some(ref stream_id) = outcome.paste_target_stream {
             if outcome.paste_target_shell {
-                pty_pool.get_existing(&format!("shell:{stream_id}"))
+                pty_pool.get_existing_shell(stream_id)
             } else {
                 state
                     .fleet

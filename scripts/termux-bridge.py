@@ -46,36 +46,49 @@ def voice_start(max_seconds: int) -> tuple[int, dict]:
     limit = max(10, min(300, max_seconds))
     with _VOICE_LOCK:
         if _VOICE_PATH is not None:
-            subprocess.run(
-                ["termux-microphone-record", "-q"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    ["termux-microphone-record", "-q"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                pass
             _VOICE_PATH.unlink(missing_ok=True)
             _VOICE_PATH = None
         out = Path(tempfile.gettempdir()) / f"desk-voice-{int(time.time() * 1000)}.m4a"
-        res = subprocess.run(
-            [
-                "termux-microphone-record",
-                "-f",
-                str(out),
-                "-e",
-                "aac",
-                "-r",
-                "16000",
-                "-c",
-                "1",
-                "-l",
-                str(limit),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                [
+                    "termux-microphone-record",
+                    "-f",
+                    str(out),
+                    "-e",
+                    "aac",
+                    "-r",
+                    "16000",
+                    "-c",
+                    "1",
+                    "-l",
+                    str(limit),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                503,
+                {
+                    "error": "Termux:API app did not respond — install Termux:API (F-Droid/GitHub) and grant Microphone permission"
+                },
+            )
         if res.returncode != 0:
             err = (res.stderr or "").strip() or "termux-microphone-record failed"
             return 500, {"error": err}
@@ -108,13 +121,17 @@ def voice_stop() -> tuple[int, bytes, str]:
     if path is None:
         return 404, b'{"error":"no active recording"}', "application/json"
     if shutil.which("termux-microphone-record"):
-        subprocess.run(
-            ["termux-microphone-record", "-q"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["termux-microphone-record", "-q"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return 503, b'{"error":"Termux:API app timed out stopping mic"}', "application/json"
     # Wait briefly for Android MediaRecorder to flush the final m4a header/moov atom.
     last_size = -1
     for _ in range(20):
