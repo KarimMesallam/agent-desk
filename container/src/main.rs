@@ -1516,7 +1516,15 @@ fn request_reload_stream(state: &mut AppState, workers: &Workers) {
         state.toast = Some(Toast::error("Reload works on Desk streams only"));
         return;
     }
-    if s.normalized_label() == "Working" {
+    if !s.is_open_live() {
+        state.toast = Some(Toast::info("Stream is not running — press r to restore"));
+        return;
+    }
+    if state.restoring_streams.contains(&s.id) {
+        state.toast = Some(Toast::info(format!("Already reloading {}…", s.id)));
+        return;
+    }
+    if matches!(s.normalized_label(), "Working" | "Needs you") {
         state.modal = Some(ModalState::ConfirmReload {
             stream_id: s.id,
             agent: s.agent,
@@ -1524,6 +1532,7 @@ fn request_reload_stream(state: &mut AppState, workers: &Workers) {
         return;
     }
     let id = s.id;
+    state.restoring_streams.insert(id.clone());
     state.toast = Some(Toast::info(format!("Reloading {id}…")));
     let _ = workers.action_tx.send(ActionCmd::ReloadStream {
         id,
@@ -2654,11 +2663,13 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => return,
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                 let id = stream_id.clone();
-                state.toast = Some(Toast::info(format!("Reloading {id}…")));
-                let _ = workers.action_tx.send(ActionCmd::ReloadStream {
-                    id,
-                    force: true,
-                });
+                if state.restoring_streams.insert(id.clone()) {
+                    state.toast = Some(Toast::info(format!("Reloading {id}…")));
+                    let _ = workers.action_tx.send(ActionCmd::ReloadStream {
+                        id,
+                        force: true,
+                    });
+                }
                 return;
             }
             _ => {}

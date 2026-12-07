@@ -319,11 +319,17 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                         msg
                     },
                     detach_agent_only: Some(id.clone()),
-                    open_stream: Some((id, OpenTarget::Focus)),
+                    open_stream: Some((id.clone(), OpenTarget::Focus)),
                     only_focus_if_still_active: true,
+                    finished_restores: vec![id],
                     ..Default::default()
                 },
-                Err(e) => err_outcome(e),
+                Err(e) => ActionOutcome {
+                    ok: false,
+                    message: e,
+                    finished_restores: vec![id],
+                    ..Default::default()
+                },
             }
         }
         ActionCmd::RemoveStream { id, park } => {

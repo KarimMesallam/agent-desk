@@ -236,12 +236,49 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
                 break;
             }
         }
-        let Some(pcol) = prompt_col else {
-            continue;
+        let cursor_row = grid.cursor.point.line.0;
+        let cursor_line_in_box = if cursor_row >= (top + 1) as i32 && cursor_row < bot as i32 {
+            Some((cursor_row as usize) - (top + 1))
+        } else {
+            None
+        };
+        let has_pi_footer = ((bot + 1)..screen_lines.min(bot + 5)).any(|r_idx| {
+            let row = &grid[Line(r_idx as i32)];
+            let mut s = String::new();
+            for c in 0..cols.min(60) {
+                let ch = row[Column(c)].c;
+                if ch != '\0' {
+                    s.push(ch);
+                }
+            }
+            if let Some(pos) = s.find("%/") {
+                let before = s[..pos].trim_end();
+                let after = &s[pos + 2..];
+                let has_digit_before = before
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| ch.is_ascii_digit());
+                let after_tok = after.split_whitespace().next().unwrap_or("");
+                let has_window_after = after_tok
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit())
+                    && after_tok.ends_with(['k', 'K', 'm', 'M']);
+                has_digit_before && has_window_after
+            } else {
+                false
+            }
+        });
+        // Accept markerless ruled prompt boxes (Pi) only when the live cursor is inside the box
+        // or Pi's `NN.N%/262k` status footer sits directly beneath it.
+        let first_inner_start = match prompt_col {
+            Some(pcol) => pcol + 1,
+            None if cursor_line_in_box.is_some() || has_pi_footer => 0,
+            None => continue,
         };
 
-        // Guard against Claude Code numbered choice menus (`❯ 1. Yes` / `  2. No`).
-        if looks_like_numbered_choice(first_row, pcol + 1, cols)
+        // Guard against numbered choice menus (`❯ 1. Yes` / `  2. No`).
+        if looks_like_numbered_choice(first_row, first_inner_start, cols)
             && top + 2 < bot
             && looks_like_numbered_choice(&grid[Line((top + 2) as i32)], 0, cols)
         {
@@ -253,7 +290,11 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for row_idx in (top + 1)..bot {
             let r = &grid[Line(row_idx as i32)];
-            let start_c = if row_idx == top + 1 { pcol + 1 } else { 0 };
+            let start_c = if row_idx == top + 1 {
+                first_inner_start
+            } else {
+                0
+            };
             for c in start_c..cols {
                 let cell = &r[Column(c)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
@@ -272,12 +313,6 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
                 }
             }
         }
-        let cursor_row = grid.cursor.point.line.0;
-        let cursor_line_in_box = if cursor_row >= (top + 1) as i32 && cursor_row < bot as i32 {
-            Some((cursor_row as usize) - (top + 1))
-        } else {
-            None
-        };
         return Some(PromptBoxState {
             has_draft,
             inner_lines: bot - top - 1,
@@ -558,5 +593,18 @@ mod tests {
         let draft_gem = format!("\x1b[6;1H{rtop}\r\n│ > inspect the router                   │\r\n{rbot}");
         p.advance(&mut t10, draft_gem.as_bytes());
         assert_eq!(detect_prompt_draft(&t10), Some(true));
+
+        // 9) Pi markerless ruled prompt box (no `❯`/`>` prefix, cursor inside or `NN.N%/262k` footer)
+        let mut t11 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
+        let empty_pi = format!("\x1b[6;1H{rule}\r\n\r\n{rule}\r\n~\r\n0.0%/262k (auto)\x1b[7;1H");
+        p.advance(&mut t11, empty_pi.as_bytes());
+        assert_eq!(detect_prompt_draft(&t11), Some(false));
+
+        let mut t12 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
+        let draft_pi = format!("\x1b[6;1H{rule}\r\nhello pi\r\n{rule}\r\n~\r\n0.0%/262k (auto)\x1b[7;9H");
+        p.advance(&mut t12, draft_pi.as_bytes());
+        let pi_st = inspect_prompt_box(&t12).expect("pi box detected");
+        assert!(pi_st.has_draft);
+        assert_eq!(pi_st.cursor_line_in_box, Some(0));
     }
 }

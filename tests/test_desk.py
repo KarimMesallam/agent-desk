@@ -4298,8 +4298,9 @@ class ContainerIntegration(unittest.TestCase):
                     self.assertEqual(desk.main(["restore", "webapp/gem"]), 0)
                 self.assertEqual(gem_restores[-1], ("webapp/gem", True))
 
-                # `desk reload`: refuses Working stream without --force, succeeds with --force,
-                # and reloads an idle Pi stream in-place with resume=True.
+                # `desk reload`: refuses stopped streams, refuses real `state_of` `"busy"` /
+                # `"needs you: ..."` without --force, succeeds with --force, and reloads an idle
+                # Pi stream in-place with resume=True.
                 desk.write_json(
                     state / "streams.json",
                     {
@@ -4316,18 +4317,28 @@ class ContainerIntegration(unittest.TestCase):
                 live_sessions = {desk.tmux_name("webapp/pi"): {"command": "pi", "pane": "%77"}}
                 reloaded: list[tuple[str, bool]] = []
                 stopped: list[str] = []
+                # Stopped/not running -> refused
                 with (
-                    mock.patch.object(desk, "open_sessions", return_value=dict(live_sessions)),
-                    mock.patch.object(desk, "claude_agents", return_value={}),
-                    mock.patch.object(desk, "state_of", return_value=("Working", "running")),
+                    mock.patch.object(desk, "open_sessions", return_value={}),
                     contextlib.redirect_stderr(io.StringIO()),
                 ):
                     self.assertEqual(desk.main(["reload", "webapp/pi"]), 1)
 
+                # Real `state_of` raw status strings ("busy", "needs you: ...") -> refused without --force
+                for busy_state in ("busy", "needs you: permission"):
+                    with (
+                        mock.patch.object(desk, "open_sessions", return_value=dict(live_sessions)),
+                        mock.patch.object(desk, "claude_agents", return_value={}),
+                        mock.patch.object(desk, "state_of", return_value=(busy_state, "running")),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        self.assertEqual(desk.main(["reload", "webapp/pi"]), 1)
+
+                # With --force -> stops old session and restarts with resume=True
                 with (
                     mock.patch.object(desk, "open_sessions", return_value=dict(live_sessions)),
                     mock.patch.object(desk, "claude_agents", return_value={}),
-                    mock.patch.object(desk, "state_of", return_value=("Working", "running")),
+                    mock.patch.object(desk, "state_of", return_value=("busy", "running")),
                     mock.patch.object(desk, "remember_conversation", return_value=None),
                     mock.patch.object(desk, "stop_agent", side_effect=lambda e: stopped.append(e["id"])),
                     mock.patch.object(

@@ -4043,28 +4043,30 @@ def _should_resume_entry(
 
 
 def cmd_reload(args: argparse.Namespace) -> None:
-    """Restart a stream's harness in place on its saved conversation (e.g. after updating skills/settings/Node)."""
+    """Restart a running stream's harness in place on its saved conversation (e.g. after updating skills/settings/Node)."""
     registry = read_json(registry_file())
     entry = lookup(registry, args.stream)
     sessions = open_sessions()
     harnesses = configured_harnesses()
     harness = harness_of(entry)
 
-    # Guard against interrupting a mid-turn agent unless --force is passed.
     name = session_name(entry, sessions)
-    if name in sessions and not args.force:
+    if name not in sessions:
+        raise Refused(
+            f"{entry['id']} is not running; use 'desk restore {entry['id']}' to open it"
+        )
+
+    # Guard against interrupting a busy or waiting agent unless --force is passed.
+    if not args.force:
         state_label, _ = state_of(entry, sessions, claude_agents())
-        if state_label == "Working":
+        if state_label == "busy" or state_label.startswith("needs you"):
             raise Refused(
-                f"{entry['id']} is currently working; pass --force to reload anyway"
+                f"{entry['id']} is currently {state_label}; pass --force to reload anyway"
             )
 
-    # Capture conversation ID before stopping so Codex/Agy/Claude/Gemini resume cleanly.
-    conversation = remember_conversation(registry, entry)
-    if name in sessions:
-        stop_agent(entry)
-        sessions.pop(name, None)
-
+    # Pre-flight checks BEFORE stopping the live agent so a refusal never leaves the stream dead.
+    if not os.path.isdir(entry["dir"]):
+        raise Refused(f"{entry['id']} folder no longer exists: {entry['dir']}")
     if harness in gpu_slot_harnesses():
         holder = local_slot_holder(registry, sessions)
         if holder and holder != entry["id"]:
@@ -4073,8 +4075,16 @@ def cmd_reload(args: argparse.Namespace) -> None:
                 f"desk park {holder} first"
             )
 
+    # Capture conversation ID before stopping so Codex/Agy/Claude/Gemini resume cleanly.
+    conversation = remember_conversation(registry, entry)
+    stop_agent(entry)
+    sessions.pop(name, None)
+
     resume = _should_resume_entry(registry, entry, harnesses, conversation)
-    start(entry, resume=resume)
+    try:
+        start(entry, resume=resume)
+    except Refused as why:
+        raise Refused(f"stopped {entry['id']} but failed to restart: {why}") from why
     entry["parked"] = False
     current(entry).pop("reading", None)
     sid = entry["id"]
