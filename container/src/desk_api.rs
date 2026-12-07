@@ -243,11 +243,13 @@ fn read_local_snapshot_with_screens(
                 let is_claude_like = agent == "claude" || crate::config::harness_is_claude_like(agent);
                 let is_opencode_like = crate::config::harness_is_opencode_like(agent);
                 let is_gemini_like = crate::config::harness_is_gemini_like(agent);
+                let is_pi_like = crate::config::harness_is_pi_like(agent);
                 let has_custom_busy = crate::config::harness_busy_pattern(agent).is_some();
-                if !matches!(agent, "agy" | "codex" | "pi")
+                if !matches!(agent, "agy" | "codex")
                     && !is_claude_like
                     && !is_opencode_like
                     && !is_gemini_like
+                    && !is_pi_like
                     && !has_custom_busy
                 {
                     return None;
@@ -335,6 +337,11 @@ fn read_local_snapshot_with_screens(
                         "finished" | "idle" => "idle".to_string(),
                         other => other.to_string(),
                     }
+                } else if let Some(screen) = screen_captures.get(&entry.id)
+                    && crate::config::harness_is_pi_like(&agent)
+                    && pi_screen_needs_you(screen)
+                {
+                    "needs you: prompt".to_string()
                 } else if let Some(screen) = screen_captures.get(&entry.id)
                     && screen_looks_busy(&agent, screen)
                 {
@@ -482,8 +489,44 @@ fn pi_screen_looks_busy(screen: &str) -> bool {
         .collect();
     tail.into_iter().any(|line| {
         let lower = line.to_ascii_lowercase();
-        (lower.contains("working... (") && lower.contains("to interrupt)"))
+        if (lower.contains("working... (") && lower.contains("to interrupt)"))
             || (lower.contains("running... (") && lower.contains("to cancel)"))
+            || (lower.contains("retrying (") && lower.contains("to cancel)"))
+            || lower.contains("compacting context...")
+            || lower.contains("auto-compacting...")
+            || lower.contains("summarizing branch...")
+        {
+            return true;
+        }
+        // Pi 1.8+ embeds the active spinner directly into the prompt's top rule:
+        // `── ⠦ Working ──────────` (braille spinner U+2800..U+28FF + space + status word).
+        if let Some(rest) = line.trim_start().strip_prefix("── ") {
+            let mut chars = rest.chars();
+            if let (Some(spinner), Some(' ')) = (chars.next(), chars.next())
+                && ('\u{2800}'..='\u{28FF}').contains(&spinner)
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn pi_screen_needs_you(screen: &str) -> bool {
+    let tail: Vec<&str> = screen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(10)
+        .collect();
+    tail.into_iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        line.contains("↑↓")
+            && lower.contains("navigate")
+            && (lower.contains("enter")
+                || lower.contains("confirm")
+                || lower.contains("save")
+                || lower.contains("select"))
     })
 }
 
@@ -523,7 +566,7 @@ fn screen_looks_busy(agent: &str, screen: &str) -> bool {
     }
     match agent {
         "codex" => screen.contains("esc to interrupt"),
-        "pi" => pi_screen_looks_busy(screen),
+        a if crate::config::harness_is_pi_like(a) => pi_screen_looks_busy(screen),
         a if crate::config::harness_is_gemini_like(a) => gemini_screen_looks_busy(screen),
         a if crate::config::harness_is_opencode_like(a) => opencode_screen_looks_busy(screen),
         a if a == "claude" || crate::config::harness_is_claude_like(a) => {
@@ -1048,7 +1091,17 @@ mod tests {
         assert!(!screen_looks_busy("gemini", "╭──────╮\n│ >    │\n╰──────╯\n"));
         assert!(screen_looks_busy("pi", "⠋ Working... (esc to interrupt)\n────────\n"));
         assert!(screen_looks_busy("pi", "⠙ Running... (esc to cancel)\n────────\n"));
-        assert!(!screen_looks_busy("pi", "24%/200k (auto)  sonnet\n"));
+        assert!(screen_looks_busy(
+            "pi",
+            "── ⠦ Working ────────────────────────────────────\n\n─────────────────────────────────────────────────\n~\n39.6%/262k (auto)\n"
+        ));
+        assert!(screen_looks_busy("pi", "Retrying (1/3) in 4s... (escape to cancel)\n"));
+        assert!(!screen_looks_busy(
+            "pi",
+            "─────────────────────────────────────────────────\n\n─────────────────────────────────────────────────\n~\n39.6%/262k (auto)\n"
+        ));
+        assert!(pi_screen_needs_you("Project trust\n  ↑↓ navigate  enter save  esc cancel\n"));
+        assert!(!pi_screen_needs_you("39.6%/262k (auto)\n"));
 
         let mut custom_cfg = crate::config::UserConfig::default();
         custom_cfg.harnesses.insert(

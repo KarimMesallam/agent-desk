@@ -208,6 +208,14 @@ def gemini_like_harnesses() -> dict[str, str]:
     }
 
 
+def pi_like_harnesses() -> dict[str, str]:
+    return {
+        name: str(spec.get("binary") or name)
+        for name, spec in configured_harnesses().items()
+        if spec.get("pi_like") or name == "pi"
+    }
+
+
 def custom_busy_pattern(
     harness: str, harnesses: dict[str, dict] | None = None
 ) -> str | None:
@@ -224,6 +232,7 @@ def screen_probed_harness(
     return (
         harness in BUSY_ON_SCREEN
         or harness == "pi"
+        or bool(spec.get("pi_like"))
         or bool(spec.get("opencode_like"))
         or bool(spec.get("gemini_like"))
         or custom_busy_pattern(harness, specs) is not None
@@ -569,7 +578,7 @@ def agent_command(
         if worktree and not resume:
             command += ["--worktree", worktree]
         first = ["-i", prompt] if prompt else []
-    elif agent == "pi":
+    elif agent in pi_like_harnesses():
         command = [binary, "--continue"] if resume else [binary]
     else:
         command = [binary]
@@ -994,13 +1003,37 @@ def _opencode_desk_cli_config(existing: str | None = None) -> str:
 
 
 def _pi_busy_on_screen(screen: str) -> bool:
-    """True when Pi's interactive loader (`Working... (esc to interrupt)` or `Running... (esc to cancel)`) is visible."""
+    """True when Pi's interactive loader is visible (both Pi 1.8+ top-border spinner
+    `── ⠦ Working ────` / Retrying / Compacting and Pi 0.7x `Working... (esc to interrupt)`)."""
     tail = [line for line in screen.splitlines() if line.strip()][-10:]
     for line in tail:
         lower = line.lower()
         if (
             ("working... (" in lower and "to interrupt)" in lower)
             or ("running... (" in lower and "to cancel)" in lower)
+            or ("retrying (" in lower and "to cancel)" in lower)
+            or "compacting context..." in lower
+            or "auto-compacting..." in lower
+            or "summarizing branch..." in lower
+        ):
+            return True
+        # Pi 1.8+ embeds the active spinner directly into the prompt's top rule:
+        # `── ⠦ Working ──────────` (braille spinner U+2800..U+28FF + space + status word).
+        stripped = line.lstrip()
+        if stripped.startswith("── ") and len(stripped) >= 6:
+            rest = stripped[3:]
+            if rest and "\u2800" <= rest[0] <= "\u28ff" and rest[1:2] == " ":
+                return True
+    return False
+
+
+def _pi_needs_you_on_screen(screen: str) -> bool:
+    """True when Pi is showing an interactive selector/trust/confirmation dialog."""
+    tail = [line for line in screen.splitlines() if line.strip()][-10:]
+    for line in tail:
+        lower = line.lower()
+        if "↑↓" in line and "navigate" in lower and (
+            "enter" in lower or "confirm" in lower or "save" in lower or "select" in lower
         ):
             return True
     return False
@@ -1030,7 +1063,7 @@ def busy_on_screen(
         return _custom_busy_on_screen(custom_pat, screen)
     if spec.get("opencode_like"):
         return _opencode_busy_on_screen(screen)
-    if harness == "pi":
+    if harness == "pi" or spec.get("pi_like"):
         return _pi_busy_on_screen(screen)
     if spec.get("gemini_like"):
         foot = "\n".join([line for line in screen.splitlines() if line.strip()][-12:])
@@ -1192,6 +1225,8 @@ def state_of(
             screen = tmux(
                 "capture-pane", "-p", "-t", open_sessions[name]["pane"], check=False
             ).stdout
+        if (harness == "pi" or (specs.get(harness) or {}).get("pi_like")) and _pi_needs_you_on_screen(screen):
+            return ("needs you: prompt", attached)
         return (
             "busy" if busy_on_screen(harness, screen, specs) else "idle",
             attached,
@@ -4032,7 +4067,7 @@ def _should_resume_entry(
     )
     can_resume_by_dir = not same_dir_peer and (
         harness in opencode_like_harnesses()
-        or harness == "pi"
+        or harness in pi_like_harnesses()
         or (
             isinstance(custom_resume, list)
             and bool(custom_resume)

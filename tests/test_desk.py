@@ -4141,6 +4141,24 @@ class ContainerIntegration(unittest.TestCase):
                 )
                 self.assertTrue(desk.busy_on_screen("my-agent", "Working... (5s)\n"))
                 self.assertTrue(desk.busy_on_screen("my-agent", "esc to stop\n"))
+                # Pi 1.8+ top-border spinner (`── ⠦ Working ────`) & selector prompt (`needs you`)
+                self.assertTrue(
+                    desk.busy_on_screen(
+                        "pi",
+                        "── ⠦ Working ────────────────────────────────────\n\n─────────────────────────────────────────────────\n~\n39.6%/262k (auto)\n",
+                    )
+                )
+                self.assertFalse(
+                    desk.busy_on_screen(
+                        "pi",
+                        "─────────────────────────────────────────────────\n\n─────────────────────────────────────────────────\n~\n39.6%/262k (auto)\n",
+                    )
+                )
+                self.assertTrue(
+                    desk._pi_needs_you_on_screen(
+                        "Project trust\n  ↑↓ navigate  enter save  esc cancel\n"
+                    )
+                )
 
                 # Two opencode_like streams sharing one directory must NOT pass `--continue` on restore
                 # (prevents stream A from hijacking stream B's conversation).

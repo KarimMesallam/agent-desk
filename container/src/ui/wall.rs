@@ -702,8 +702,8 @@ fn extract_ctx_pct(tail: &[String], agent: Option<&str>) -> Option<u8> {
                 }
             }
         }
-        // Match Pi's status footer (`24%/200k` or `24.3%/200k`), gated on `pi` so prose never matches.
-        if agent == Some("pi") {
+        // Match Pi's status footer (`24%/200k` or `24.3%/200k`), gated on `pi`/`pi_like` so prose never matches.
+        if agent.is_some_and(crate::config::harness_is_pi_like) {
             for tok in t.split_whitespace() {
                 if let Some((pct_part, win)) = tok.split_once("%/") {
                     let win_ok = win

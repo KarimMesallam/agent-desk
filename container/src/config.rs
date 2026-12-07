@@ -151,6 +151,8 @@ pub struct HarnessConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_like: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_like: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switchable: Option<bool>,
     #[serde(
         default,
@@ -227,6 +229,7 @@ impl HarnessConfig {
             && self.claude_like.is_none()
             && self.opencode_like.is_none()
             && self.gemini_like.is_none()
+            && self.pi_like.is_none()
             && self.switchable.is_none()
             && self.prompt_flag.is_none()
             && self.resume_args.is_empty()
@@ -648,6 +651,7 @@ impl UserConfig {
                 (c.claude_like == Some(true)
                     || (c.opencode_like == Some(true) && k.as_str() != "opencode")
                     || c.gemini_like == Some(true)
+                    || c.pi_like == Some(true)
                     || c.switchable == Some(true))
                     && !DEFAULT_SWITCHABLE.contains(&k.as_str())
             })
@@ -726,6 +730,13 @@ impl UserConfig {
             return flag;
         }
         agent == "gemini"
+    }
+
+    pub fn harness_is_pi_like(&self, agent: &str) -> bool {
+        if let Some(flag) = self.harnesses.get(agent).and_then(|c| c.pi_like) {
+            return flag;
+        }
+        agent == "pi"
     }
 
     pub fn harness_prompt_flag(&self, agent: &str) -> Option<String> {
@@ -1030,6 +1041,10 @@ pub fn harness_is_opencode_like(agent: &str) -> bool {
 
 pub fn harness_is_gemini_like(agent: &str) -> bool {
     with_config(|c| c.harness_is_gemini_like(agent))
+}
+
+pub fn harness_is_pi_like(agent: &str) -> bool {
+    with_config(|c| c.harness_is_pi_like(agent))
 }
 
 pub fn harness_prompt_flag(agent: &str) -> Option<String> {
