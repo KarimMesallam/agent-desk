@@ -1374,6 +1374,14 @@ pub struct AppState {
     pub last_prompt_clear_at: Option<(String, Instant)>,
     /// One-shot trigger set by Command Palette `ClearPrompt` and flushed immediately with PTY access.
     pub pending_clear_prompt_trigger: bool,
+    /// One-shot trigger set by `F6` / `Ctrl+Space m` / Palette `ToggleVoice` and flushed in main loop.
+    pub pending_voice_toggle: bool,
+    /// One-shot trigger set by `Esc` while voice recording is active.
+    pub pending_voice_cancel: bool,
+    /// Active voice recording timer `(started_at, max_seconds)` for the top-bar `● REC` pill.
+    pub voice_recording_since: Option<(Instant, u32)>,
+    /// True while Gemini voice transcription is running on a background thread.
+    pub voice_transcribing: bool,
     /// Active agent-requested terminal banners shown above each stream's companion shell.
     pub active_shell_banners: HashMap<String, ShellRequest>,
     /// Optional per-stream cwd override requested via `desk shell --cwd`.
@@ -1478,6 +1486,10 @@ impl AppState {
             pending_bell: None,
             pending_bell_force: false,
             pending_sound_volume: None,
+            pending_voice_toggle: false,
+            pending_voice_cancel: false,
+            voice_recording_since: None,
+            voice_transcribing: false,
             popup_mode,
             popup_client,
             should_quit: false,

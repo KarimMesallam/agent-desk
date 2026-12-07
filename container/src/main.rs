@@ -15,6 +15,7 @@ mod terminal_guard;
 mod theme;
 mod tmux;
 mod ui;
+mod voice;
 mod vt_render;
 mod wall_poller;
 
@@ -170,6 +171,7 @@ fn main() -> io::Result<()> {
 
     let (action_tx, action_rx_worker) = bounded::<ActionCmd>(32);
     let (action_out_tx, action_out_rx) = bounded::<ActionOutcome>(32);
+    let voice_out_tx = action_out_tx.clone();
     spawn_action_worker(action_rx_worker, action_out_tx);
 
     let workers = Workers {
@@ -196,6 +198,7 @@ fn main() -> io::Result<()> {
     let mut last_wall_plan = WallPlan::default();
     let mut last_git_dir = String::new();
     let mut last_active_stream = String::new();
+    let mut active_voice: Option<voice::ActiveRecording> = None;
     let mut dirty = true;
     let mut urgent_redraw = true;
     let mut last_draw = Instant::now() - Duration::from_secs(1);
@@ -222,6 +225,12 @@ fn main() -> io::Result<()> {
                 dir: last_git_dir.clone(),
                 force: false,
             });
+        }
+
+        if state.pending_voice_cancel || state.pending_voice_toggle {
+            flush_voice_triggers(&mut state, &mut active_voice, &voice_out_tx);
+            dirty = true;
+            urgent_redraw = true;
         }
 
         if dirty && (urgent_redraw || last_draw.elapsed() >= FRAME_PACING) {
@@ -378,13 +387,26 @@ fn main() -> io::Result<()> {
                     state.leader_since = None;
                     dirty = true;
                 }
-                if state.has_active_animation() {
+                if let Some(rec) = active_voice.as_ref()
+                    && rec.elapsed_secs() >= rec.max_seconds as u64
+                {
+                    state.pending_voice_toggle = true;
+                    dirty = true;
+                }
+                if state.has_active_animation()
+                    || state.voice_recording_since.is_some()
+                    || state.voice_transcribing
+                {
                     state.spinner_frame = state.spinner_frame.wrapping_add(1);
                     dirty = true;
                 }
             }
             _ => {}
         }
+    }
+
+    if let Some(rec) = active_voice.take() {
+        voice::cancel_recording(rec);
     }
 
     // Save workspace prefs cleanly on exit.
@@ -577,10 +599,32 @@ fn apply_action_outcome(
     {
         state.sync_rail_cursor_to_row(Some(&row));
     }
+    if outcome.voice_done {
+        state.voice_transcribing = false;
+    }
     if let Some(text) = outcome.paste_into_focused {
-        if let Some(pty) = focused_pty(state, pty_pool) {
+        let target_pty = if let Some(ref stream_id) = outcome.paste_target_stream {
+            if outcome.paste_target_shell {
+                pty_pool.get_existing(&format!("shell:{stream_id}"))
+            } else {
+                state
+                    .fleet
+                    .streams
+                    .get(stream_id)
+                    .and_then(|s| s.session_target())
+                    .and_then(|sess| pty_pool.get_existing(&sess))
+            }
+        } else {
+            None
+        }
+        .or_else(|| focused_pty(state, pty_pool));
+
+        if let Some(pty) = target_pty {
             let bytes = input_encode::encode_paste(&text, pty.mode());
             pty.write_bytes(&bytes);
+            if outcome.paste_auto_send {
+                pty.write_bytes(b"\r");
+            }
         } else {
             copy_to_clipboard(text.trim());
         }
@@ -1744,6 +1788,7 @@ fn handle_key(
             KeyCode::Char('t') => toggle_shell(state),
             KeyCode::Char('c') => clear_active_prompt(state, pty_pool, false),
             KeyCode::Char('v') => request_pull_mobile_screenshot(state, workers),
+            KeyCode::Char('m') => state.pending_voice_toggle = true,
             KeyCode::Char('n') => {
                 state.modal = Some(ModalState::NewStream(NewStreamForm::for_state(state, None)));
             }
@@ -1802,6 +1847,20 @@ fn handle_key(
     if key.code == KeyCode::F(5) {
         request_reload_stream(state, workers);
         return;
+    }
+    if key.code == KeyCode::F(6) {
+        state.pending_voice_toggle = true;
+        return;
+    }
+    if state.voice_recording_since.is_some() {
+        if key.code == KeyCode::Esc {
+            state.pending_voice_cancel = true;
+            return;
+        }
+        if key.code == KeyCode::Enter {
+            state.pending_voice_toggle = true;
+            return;
+        }
     }
 
     // 3) Direct Alt+ chords (NEVER intercept Alt+m — belongs to agy!)
@@ -2810,6 +2869,9 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
         PaletteAction::PullMobileScreenshot => {
             request_pull_mobile_screenshot(state, workers);
         }
+        PaletteAction::ToggleVoice => {
+            state.pending_voice_toggle = true;
+        }
         PaletteAction::ToggleSound => {
             state.sound_muted = !state.sound_muted;
             if state.sound_muted {
@@ -3715,6 +3777,113 @@ fn copy_and_toast(state: &mut AppState, text: &str) {
     state.toast = Some(Toast::success(msg));
 }
 
+fn flush_voice_triggers(
+    state: &mut AppState,
+    active_voice: &mut Option<voice::ActiveRecording>,
+    out_tx: &crossbeam_channel::Sender<ActionOutcome>,
+) {
+    if state.pending_voice_cancel {
+        state.pending_voice_cancel = false;
+        state.pending_voice_toggle = false;
+        if let Some(rec) = active_voice.take() {
+            voice::cancel_recording(rec);
+            state.voice_recording_since = None;
+            state.toast = Some(Toast::info("Voice recording cancelled."));
+        }
+        return;
+    }
+    if !state.pending_voice_toggle {
+        return;
+    }
+    state.pending_voice_toggle = false;
+
+    // 1) If already recording, stop & transcribe on a background thread.
+    if let Some(rec) = active_voice.take() {
+        state.voice_recording_since = None;
+        state.voice_transcribing = true;
+        state.toast = Some(Toast::info("Transcribing voice note…"));
+        let cfg = config::voice_config();
+        let target_stream = rec.target_stream_id.clone();
+        let target_shell = rec.target_was_shell;
+        let auto_send = cfg.auto_send;
+        let tx = out_tx.clone();
+        let _ = thread::Builder::new()
+            .name("desk-voice-transcribe".into())
+            .spawn(move || {
+                let outcome = match voice::finish_recording(rec) {
+                    Ok(audio) => match voice::transcribe_audio(&audio, &cfg) {
+                        Ok(text) => {
+                            let preview: String = if text.chars().count() > 48 {
+                                format!("{}…", text.chars().take(47).collect::<String>())
+                            } else {
+                                text.clone()
+                            };
+                            ActionOutcome {
+                                ok: true,
+                                message: format!("Voice: {preview}"),
+                                paste_into_focused: Some(format!("{text} ")),
+                                paste_target_stream: target_stream,
+                                paste_target_shell: target_shell,
+                                paste_auto_send: auto_send,
+                                voice_done: true,
+                                ..Default::default()
+                            }
+                        }
+                        Err(err) => ActionOutcome {
+                            ok: false,
+                            message: err,
+                            voice_done: true,
+                            ..Default::default()
+                        },
+                    },
+                    Err(err) => ActionOutcome {
+                        ok: false,
+                        message: err,
+                        voice_done: true,
+                        ..Default::default()
+                    },
+                };
+                let _ = tx.send(outcome);
+            });
+        return;
+    }
+
+    // 2) Otherwise start a new recording!
+    if state.voice_transcribing {
+        state.toast = Some(Toast::info("Still transcribing previous voice note…"));
+        return;
+    }
+    let cfg = config::voice_config();
+    if !cfg.enabled {
+        state.toast = Some(Toast::info("Voice notes disabled (enable in Alt+, → Voice)."));
+        return;
+    }
+    if cfg.resolved_api_key().is_none() {
+        let env_hint = if cfg.effective_provider() == "gemini" {
+            "$GEMINI_API_KEY"
+        } else {
+            "$OPENROUTER_API_KEY"
+        };
+        state.toast = Some(Toast::error(format!(
+            "Voice API key missing — set {env_hint} or configure in Alt+, → Voice"
+        )));
+        return;
+    }
+    let target_shell = state.focus == FocusTarget::CompanionShell;
+    let target_stream = state.active_stream_id().map(str::to_string);
+    let max_secs = cfg.effective_max_seconds();
+    match voice::start_recording(max_secs, target_stream, target_shell) {
+        Ok(rec) => {
+            state.voice_recording_since = Some((rec.started_at, rec.max_seconds));
+            *active_voice = Some(rec);
+            state.toast = Some(Toast::info("● Recording… F6 / Enter to transcribe · Esc cancel"));
+        }
+        Err(err) => {
+            state.toast = Some(Toast::error(err));
+        }
+    }
+}
+
 fn request_pull_mobile_screenshot(state: &mut AppState, workers: &Workers) {
     let has_target = state.focus == FocusTarget::CompanionShell
         || (state.mode != WorkspaceMode::Wall
@@ -4082,6 +4251,7 @@ fn handle_settings_key(
         KeyCode::Char('2') => f.switch_tab(SettingsTab::Interface),
         KeyCode::Char('3') => f.switch_tab(SettingsTab::Harnesses),
         KeyCode::Char('4') => f.switch_tab(SettingsTab::Projects),
+        KeyCode::Char('5') => f.switch_tab(SettingsTab::Voice),
         KeyCode::Tab | KeyCode::Char(']') => f.switch_tab(f.tab.next()),
         KeyCode::BackTab | KeyCode::Char('[') => f.switch_tab(f.tab.prev()),
         KeyCode::Up if f.tab == SettingsTab::Projects && key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -4451,6 +4621,101 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
                     Ok(())
                 });
             }
+        }
+
+        // Tab 5: Voice Notes (Gemini transcription settings)
+        (SettingsTab::Voice, 0) => {
+            let next = !f.cfg.voice.enabled;
+            let _ = f.apply_cfg_mutation(
+                if next { "Voice notes enabled" } else { "Voice notes disabled" },
+                None,
+                |cfg| {
+                    cfg.voice.enabled = next;
+                    Ok(())
+                },
+            );
+        }
+        (SettingsTab::Voice, 1) => {
+            let cur = f.cfg.voice.effective_provider();
+            let next = if cur == "gemini" { "openrouter" } else { "gemini" };
+            let _ = f.apply_cfg_mutation(&format!("Voice provider → {next}"), None, |cfg| {
+                cfg.voice.provider = if next == config::DEFAULT_VOICE_PROVIDER {
+                    None
+                } else {
+                    Some(next.into())
+                };
+                if let Some(ref m) = cfg.voice.model
+                    && ((next == "gemini" && m.starts_with("google/"))
+                        || (next == "openrouter" && !m.contains('/')))
+                {
+                    cfg.voice.model = None;
+                }
+                Ok(())
+            });
+        }
+        (SettingsTab::Voice, 2) => {
+            let presets: &[&str] = if f.cfg.voice.effective_provider() == "gemini" {
+                &["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+            } else {
+                &[
+                    "google/gemini-2.5-flash-lite",
+                    "google/gemini-2.5-flash",
+                    "google/gemini-2.0-flash-001",
+                ]
+            };
+            let cur = f.cfg.voice.effective_model();
+            let idx = presets.iter().position(|p| *p == cur).unwrap_or(0);
+            let next = ((idx as isize + delta).rem_euclid(presets.len() as isize)) as usize;
+            let chosen = presets[next];
+            let _ = f.apply_cfg_mutation(&format!("Voice model → {chosen}"), None, |cfg| {
+                cfg.voice.model = Some(chosen.into());
+                Ok(())
+            });
+        }
+        (SettingsTab::Voice, 4) => {
+            const LANGS: &[&str] = &["auto", "en", "ar-EG"];
+            let cur = f.cfg.voice.effective_language();
+            let idx = LANGS.iter().position(|l| *l == cur).unwrap_or(0);
+            let next = ((idx as isize + delta).rem_euclid(LANGS.len() as isize)) as usize;
+            let chosen = LANGS[next];
+            let _ = f.apply_cfg_mutation(&format!("Voice language → {chosen}"), None, |cfg| {
+                cfg.voice.language = if chosen == "auto" {
+                    None
+                } else {
+                    Some(chosen.into())
+                };
+                Ok(())
+            });
+        }
+        (SettingsTab::Voice, 6) => {
+            let next = !f.cfg.voice.auto_send;
+            let _ = f.apply_cfg_mutation(
+                if next {
+                    "Voice auto-send: On"
+                } else {
+                    "Voice auto-send: Off (paste for review)"
+                },
+                None,
+                |cfg| {
+                    cfg.voice.auto_send = next;
+                    Ok(())
+                },
+            );
+        }
+        (SettingsTab::Voice, 7) => {
+            const CAPS: &[u32] = &[60, 120, 180, 300];
+            let cur = f.cfg.voice.effective_max_seconds();
+            let idx = CAPS.iter().position(|&c| c == cur).unwrap_or(1);
+            let next = ((idx as isize + delta).rem_euclid(CAPS.len() as isize)) as usize;
+            let chosen = CAPS[next];
+            let _ = f.apply_cfg_mutation(&format!("Voice max duration → {chosen}s"), None, |cfg| {
+                cfg.voice.max_seconds = if chosen == config::DEFAULT_VOICE_MAX_SECS {
+                    None
+                } else {
+                    Some(chosen)
+                };
+                Ok(())
+            });
         }
         _ => {}
     }

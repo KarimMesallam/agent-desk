@@ -28,6 +28,39 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     ));
     cur_x = cur_x.saturating_add(brand.len() as u16);
 
+    // Live Voice Recording / Transcribing pill (always visible, even on narrow mobile screens!)
+    if let Some((started_at, _max_secs)) = state.voice_recording_since {
+        let secs = started_at.elapsed().as_secs();
+        let dot = if (state.spinner_frame / 3).is_multiple_of(2) {
+            "●"
+        } else {
+            "○"
+        };
+        let pill = format!(" {dot} REC {:02}:{:02} ", secs / 60, secs % 60);
+        let pw = pill.chars().count() as u16;
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            pill,
+            Style::default()
+                .fg(theme::GROUND)
+                .bg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
+        ));
+        cur_x = cur_x.saturating_add(1 + pw);
+    } else if state.voice_transcribing {
+        let pill = format!(" {} Transcribing ", theme::spinner(state.spinner_frame));
+        let pw = pill.chars().count() as u16;
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            pill,
+            Style::default()
+                .fg(theme::GROUND)
+                .bg(theme::BLUE)
+                .add_modifier(Modifier::BOLD),
+        ));
+        cur_x = cur_x.saturating_add(1 + pw);
+    }
+
     // Mode pill (clickable to toggle Wall)
     let mode_text = match state.mode {
         WorkspaceMode::Focus => " Focus ",

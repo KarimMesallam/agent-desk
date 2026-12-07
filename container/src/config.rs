@@ -333,6 +333,162 @@ impl FilesConfig {
     }
 }
 
+pub const DEFAULT_VOICE_PROVIDER: &str = "openrouter";
+pub const DEFAULT_VOICE_MODEL_OPENROUTER: &str = "google/gemini-2.5-flash-lite";
+pub const DEFAULT_VOICE_MODEL_GEMINI: &str = "gemini-2.5-flash-lite";
+pub const DEFAULT_VOICE_LANGUAGE: &str = "auto";
+pub const DEFAULT_VOICE_MAX_SECS: u32 = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VoiceConfig {
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_or_true"
+    )]
+    pub enabled: bool,
+    /// `"openrouter"` (default) or `"gemini"` (direct Google Gemini API).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub provider: Option<String>,
+    /// Model ID, e.g. `google/gemini-2.5-flash-lite` or `google/gemini-2.5-flash`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub model: Option<String>,
+    /// Optional API key override (when unset, falls back to `$OPENROUTER_API_KEY` / `$GEMINI_API_KEY`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub api_key: Option<String>,
+    /// Language hint: `"auto"` (Arabic + English code-switching), `"en"`, `"ar-EG"`, or custom.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub language: Option<String>,
+    /// Comma-separated spelling hints (project names, technical terms).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub vocabulary: Option<String>,
+    /// When true, automatically press Enter after pasting the transcript (default: false).
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_bool_or_false"
+    )]
+    pub auto_send: bool,
+    /// Maximum recording duration in seconds (default: 120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<u32>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: None,
+            model: None,
+            api_key: None,
+            language: None,
+            vocabulary: None,
+            auto_send: false,
+            max_seconds: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl VoiceConfig {
+    pub fn is_default(&self) -> bool {
+        self.enabled
+            && self.provider.is_none()
+            && self.model.is_none()
+            && self.api_key.is_none()
+            && self.language.is_none()
+            && self.vocabulary.is_none()
+            && !self.auto_send
+            && self.max_seconds.is_none()
+            && self.extra.is_empty()
+    }
+
+    pub fn effective_provider(&self) -> &'static str {
+        match self
+            .provider
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("gemini") | Some("google") => "gemini",
+            _ => DEFAULT_VOICE_PROVIDER,
+        }
+    }
+
+    pub fn effective_model(&self) -> String {
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return m.to_string();
+        }
+        if self.effective_provider() == "gemini" {
+            DEFAULT_VOICE_MODEL_GEMINI.to_string()
+        } else {
+            DEFAULT_VOICE_MODEL_OPENROUTER.to_string()
+        }
+    }
+
+    pub fn effective_language(&self) -> String {
+        self.language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_VOICE_LANGUAGE)
+            .to_string()
+    }
+
+    pub fn effective_max_seconds(&self) -> u32 {
+        self.max_seconds
+            .unwrap_or(DEFAULT_VOICE_MAX_SECS)
+            .clamp(10, 300)
+    }
+
+    /// Resolve API key + human-readable source label (`"config"`, `"$OPENROUTER_API_KEY"`, etc.).
+    pub fn resolved_api_key(&self) -> Option<(String, &'static str)> {
+        if let Some(k) = self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some((k.to_string(), "config"));
+        }
+        if self.effective_provider() == "gemini" {
+            if let Ok(k) = std::env::var("GEMINI_API_KEY")
+                && !k.trim().is_empty()
+            {
+                return Some((k.trim().to_string(), "$GEMINI_API_KEY"));
+            }
+            if let Ok(k) = std::env::var("GOOGLE_API_KEY")
+                && !k.trim().is_empty()
+            {
+                return Some((k.trim().to_string(), "$GOOGLE_API_KEY"));
+            }
+            None
+        } else if let Ok(k) = std::env::var("OPENROUTER_API_KEY")
+            && !k.trim().is_empty()
+        {
+            Some((k.trim().to_string(), "$OPENROUTER_API_KEY"))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UserConfig {
     #[serde(
@@ -377,6 +533,8 @@ pub struct UserConfig {
     pub sound: SoundConfig,
     #[serde(default, skip_serializing_if = "FilesConfig::is_empty")]
     pub files: FilesConfig,
+    #[serde(default, skip_serializing_if = "VoiceConfig::is_default")]
+    pub voice: VoiceConfig,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1108,6 +1266,10 @@ pub fn browser_override() -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     })
+}
+
+pub fn voice_config() -> VoiceConfig {
+    with_config(|c| c.voice.clone())
 }
 
 pub fn update_check_enabled() -> bool {

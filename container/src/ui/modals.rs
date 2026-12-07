@@ -1381,19 +1381,21 @@ fn render_settings(
     // - Tier 1 (81 chars with 2-space sep): fits when w >= 82
     // - Tier 2 (52 chars with 1-space sep, 55 with 2-space): fits when w >= 54
     // - Tier 3 (23 chars with 1-space sep): fits down to w = 24
-    let tab_labels: [(&str, SettingsTab); 4] = if w >= 82 {
+    let tab_labels: [(&str, SettingsTab); 5] = if w >= 94 {
         [
             (" [1] General ", SettingsTab::General),
             (" [2] Interface & Files ", SettingsTab::Interface),
             (" [3] Harnesses ", SettingsTab::Harnesses),
             (" [4] Projects & Status ", SettingsTab::Projects),
+            (" [5] Voice ", SettingsTab::Voice),
         ]
-    } else if w >= 54 {
+    } else if w >= 62 {
         [
             (" 1:General ", SettingsTab::General),
             (" 2:UI/Files ", SettingsTab::Interface),
             (" 3:Harnesses ", SettingsTab::Harnesses),
             (" 4:Projects ", SettingsTab::Projects),
+            (" 5:Voice ", SettingsTab::Voice),
         ]
     } else {
         [
@@ -1401,6 +1403,7 @@ fn render_settings(
             ("2:UI", SettingsTab::Interface),
             ("3:Hrn", SettingsTab::Harnesses),
             ("4:Prj", SettingsTab::Projects),
+            ("5:Mic", SettingsTab::Voice),
         ]
     };
 
@@ -1757,6 +1760,96 @@ fn render_settings(
                 }
             })
             .collect(),
+        SettingsTab::Voice => {
+            let v = &f.cfg.voice;
+            let prov = v.effective_provider();
+            let prov_label = if prov == "gemini" {
+                "Gemini API (direct)"
+            } else {
+                "OpenRouter"
+            };
+            let key_display = match v.resolved_api_key() {
+                Some((k, "config")) => {
+                    let prefix: String = k.chars().take(6).collect();
+                    format!("{prefix}••• (config)")
+                }
+                Some((_, src)) => format!("active ({src})"),
+                None => "not set".to_string(),
+            };
+            let key_color = if v.resolved_api_key().is_some() {
+                theme::MINT
+            } else {
+                theme::CORAL
+            };
+            let lang = v.effective_language();
+            let lang_label = match lang.as_str() {
+                "auto" => "auto (Arabic + English)".to_string(),
+                other => other.to_string(),
+            };
+            let vocab = v
+                .vocabulary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("(none)");
+            vec![
+                SettingRow {
+                    label: "Voice notes".into(),
+                    value: if v.enabled { "On" } else { "Off" }.into(),
+                    value_color: if v.enabled { theme::MINT } else { theme::MUTED },
+                    hint: "F6 / Ctrl+Space m (desktop & Oppo MIC button)".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Provider".into(),
+                    value: prov_label.into(),
+                    value_color: theme::BLUE,
+                    hint: "OpenRouter (default) or direct Google Gemini API".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Model".into(),
+                    value: v.effective_model(),
+                    value_color: theme::AMBER,
+                    hint: "←→ cycle Flash Lite / Flash · Enter custom model".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "API key".into(),
+                    value: key_display,
+                    value_color: key_color,
+                    hint: "Enter to store in config.json (leave blank to use env var)".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Language hint".into(),
+                    value: lang_label,
+                    value_color: theme::TEXT,
+                    hint: "←→ cycle auto / en / ar-EG · Enter custom".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Vocabulary hints".into(),
+                    value: vocab.to_string(),
+                    value_color: theme::TEXT,
+                    hint: "Comma-separated spelling hints (project/tool names)".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Auto-send".into(),
+                    value: if v.auto_send { "On" } else { "Off" }.into(),
+                    value_color: if v.auto_send { theme::AMBER } else { theme::QUIET },
+                    hint: "Off = paste into prompt for review (recommended)".into(),
+                    swatch: None,
+                },
+                SettingRow {
+                    label: "Max duration".into(),
+                    value: format!("{}s", v.effective_max_seconds()),
+                    value_color: theme::TEXT,
+                    hint: "Auto-stop safety cap (60s / 120s / 180s / 300s)".into(),
+                    swatch: None,
+                },
+            ]
+        }
     };
 
     // Reserve footer lines responsively:
@@ -2065,6 +2158,8 @@ fn render_settings(
             SettingsTab::Harnesses => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · a add · d del",
             SettingsTab::Projects if is_narrow => "←→ color · J/K order · Enter dir · d del",
             SettingsTab::Projects => "←→ color · J/K or Shift+↑↓ reorder · Enter dir · a add · d remove · o cfg",
+            SettingsTab::Voice if is_narrow => "1-5 tab · ↑↓ · ←→ · Enter edit",
+            SettingsTab::Voice => "1-5/Tab: section · ↑↓ move · ←→/Space change · Enter edit · F6 record",
         };
         Line::from(Span::styled(
             format!(" {}", fit_head(&format!("{hint}{scroll_hint}"), w.saturating_sub(2))),

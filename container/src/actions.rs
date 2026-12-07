@@ -134,8 +134,16 @@ pub struct ActionOutcome {
     pub finished_restores: Vec<String>,
     pub usage: Option<UsageState>,
     pub saved_chats: Option<Vec<SavedChat>>,
-    /// Bracketed-paste text into the currently focused PTY (never presses Enter).
+    /// Bracketed-paste text into the currently focused PTY (never presses Enter unless `paste_auto_send`).
     pub paste_into_focused: Option<String>,
+    /// Optional explicit stream ID for `paste_into_focused` (captured when voice recording started).
+    pub paste_target_stream: Option<String>,
+    /// When true, target the stream's companion shell instead of its agent PTY.
+    pub paste_target_shell: bool,
+    /// When true, send Enter (`\r`) after `paste_into_focused` (Voice `auto_send` setting).
+    pub paste_auto_send: bool,
+    /// Clears `state.voice_transcribing` when a background voice transcription finishes.
+    pub voice_done: bool,
 }
 
 pub fn desk_bin() -> String {

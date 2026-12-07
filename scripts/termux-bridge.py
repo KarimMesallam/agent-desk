@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hmac
 import http.server
+import io
 import json
 import math
 import mimetypes
@@ -23,6 +24,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import wave
 from pathlib import Path
 
@@ -32,6 +35,106 @@ TOKEN = os.environ.get("DESK_BRIDGE_TOKEN", "").strip()
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 BELL_SAMPLE_RATE = 44100
+_VOICE_LOCK = threading.Lock()
+_VOICE_PATH: Path | None = None
+
+
+def voice_start(max_seconds: int) -> tuple[int, dict]:
+    global _VOICE_PATH
+    if not shutil.which("termux-microphone-record"):
+        return 503, {"error": "termux-microphone-record not installed (pkg install termux-api)"}
+    limit = max(10, min(300, max_seconds))
+    with _VOICE_LOCK:
+        if _VOICE_PATH is not None:
+            subprocess.run(
+                ["termux-microphone-record", "-q"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            _VOICE_PATH.unlink(missing_ok=True)
+            _VOICE_PATH = None
+        out = Path(tempfile.gettempdir()) / f"desk-voice-{int(time.time() * 1000)}.m4a"
+        res = subprocess.run(
+            [
+                "termux-microphone-record",
+                "-f",
+                str(out),
+                "-e",
+                "aac",
+                "-r",
+                "16000",
+                "-c",
+                "1",
+                "-l",
+                str(limit),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or "").strip() or "termux-microphone-record failed"
+            return 500, {"error": err}
+        _VOICE_PATH = out
+    return 200, {"ok": True}
+
+
+def voice_cancel() -> tuple[int, dict]:
+    global _VOICE_PATH
+    with _VOICE_LOCK:
+        if shutil.which("termux-microphone-record"):
+            subprocess.run(
+                ["termux-microphone-record", "-q"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if _VOICE_PATH is not None:
+            _VOICE_PATH.unlink(missing_ok=True)
+            _VOICE_PATH = None
+    return 200, {"ok": True}
+
+
+def voice_stop() -> tuple[int, bytes, str]:
+    global _VOICE_PATH
+    with _VOICE_LOCK:
+        path = _VOICE_PATH
+        _VOICE_PATH = None
+    if path is None:
+        return 404, b'{"error":"no active recording"}', "application/json"
+    if shutil.which("termux-microphone-record"):
+        subprocess.run(
+            ["termux-microphone-record", "-q"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    # Wait briefly for Android MediaRecorder to flush the final m4a header/moov atom.
+    last_size = -1
+    for _ in range(20):
+        time.sleep(0.08)
+        try:
+            sz = path.stat().st_size
+        except OSError:
+            continue
+        if sz > 0 and sz == last_size:
+            break
+        last_size = sz
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return 500, json.dumps({"error": f"could not read recording: {exc}"}).encode(), "application/json"
+    finally:
+        path.unlink(missing_ok=True)
+    if not data:
+        return 500, b'{"error":"empty recording"}', "application/json"
+    return 200, data, "audio/mp4"
 
 
 def _synth_sonar_wav(kind: str, volume: float) -> bytes:
@@ -58,7 +161,6 @@ def _synth_sonar_wav(kind: str, volume: float) -> bytes:
                     sample += 0.22 * env * math.sin(2.0 * math.pi * freq * dt)
         val = max(-32767, min(32767, int(sample * vol * 32767.0)))
         struct.pack_into("<h", pcm, i * 2, val)
-    import io
 
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -196,7 +298,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if not self._authorized():
             self._send_json(403, {"error": "unauthorized"})
             return
-        if self.path not in ("/open", "/bell"):
+        if self.path not in ("/open", "/bell", "/voice/start", "/voice/stop", "/voice/cancel"):
             self._send_json(404, {"error": "not found"})
             return
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -215,6 +317,29 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, {"error": "invalid json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "json body must be an object"})
+            return
+        if self.path == "/voice/start":
+            try:
+                max_secs = int(payload.get("max_seconds", 120))
+            except (TypeError, ValueError):
+                max_secs = 120
+            code, res = voice_start(max_secs)
+            self._send_json(code, res)
+            return
+        if self.path == "/voice/cancel":
+            code, res = voice_cancel()
+            self._send_json(code, res)
+            return
+        if self.path == "/voice/stop":
+            code, data, mime = voice_stop()
+            self.send_response(code)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         if self.path == "/bell":
             kind = str(payload.get("kind", "done")).strip().lower()

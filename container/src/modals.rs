@@ -837,14 +837,16 @@ pub enum SettingsTab {
     Interface,
     Harnesses,
     Projects,
+    Voice,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 4] = [
+    pub const ALL: [SettingsTab; 5] = [
         SettingsTab::General,
         SettingsTab::Interface,
         SettingsTab::Harnesses,
         SettingsTab::Projects,
+        SettingsTab::Voice,
     ];
 
     pub fn index(self) -> usize {
@@ -853,6 +855,7 @@ impl SettingsTab {
             Self::Interface => 1,
             Self::Harnesses => 2,
             Self::Projects => 3,
+            Self::Voice => 4,
         }
     }
 
@@ -938,6 +941,7 @@ impl SettingsForm {
             SettingsTab::Interface => 8,
             SettingsTab::Harnesses => 10,
             SettingsTab::Projects => self.projects.len().max(1),
+            SettingsTab::Voice => 8,
         }
     }
 
@@ -1021,6 +1025,10 @@ impl SettingsForm {
                 Some(self.selected_harness_cfg().health_url.unwrap_or_default())
             }
             (SettingsTab::Projects, r) => self.projects.get(r).map(|(_, dir)| dir.clone()),
+            (SettingsTab::Voice, 2) => Some(self.cfg.voice.effective_model()),
+            (SettingsTab::Voice, 3) => Some(self.cfg.voice.api_key.clone().unwrap_or_default()),
+            (SettingsTab::Voice, 4) => Some(self.cfg.voice.effective_language()),
+            (SettingsTab::Voice, 5) => Some(self.cfg.voice.vocabulary.clone().unwrap_or_default()),
             _ => None,
         }
     }
@@ -1131,6 +1139,25 @@ impl SettingsForm {
                 )?;
                 self.sync_projects_from_map(&updated, Some(&name));
                 Ok(true)
+            }
+            (SettingsTab::Voice, row @ 2..=5) => {
+                let msg = match row {
+                    2 => "Saved voice model",
+                    3 => "Saved voice API key",
+                    4 => "Saved voice language hint",
+                    _ => "Saved voice vocabulary hints",
+                };
+                self.apply_cfg_mutation(msg, None, |cfg| {
+                    match row {
+                        2 => cfg.voice.model = opt_val,
+                        3 => cfg.voice.api_key = opt_val,
+                        4 => cfg.voice.language = opt_val,
+                        5 => cfg.voice.vocabulary = opt_val,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                Ok(false)
             }
             _ => Ok(false),
         }
@@ -1298,6 +1325,7 @@ pub enum PaletteAction {
     ToggleShell,
     ClearPrompt,
     PullMobileScreenshot,
+    ToggleVoice,
     ToggleSound,
     ToggleZen,
     NextUrgent,
@@ -1365,6 +1393,7 @@ impl PaletteState {
             ("Toggle Companion Shell".into(), "Alt+t · shell in stream folder", PaletteAction::ToggleShell),
             ("Clear prompt safely".into(), "Alt+c / Ctrl+Space c · clear multiline draft without exiting agent", PaletteAction::ClearPrompt),
             ("Pull latest screenshot from phone".into(), "Alt+v / Ctrl+Space v · fetch Android screenshot via Termux bridge", PaletteAction::PullMobileScreenshot),
+            ("Voice note (Gemini transcribe)".into(), "F6 / Ctrl+Space m · record mic & paste transcript into prompt", PaletteAction::ToggleVoice),
             (
                 if state.sound_muted {
                     "Unmute notification bell".into()
