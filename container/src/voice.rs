@@ -598,9 +598,9 @@ pub fn finish_recording(rec: ActiveRecording) -> Result<RecordedAudio, String> {
 pub fn build_transcription_prompt(cfg: &VoiceConfig) -> String {
     let lang = cfg.effective_language();
     let lang_line = match lang.as_str() {
-        "auto" => "Transcribe the speech accurately in its original language(s). If Arabic and English are mixed, keep English words, technical terms, filenames, and code identifiers in Latin script and Arabic in natural Arabic script.",
-        "en" => "Transcribe the English speech accurately, keeping technical terms, filenames, and code identifiers exact.",
-        "ar-EG" | "ar" => "Transcribe the Egyptian Arabic speech accurately. Keep any English words, technical terms, filenames, and code identifiers in Latin script.",
+        "auto" => "Transcribe the audio strictly verbatim in the exact language(s) spoken. Never translate any word in either direction: write every spoken English word, technical term, filename, and code identifier in Latin letters, and every spoken Arabic word in Arabic letters—even when a single Arabic word appears inside an English sentence or an English word appears inside an Arabic sentence.",
+        "en" => "Transcribe the English speech strictly verbatim, keeping technical terms, filenames, and code identifiers exact. Never paraphrase or translate.",
+        "ar-EG" | "ar" => "Transcribe the Egyptian Arabic speech strictly verbatim. Keep the speaker's exact colloquial/Egyptian words as spoken—do NOT convert them into Modern Standard Arabic (MSA) or replace them with synonyms. Keep any spoken English words, technical terms, filenames, and code identifiers in Latin letters without translating them.",
         other => {
             return build_prompt_with_custom_lang(other, cfg.vocabulary.as_deref());
         }
@@ -610,7 +610,7 @@ pub fn build_transcription_prompt(cfg: &VoiceConfig) -> String {
 
 fn build_prompt_with_custom_lang(lang: &str, vocabulary: Option<&str>) -> String {
     let line = format!(
-        "Transcribe the speech accurately (language hint: {lang}). Keep technical terms, filenames, and code identifiers exact."
+        "Transcribe the speech strictly verbatim (language hint: {lang}). Never translate or paraphrase; keep technical terms, filenames, and code identifiers exact."
     );
     finish_prompt(&line, vocabulary)
 }
@@ -619,6 +619,8 @@ fn finish_prompt(lang_line: &str, vocabulary: Option<&str>) -> String {
     let mut prompt = format!(
         "{lang_line}\n\
          Rules:\n\
+         - Strict verbatim transcription: NEVER translate, NEVER paraphrase, and NEVER replace spoken words with synonyms or formal/MSA equivalents.\n\
+         - Preserve colloquial/Egyptian Arabic wording exactly as spoken (do not formalize into Modern Standard Arabic).\n\
          - Write numbers as digits and use clean natural punctuation.\n\
          - Output ONLY the exact spoken words. No preamble, no quotes, no commentary, no timestamps.\n\
          - If the audio is silent, noise-only, or contains no intelligible speech, output an empty string."
@@ -783,7 +785,9 @@ mod tests {
             ..Default::default()
         };
         let prompt = build_transcription_prompt(&cfg);
-        assert!(prompt.contains("Latin script"));
+        assert!(prompt.contains("Latin letters"));
+        assert!(prompt.contains("NEVER translate"));
+        assert!(prompt.contains("Modern Standard Arabic"));
         assert!(prompt.contains("Spelling hints only"));
         assert!(prompt.contains("Desk, Tailscale, tmux"));
 
