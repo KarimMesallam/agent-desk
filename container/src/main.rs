@@ -439,6 +439,7 @@ fn apply_action_outcome(
         state.active_shell_banners.remove(&id);
         state.pending_shell_stage.remove(&id);
         state.shell_cwd_overrides.remove(&id);
+        state.shell_kind_overrides.remove(&id);
     }
     if let Some(id) = outcome.detach_agent_only
         && let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target()) {
@@ -470,6 +471,9 @@ fn apply_action_outcome(
         }
         if let Some(cwd) = state.shell_cwd_overrides.remove(&old_id) {
             state.shell_cwd_overrides.insert(new_id.clone(), cwd);
+        }
+        if let Some(kind) = state.shell_kind_overrides.remove(&old_id) {
+            state.shell_kind_overrides.insert(new_id.clone(), kind);
         }
     }
     for id in &outcome.finished_restores {
@@ -5645,6 +5649,7 @@ mod tests {
             note: "Restart nginx".into(),
             focus: true,
             created_at: 100,
+            shell: None,
         };
         assert_eq!(active_req.sanitized_cmd(), "sudo systemctl restart nginx  echo injected");
         assert!(!active_req.sanitized_cmd().contains('\n'));
@@ -5700,6 +5705,7 @@ mod tests {
             note: "Update apt cache".into(),
             focus: true,
             created_at: 101,
+            shell: None,
         };
         apply_sync(SyncEvent::ShellRequests(vec![bg_req]), &mut st, &workers);
         assert!(!st.is_companion_shell_open(), "background shell request yanked focus!");
@@ -6289,6 +6295,7 @@ mod tests {
             note: "Needs sudo".into(),
             focus: true,
             created_at: 1,
+            shell: None,
         };
         assert_eq!(
             apply_sync(SyncEvent::ShellRequests(vec![req]), &mut st, &workers),

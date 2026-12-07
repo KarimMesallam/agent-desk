@@ -253,6 +253,9 @@ pub struct ShellRequest {
     pub focus: bool,
     #[serde(default)]
     pub created_at: i64,
+    /// Optional shell override (e.g. `"powershell"` on WSL2 via `desk shell --windows`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
 }
 
 impl ShellRequest {
@@ -1375,6 +1378,8 @@ pub struct AppState {
     pub active_shell_banners: HashMap<String, ShellRequest>,
     /// Optional per-stream cwd override requested via `desk shell --cwd`.
     pub shell_cwd_overrides: HashMap<String, String>,
+    /// Optional per-stream shell kind override (e.g. `"powershell"` via `desk shell --windows`).
+    pub shell_kind_overrides: HashMap<String, String>,
     /// Staged single-line command waiting for the companion shell prompt to initialize before prefill.
     pub pending_shell_stage: HashMap<String, (String, Instant)>,
     /// IDs of background shell requests we already toasted so we don't repeat notifications.
@@ -1458,6 +1463,7 @@ impl AppState {
             pending_clear_prompt_trigger: false,
             active_shell_banners: HashMap::new(),
             shell_cwd_overrides: HashMap::new(),
+            shell_kind_overrides: HashMap::new(),
             pending_shell_stage: HashMap::new(),
             notified_shell_requests: HashSet::new(),
             terminal_focused: true,
@@ -1845,11 +1851,18 @@ impl AppState {
             self.shell_cwd_overrides
                 .insert(stream_id.clone(), req.cwd.clone());
         }
+        let is_powershell = req.shell.as_deref() == Some("powershell");
+        if let Some(kind) = req.shell.clone() {
+            self.shell_kind_overrides.insert(stream_id.clone(), kind);
+        } else {
+            self.shell_kind_overrides.remove(&stream_id);
+        }
         let staged = req.sanitized_cmd();
         if !staged.is_empty() {
+            let delay_ms = if is_powershell { 950 } else { 350 };
             self.pending_shell_stage.insert(
                 stream_id.clone(),
-                (staged, Instant::now() + Duration::from_millis(350)),
+                (staged, Instant::now() + Duration::from_millis(delay_ms)),
             );
         }
         let should_focus = req.focus && self.modal.is_none();

@@ -36,9 +36,9 @@ terminal — open this stream's `Alt+t` Companion Shell directly inside the Desk
 desk shell --note "<short reason>" --cmd "<single runnable command>"
 ```
 
-- **Windows UAC / `winget` / native Windows consoles (WSL2):** pass `--windows` (`-W`) to open a visible
-  native **Windows Terminal / PowerShell** window directly on the Windows desktop (non-blocking — never hangs
-  the WSL2 caller, stages the command behind an explicit `[Enter]` confirmation prompt, never auto-executes):
+- **Windows UAC / `winget` / native Windows commands (WSL2):** pass `--windows` (`-W`) to open this stream's
+  **`Alt+t` Companion Shell running native Windows PowerShell (`powershell.exe`)** right inside Desk (stages
+  the command without executing it, and triggers Windows UAC dialogs natively when the user presses Enter):
   ```sh
   desk shell --windows --note "Install Blender via winget" --cmd "winget install -e --id BlenderFoundation.Blender"
   ```

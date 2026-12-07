@@ -362,11 +362,17 @@ pub fn render_companion_shell(
         .cloned()
         .or_else(|| state.active_stream().and_then(|s| s.dir.clone()))
         .unwrap_or_else(|| ".".to_string());
+    let shell_kind = state.shell_kind_overrides.get(&key).cloned();
     let banner = state.active_shell_banners.get(&key).cloned();
 
+    let shell_title = if shell_kind.as_deref() == Some("powershell") {
+        " PowerShell (Windows) "
+    } else {
+        " Shell "
+    };
     let mut title_spans = vec![
         Span::styled(
-            " Shell ",
+            shell_title,
             Style::default()
                 .fg(if focused { theme::AMBER } else { theme::MINT })
                 .add_modifier(Modifier::BOLD),
@@ -490,7 +496,13 @@ pub fn render_companion_shell(
         inner
     };
 
-    match pty_pool.get_or_spawn_shell(&key, &cwd, pty_area.width, pty_area.height) {
+    match pty_pool.get_or_spawn_shell(
+        &key,
+        &cwd,
+        shell_kind.as_deref(),
+        pty_area.width,
+        pty_area.height,
+    ) {
         Ok(shell) => {
             if let Ok(term) = shell.term.lock() {
                 return vt_render::render_term(&*term, pty_area, frame.buffer_mut(), focused);

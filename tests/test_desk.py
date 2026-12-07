@@ -4502,8 +4502,8 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertEqual(by_id[gem_chat_id]["project"], "webapp")
                 self.assertIn("Refactor billing queue", by_id[gem_chat_id]["title"])
 
-                # `desk shell --windows`: refuses newlines and non-WSL, safely quotes smart/single
-                # quotes, writes UTF-8 BOM staging script, and spawns wt.exe detached with DEVNULL.
+                # `desk shell --windows`: refuses newlines and non-WSL, resolves Windows cwd,
+                # and writes a standard Desk companion shell request with `shell: "powershell"`.
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(
                         desk.main(["shell", "--windows", "--cmd", "echo a\necho b"]), 1
@@ -4516,64 +4516,55 @@ class ContainerIntegration(unittest.TestCase):
                         desk.main(["shell", "--windows", "--cmd", "winget --version"]), 1
                     )
 
-                win_temp_dir = root / "wintemp"
-                win_temp_dir.mkdir()
-                popens: list[tuple] = []
-
-                class _FakeProc:
-                    def wait(self, timeout=None):
-                        return 0
-
-                def _fake_popen(argv, **kw):
-                    popens.append((argv, kw))
-                    return _FakeProc()
-
+                win_home_dir = root / "winhome"
+                win_home_dir.mkdir()
+                desk.write_json(
+                    state / "streams.json",
+                    {
+                        "webapp/win": {
+                            "id": "webapp/win",
+                            "project": "webapp",
+                            "stream": "win",
+                            "dir": str(proj),
+                            "parked": False,
+                            "history": [desk.segment("claude", None)],
+                        },
+                    },
+                )
                 with (
-                    mock.patch.object(desk, "detect_current_stream", return_value=None),
                     mock.patch.object(desk, "_is_wsl", return_value=True),
-                    mock.patch.object(
-                        desk,
-                        "_win_env_var",
-                        side_effect=lambda name: r"C:\Users\dev\AppData\Local\Temp"
-                        if name == "TEMP"
-                        else r"C:\Users\dev",
-                    ),
-                    mock.patch.object(desk, "_wslpath", return_value=str(win_temp_dir)),
                     mock.patch.object(
                         desk.shutil,
                         "which",
-                        side_effect=lambda name: "/mnt/c/WindowsApps/wt.exe"
-                        if name == "wt.exe"
+                        side_effect=lambda name: "/mnt/c/Windows/System32/powershell.exe"
+                        if name == "powershell.exe"
                         else None,
                     ),
-                    mock.patch.object(desk.subprocess, "Popen", side_effect=_fake_popen),
+                    mock.patch.object(desk, "_win_env_var", return_value=r"C:\Users\dev"),
+                    mock.patch.object(desk, "_wslpath", return_value=str(win_home_dir)),
+                    mock.patch.object(desk, "wake_ui_instances", return_value=1),
                     contextlib.redirect_stdout(io.StringIO()) as out_buf,
                 ):
                     rc = desk.main(
                         [
                             "shell",
+                            "webapp/win",
                             "--windows",
                             "--note",
-                            "Install O\u2019Brien's tool",
+                            "Install Blender via winget",
                             "--cmd",
                             "winget install -e --id BlenderFoundation.Blender",
                         ]
                     )
                 self.assertEqual(rc, 0)
-                self.assertIn("opened Windows PowerShell via wt.exe", out_buf.getvalue())
-                self.assertEqual(len(popens), 1)
-                argv, kw = popens[0]
-                self.assertEqual(argv[0], "/mnt/c/WindowsApps/wt.exe")
-                self.assertIn("-File", argv)
-                self.assertEqual(kw["stdin"], desk.subprocess.DEVNULL)
-                self.assertEqual(kw["stdout"], desk.subprocess.DEVNULL)
-                self.assertEqual(kw["stderr"], desk.subprocess.DEVNULL)
-                self.assertTrue(kw["start_new_session"])
-                scripts = list(win_temp_dir.glob("desk-win-shell-*.ps1"))
-                self.assertEqual(len(scripts), 1)
-                raw_ps = scripts[0].read_bytes()
-                self.assertTrue(raw_ps.startswith(b"\xef\xbb\xbf"))
-                ps_text = raw_ps.decode("utf-8-sig")
-                self.assertIn("winget install -e --id BlenderFoundation.Blender", ps_text)
-                self.assertIn("O''Brien''s", ps_text)
-                self.assertIn("Read-Host", ps_text)
+                self.assertIn(
+                    "opened Windows PowerShell companion shell in desk TUI for webapp/win",
+                    out_buf.getvalue(),
+                )
+                req_data = json.loads(desk.shell_request_path("webapp/win").read_text())
+                self.assertEqual(req_data["shell"], "powershell")
+                self.assertEqual(req_data["cwd"], str(win_home_dir))
+                self.assertEqual(
+                    req_data["cmd"],
+                    "winget install -e --id BlenderFoundation.Blender",
+                )

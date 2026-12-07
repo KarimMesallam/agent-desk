@@ -163,22 +163,37 @@ impl LivePty {
     }
 
     /// Spawn a per-stream companion interactive shell inside the stream's exact working folder/worktree.
+    /// When `shell_kind == Some("powershell")`, spawns native Windows `powershell.exe` (WSL2 interop).
     pub fn spawn_shell(
         key: String,
         cwd: &str,
+        shell_kind: Option<&str>,
         cols: u16,
         rows: u16,
         notify: Sender<PtyNotice>,
     ) -> Result<Self, String> {
-        #[cfg(test)]
-        let shell = "/bin/sh".to_string();
-        #[cfg(not(test))]
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-        let mut cmd = CommandBuilder::new(shell);
-        cmd.arg("-i");
-        if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-            cmd.cwd(cwd);
-        }
+        let mut cmd = if shell_kind == Some("powershell") {
+            let mut c = CommandBuilder::new("powershell.exe");
+            c.arg("-NoLogo");
+            c.arg("-NoProfile");
+            if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+                c.cwd(cwd);
+            } else if std::path::Path::new("/mnt/c").is_dir() {
+                c.cwd("/mnt/c");
+            }
+            c
+        } else {
+            #[cfg(test)]
+            let shell = "/bin/sh".to_string();
+            #[cfg(not(test))]
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+            let mut c = CommandBuilder::new(shell);
+            c.arg("-i");
+            if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+                c.cwd(cwd);
+            }
+            c
+        };
         cmd.env_remove("TMUX");
         cmd.env_remove("TMUX_PANE");
         cmd.env("TERM", "xterm-256color");
@@ -430,7 +445,7 @@ impl Drop for LivePty {
 /// streams is <1 ms while unused streams detach cleanly and never block phone `desk fit`).
 pub struct PtyPool {
     views: HashMap<String, Arc<LivePty>>,
-    shells: HashMap<String, Arc<LivePty>>,
+    shells: HashMap<String, (Option<String>, Arc<LivePty>)>,
     capacity: usize,
     tmux_socket: Option<String>,
     notify: Sender<PtyNotice>,
@@ -498,7 +513,10 @@ impl PtyPool {
     }
 
     pub fn get_existing_shell(&self, stream_id: &str) -> Option<Arc<LivePty>> {
-        self.shells.get(stream_id).filter(|v| v.is_alive()).cloned()
+        self.shells
+            .get(stream_id)
+            .filter(|(_, v)| v.is_alive())
+            .map(|(_, v)| Arc::clone(v))
     }
 
     pub fn detach(&mut self, session_name: &str) {
@@ -509,7 +527,7 @@ impl PtyPool {
     pub fn next_sync_deadline(&self) -> Option<Instant> {
         self.views
             .values()
-            .chain(self.shells.values())
+            .chain(self.shells.values().map(|(_, p)| p))
             .filter_map(|p| p.sync_deadline.lock().ok().and_then(|d| *d))
             .min()
     }
@@ -523,7 +541,7 @@ impl PtyPool {
                 expired.push(key.clone());
             }
         }
-        for (stream_id, pty) in &self.shells {
+        for (stream_id, (_, pty)) in &self.shells {
             if pty.flush_expired_sync(now) {
                 expired.push(format!("shell:{stream_id}"));
             }
@@ -535,11 +553,13 @@ impl PtyPool {
         &mut self,
         stream_id: &str,
         cwd: &str,
+        shell_kind: Option<&str>,
         cols: u16,
         rows: u16,
     ) -> Result<Arc<LivePty>, String> {
-        if let Some(existing) = self.shells.get(stream_id) {
-            if existing.is_alive() {
+        let wanted = shell_kind.map(str::to_string);
+        if let Some((cur_kind, existing)) = self.shells.get(stream_id) {
+            if existing.is_alive() && *cur_kind == wanted {
                 existing.touch();
                 existing.resize(cols, rows);
                 return Ok(Arc::clone(existing));
@@ -549,11 +569,13 @@ impl PtyPool {
         let live = Arc::new(LivePty::spawn_shell(
             format!("shell:{stream_id}"),
             cwd,
+            shell_kind,
             cols,
             rows,
             self.notify.clone(),
         )?);
-        self.shells.insert(stream_id.to_string(), Arc::clone(&live));
+        self.shells
+            .insert(stream_id.to_string(), (wanted, Arc::clone(&live)));
         Ok(live)
     }
 
@@ -682,7 +704,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(64);
         let mut pool = PtyPool::new(2, None, tx);
         let shell = pool
-            .get_or_spawn_shell("desk/test", "/tmp", 90, 24)
+            .get_or_spawn_shell("desk/test", "/tmp", None, 90, 24)
             .expect("spawn companion shell");
 
         // Emit OSC 52 ("desk-ok" -> ZGVzay1vaw==) directly from shell into the PTY.
