@@ -4369,3 +4369,90 @@ class ContainerIntegration(unittest.TestCase):
                     self.assertEqual(desk.main(["reload", "webapp/pi", "--force"]), 0)
                 self.assertEqual(stopped, ["webapp/pi"])
                 self.assertEqual(reloaded, [("webapp/pi", True)])
+
+                # `needs_you_on_screen` across Gemini, OpenCode, Codex, and Pi
+                self.assertEqual(
+                    desk.needs_you_on_screen(
+                        "gemini", "Run shell command?\n  Allow once\n  Allow for this session\n"
+                    ),
+                    "needs you: approval",
+                )
+                self.assertEqual(
+                    desk.needs_you_on_screen(
+                        "opencode", "Permission required\n  Allow once  Allow always  Reject\n"
+                    ),
+                    "needs you: approval",
+                )
+                self.assertEqual(
+                    desk.needs_you_on_screen(
+                        "codex", "Would you like to run `rm -rf build`?\n  Yes, proceed\n"
+                    ),
+                    "needs you: approval",
+                )
+                self.assertIsNone(desk.needs_you_on_screen("gemini", "All done.\n"))
+
+                # `pi_like` parity: switchable_harnesses, read_only_flags, --session resume
+                desk.write_json(
+                    state / "config.json",
+                    {
+                        "harnesses": {
+                            "local-pi": {"binary": "pi-local", "pi_like": True},
+                        }
+                    },
+                )
+                self.assertIn("local-pi", desk.switchable_harnesses())
+                self.assertEqual(
+                    desk.read_only_flags("local-pi"), ["--tools", "read,grep,find,ls"]
+                )
+                self.assertEqual(
+                    desk.agent_command("local-pi", "pi-sess-1", "webapp/p", True, None, []),
+                    ["pi-local", "--session", "pi-sess-1"],
+                )
+
+                # `list_saved_chats`: discovers Gemini CLI (matched by projectHash) and Pi JSONL chats
+                pi_sess_dir = root / ".pi" / "agent" / "sessions" / "--webapp--"
+                pi_sess_dir.mkdir(parents=True)
+                pi_cid = "01a2500c-e16d-72cc-87fb-0dcbc9247ebe"
+                (pi_sess_dir / f"2026-12-07T10-29-11_{pi_cid}.jsonl").write_text(
+                    json.dumps(
+                        {"type": "session", "id": pi_cid, "cwd": str(proj), "timestamp": "2026-12-07T10:29:11Z"}
+                    )
+                    + "\n"
+                    + json.dumps(
+                        {
+                            "type": "message",
+                            "message": {
+                                "role": "user",
+                                "content": [{"type": "text", "text": "Inspect the auth middleware"}],
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                proj_hash = desk.hashlib.sha256(str(proj.resolve()).encode()).hexdigest()
+                gem_chat_id = "aaaaaaaa-1111-2222-3333-444444444444"
+                (gem_chats / "session-2026-12-07T11-00-aaaaaaaa.json").write_text(
+                    json.dumps(
+                        {
+                            "sessionId": gem_chat_id,
+                            "projectHash": proj_hash,
+                            "messages": [{"type": "user", "content": "Refactor billing queue"}],
+                        }
+                    )
+                )
+                desk.write_json(state / "projects.json", {"webapp": str(proj)})
+                desk.write_json(state / "streams.json", {})
+                with (
+                    mock.patch.object(Path, "home", return_value=root),
+                    mock.patch.dict(os.environ, {"PI_CODING_AGENT_SESSION_DIR": str(root / ".pi" / "agent" / "sessions")}),
+                ):
+                    found_chats = desk.list_saved_chats(limit=20)
+                by_id = {c["id"]: c for c in found_chats}
+                self.assertIn(pi_cid, by_id)
+                self.assertEqual(by_id[pi_cid]["agent"], "pi")
+                self.assertEqual(by_id[pi_cid]["project"], "webapp")
+                self.assertIn("Inspect the auth middleware", by_id[pi_cid]["title"])
+                self.assertIn(gem_chat_id, by_id)
+                self.assertEqual(by_id[gem_chat_id]["agent"], "gemini")
+                self.assertEqual(by_id[gem_chat_id]["project"], "webapp")
+                self.assertIn("Refactor billing queue", by_id[gem_chat_id]["title"])

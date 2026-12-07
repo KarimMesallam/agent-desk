@@ -772,6 +772,24 @@ impl ResumeChatForm {
                 choices.insert(0, agent.clone());
             }
             choices
+        } else if config::harness_is_pi_like(&agent) {
+            let mut choices: Vec<String> = config::configured_agents()
+                .into_iter()
+                .filter(|a| config::harness_is_pi_like(a))
+                .collect();
+            if !choices.contains(&agent) {
+                choices.insert(0, agent.clone());
+            }
+            choices
+        } else if config::harness_is_gemini_like(&agent) {
+            let mut choices: Vec<String> = config::configured_agents()
+                .into_iter()
+                .filter(|a| config::harness_is_gemini_like(a))
+                .collect();
+            if !choices.contains(&agent) {
+                choices.insert(0, agent.clone());
+            }
+            choices
         } else {
             vec![agent.clone()]
         };
@@ -1326,7 +1344,7 @@ impl PaletteState {
         };
         let cmds: Vec<(String, &'static str, PaletteAction)> = vec![
             ("New stream".into(), "Alt+n · add stream to a project", PaletteAction::NewStream),
-            ("Resume past chat".into(), "Alt+o / Ctrl+Space o · adopt saved Claude/agy/Codex chat", PaletteAction::ResumeChat),
+            ("Resume past chat".into(), "Alt+o / Ctrl+Space o · adopt saved Claude/agy/Codex/Gemini/Pi chat", PaletteAction::ResumeChat),
             ("New project".into(), "Alt+N / Ctrl+Space P · register a project folder", PaletteAction::NewProject),
             ("Remove project".into(), "x on Rail project header · unregister project from Desk (files untouched)", PaletteAction::RemoveProject),
             ("Harness consumption & limits".into(), "Alt+u / Ctrl+Space u · Claude, Gemini, Codex, local harnesses", PaletteAction::ShowUsage),

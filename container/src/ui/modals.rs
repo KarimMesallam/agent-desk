@@ -2106,7 +2106,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         ("Alt+t / Ctrl+Space t", "Toggle per-stream Companion Shell (Alt+y pastes agent cmd)"),
         ("Alt+c / Ctrl+Space c", "Clear prompt safely (multiline-aware; never exits empty agent)"),
         ("Alt+n / Alt+N", "New stream (d: default, </> reorder agents) / New project (Ctrl+Space P)"),
-        ("Alt+o / Ctrl+Space o", "Resume past chat (Claude, agy, Codex) into a Desk stream"),
+        ("Alt+o / Ctrl+Space o", "Resume past chat (Claude, agy, Codex, Gemini, Pi) into a Desk stream"),
         ("Alt+r / F2 / Ctrl+Space $", "Rename current stream live (zero agent restart)"),
         ("F5 / Ctrl+Space r", "Reload current harness in-place on saved conversation"),
         ("Alt+x / Ctrl+Space X", "Close modal (Park / Remove / End / Move)"),

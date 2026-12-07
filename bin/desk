@@ -255,6 +255,7 @@ def switchable_harnesses() -> tuple[str, ...]:
             spec.get("claude_like")
             or (spec.get("opencode_like") and name != "opencode")
             or spec.get("gemini_like")
+            or spec.get("pi_like")
             or spec.get("switchable") is True
         )
         and name not in SWITCHABLE
@@ -269,6 +270,8 @@ def read_only_flags(agent: str) -> list[str]:
         return list(READ_ONLY["claude"])
     if agent in gemini_like_harnesses():
         return list(READ_ONLY["gemini"])
+    if agent in pi_like_harnesses():
+        return list(READ_ONLY["pi"])
     return []
 
 
@@ -579,7 +582,12 @@ def agent_command(
             command += ["--worktree", worktree]
         first = ["-i", prompt] if prompt else []
     elif agent in pi_like_harnesses():
-        command = [binary, "--continue"] if resume else [binary]
+        if resume and conversation:
+            command = [binary, "--session", conversation]
+        elif resume:
+            command = [binary, "--continue"]
+        else:
+            command = [binary]
     else:
         command = [binary]
         if resume and isinstance(spec.get("resume_args"), list):
@@ -1039,6 +1047,46 @@ def _pi_needs_you_on_screen(screen: str) -> bool:
     return False
 
 
+def needs_you_on_screen(
+    harness: str, screen: str, harnesses: dict[str, dict] | None = None
+) -> str | None:
+    """Detect active permission/approval/selector prompts on screen-probed harnesses."""
+    specs = configured_harnesses() if harnesses is None else harnesses
+    spec = specs.get(harness) or {}
+    if harness == "pi" or spec.get("pi_like"):
+        return "needs you: prompt" if _pi_needs_you_on_screen(screen) else None
+    tail_lines = [line for line in screen.splitlines() if line.strip()][-12:]
+    lower_foot = "\n".join(tail_lines).lower()
+    if harness == "gemini" or spec.get("gemini_like"):
+        if "allow once" in lower_foot and (
+            "allow for this session" in lower_foot
+            or "no, suggest changes" in lower_foot
+            or "allow always" in lower_foot
+            or "deny" in lower_foot
+        ):
+            return "needs you: approval"
+        return None
+    if harness == "opencode" or spec.get("opencode_like"):
+        if "permission required" in lower_foot or (
+            "allow once" in lower_foot
+            and ("allow always" in lower_foot or "reject" in lower_foot)
+        ):
+            return "needs you: approval"
+        return None
+    if harness == "codex":
+        if "would you like to run" in lower_foot or (
+            "yes, proceed" in lower_foot
+            and (
+                "no, and tell codex" in lower_foot
+                or "approve" in lower_foot
+                or "esc" in lower_foot
+            )
+        ):
+            return "needs you: approval"
+        return None
+    return None
+
+
 def _custom_busy_on_screen(pattern: str, screen: str) -> bool:
     """Match a custom harness's `busy_pattern` (case-insensitive literal or `|`-separated
     alternatives, matching `desk-ui`) against the bottom 6 non-empty lines."""
@@ -1225,12 +1273,12 @@ def state_of(
             screen = tmux(
                 "capture-pane", "-p", "-t", open_sessions[name]["pane"], check=False
             ).stdout
-        if (harness == "pi" or (specs.get(harness) or {}).get("pi_like")) and _pi_needs_you_on_screen(screen):
-            return ("needs you: prompt", attached)
-        return (
-            "busy" if busy_on_screen(harness, screen, specs) else "idle",
-            attached,
-        )
+        if busy_on_screen(harness, screen, specs):
+            return ("busy", attached)
+        waiting_prompt = needs_you_on_screen(harness, screen, specs)
+        if waiting_prompt:
+            return (waiting_prompt, attached)
+        return ("idle", attached)
     seen = agents.get(conversation_of(entry) or "")
     if not seen:
         screen = open_sessions[name].get("screen") or ""
@@ -2221,6 +2269,144 @@ def adoptable(project: str, stream: str) -> tuple[str, dict, dict]:
     return key, projects, registry
 
 
+def _pi_sessions_root() -> Path:
+    custom = os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+    if custom:
+        return Path(custom).expanduser()
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
+    if agent_dir:
+        return Path(agent_dir).expanduser() / "sessions"
+    return Path.home() / ".pi" / "agent" / "sessions"
+
+
+def _pi_session_meta(path: Path) -> tuple[str, str, str] | None:
+    """Return (session_id, cwd, first_user_preview) for a Pi JSONL session file."""
+    try:
+        with path.open(encoding="utf-8") as fh:
+            first_line = fh.readline()
+            if not first_line:
+                return None
+            hdr = json.loads(first_line)
+            if not isinstance(hdr, dict) or hdr.get("type") != "session":
+                return None
+            sid = str(hdr.get("id") or "").strip()
+            cwd = str(hdr.get("cwd") or "").strip()
+            if not sid:
+                return None
+            preview = ""
+            for _ in range(40):
+                line = fh.readline()
+                if not line:
+                    break
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("type") != "message":
+                    continue
+                msg = rec.get("message")
+                if not isinstance(msg, dict) or msg.get("role") != "user":
+                    continue
+                content = msg.get("content")
+                if isinstance(content, str):
+                    preview = " ".join(content.split())
+                elif isinstance(content, list):
+                    parts = [
+                        str(block.get("text") or "")
+                        for block in content
+                        if isinstance(block, dict) and block.get("type") == "text"
+                    ]
+                    preview = " ".join(" ".join(parts).split())
+                if preview:
+                    break
+            return (sid, cwd, preview[:160])
+    except (OSError, ValueError):
+        return None
+
+
+def saved_pi_conversations() -> list[str]:
+    root = _pi_sessions_root()
+    if not root.is_dir():
+        return []
+    out: list[str] = []
+    for path in root.glob("*/*.jsonl"):
+        meta = _pi_session_meta(path)
+        if meta:
+            out.append(meta[0])
+    return out
+
+
+def pi_conversation_folder(session_id: str) -> str | None:
+    root = _pi_sessions_root()
+    if not root.is_dir():
+        return None
+    for path in root.glob("*/*.jsonl"):
+        meta = _pi_session_meta(path)
+        if meta and meta[0] == session_id:
+            return meta[1] or None
+    return None
+
+
+def _gemini_session_meta(path: Path) -> tuple[str, str, str] | None:
+    """Return (session_id, project_hash, first_user_preview) for a Gemini CLI chat JSON."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        sid = str(data.get("sessionId") or "").strip()
+        phash = str(data.get("projectHash") or "").strip()
+        if not sid:
+            return None
+        preview = ""
+        for msg in data.get("messages") or []:
+            if not isinstance(msg, dict) or msg.get("type") != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                preview = " ".join(content.split())
+            elif isinstance(content, list):
+                parts = [
+                    str(b.get("text") or "")
+                    for b in content
+                    if isinstance(b, dict) and b.get("text")
+                ]
+                preview = " ".join(" ".join(parts).split())
+            if preview:
+                break
+        return (sid, phash, preview[:160])
+    except (OSError, ValueError):
+        return None
+
+
+def saved_gemini_conversations() -> list[str]:
+    base = Path.home() / ".gemini" / "tmp"
+    if not base.is_dir():
+        return []
+    out: list[str] = []
+    for path in base.glob("*/chats/session-*.json"):
+        meta = _gemini_session_meta(path)
+        if meta:
+            out.append(meta[0])
+    return out
+
+
+def gemini_conversation_folder(session_id: str, projects: dict[str, str]) -> str | None:
+    base = Path.home() / ".gemini" / "tmp"
+    if not base.is_dir():
+        return None
+    hash_to_dir = {
+        hashlib.sha256(str(Path(d).expanduser().resolve()).encode()).hexdigest(): d
+        for d in projects.values()
+        if d
+    }
+    prefix = glob.escape(session_id[:8])
+    for path_str in glob.glob(str(base / "*" / "chats" / f"*{prefix}*.json")):
+        meta = _gemini_session_meta(Path(path_str))
+        if meta and meta[0] == session_id:
+            return hash_to_dir.get(meta[1])
+    return None
+
+
 def adopt(
     key: str,
     session_id: str,
@@ -2252,6 +2438,14 @@ def adopt(
         if not has_agy_conversation(session_id):
             raise Refused(f"no saved agy conversation {session_id}")
         detected_folder = agy_conversation_folder(session_id)
+    elif agent in gemini_like_harnesses():
+        if not has_gemini_conversation(session_id):
+            raise Refused(f"no saved gemini conversation {session_id}")
+        detected_folder = gemini_conversation_folder(session_id, projects)
+    elif agent in pi_like_harnesses():
+        detected_folder = pi_conversation_folder(session_id)
+        if detected_folder is None and session_id not in saved_pi_conversations():
+            raise Refused(f"no saved pi conversation {session_id}")
     else:
         raise Refused(f"resuming saved conversations is not supported for {agent!r}")
     project, stream = key.split("/", 1)
@@ -2294,6 +2488,12 @@ def cmd_adopt(args: argparse.Namespace) -> None:
     elif agent == "agy":
         session_id = pick_conversation(args.session_id, {}, saved_agy_conversations())
         default_title = agy_title(session_id)
+    elif agent in gemini_like_harnesses():
+        session_id = pick_conversation(args.session_id, {}, saved_gemini_conversations())
+        default_title = None
+    elif agent in pi_like_harnesses():
+        session_id = pick_conversation(args.session_id, {}, saved_pi_conversations())
+        default_title = None
     else:
         raise Refused(f"resuming saved conversations is not supported for {agent!r}")
 
@@ -2907,6 +3107,94 @@ def list_saved_chats(
                     {
                         "id": cid,
                         "agent": "codex",
+                        "project": proj,
+                        "dir": folder,
+                        "title": title,
+                        "preview": preview,
+                        "updated_at": int(mtime),
+                        "in_stream": claimed.get(cid),
+                        "live": False,
+                        "suggested_name": unique_stream_name(proj, title, cid, registry),
+                    }
+                )
+
+    # 4) Saved Gemini CLI conversations (~/.gemini/tmp/<projectHash>/chats/session-*.json)
+    if not agent_filter or agent_filter == "gemini":
+        gem_root = Path.home() / ".gemini" / "tmp"
+        if gem_root.is_dir():
+            hash_to_proj: dict[str, tuple[str, str]] = {}
+            for pname, pdir in projects.items():
+                if not pdir:
+                    continue
+                resolved = str(Path(pdir).expanduser().resolve())
+                hash_to_proj[hashlib.sha256(resolved.encode()).hexdigest()] = (pname, pdir)
+            gem_files: list[tuple[float, Path]] = []
+            for path in gem_root.glob("*/chats/session-*.json"):
+                try:
+                    gem_files.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+            gem_files.sort(key=lambda item: item[0], reverse=True)
+            for mtime, path in gem_files[:scan_cap]:
+                meta = _gemini_session_meta(path)
+                if not meta:
+                    continue
+                cid, phash, preview = meta
+                if cid in seen_ids:
+                    continue
+                if not include_in_desk and cid in claimed:
+                    continue
+                proj, folder = hash_to_proj.get(phash, ("other", ""))
+                if project and proj != project:
+                    continue
+                title = preview[:80] if preview else cid[:8]
+                seen_ids.add(cid)
+                chats.append(
+                    {
+                        "id": cid,
+                        "agent": "gemini",
+                        "project": proj,
+                        "dir": folder,
+                        "title": title,
+                        "preview": preview,
+                        "updated_at": int(mtime),
+                        "in_stream": claimed.get(cid),
+                        "live": False,
+                        "suggested_name": unique_stream_name(proj, title, cid, registry),
+                    }
+                )
+
+    # 5) Saved Pi conversations (~/.pi/agent/sessions/*/*.jsonl)
+    if not agent_filter or agent_filter == "pi":
+        pi_root = _pi_sessions_root()
+        if pi_root.is_dir():
+            pi_files: list[tuple[float, Path]] = []
+            for path in pi_root.glob("*/*.jsonl"):
+                try:
+                    pi_files.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+            pi_files.sort(key=lambda item: item[0], reverse=True)
+            for mtime, path in pi_files[:scan_cap]:
+                meta = _pi_session_meta(path)
+                if not meta:
+                    continue
+                cid, folder, preview = meta
+                if cid in seen_ids:
+                    continue
+                if not include_in_desk and cid in claimed:
+                    continue
+                proj = project_of(folder, projects) if folder else "other"
+                if project and proj != project:
+                    continue
+                if proj == "other" and (folder == "/tmp" or folder.startswith("/tmp/")):
+                    continue
+                title = preview[:80] if preview else cid[:8]
+                seen_ids.add(cid)
+                chats.append(
+                    {
+                        "id": cid,
+                        "agent": "pi",
                         "project": proj,
                         "dir": folder,
                         "title": title,

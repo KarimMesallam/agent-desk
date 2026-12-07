@@ -338,14 +338,13 @@ fn read_local_snapshot_with_screens(
                         other => other.to_string(),
                     }
                 } else if let Some(screen) = screen_captures.get(&entry.id)
-                    && crate::config::harness_is_pi_like(&agent)
-                    && pi_screen_needs_you(screen)
-                {
-                    "needs you: prompt".to_string()
-                } else if let Some(screen) = screen_captures.get(&entry.id)
                     && screen_looks_busy(&agent, screen)
                 {
                     "busy".to_string()
+                } else if let Some(screen) = screen_captures.get(&entry.id)
+                    && let Some(waiting_prompt) = screen_needs_you(&agent, screen)
+                {
+                    waiting_prompt.to_string()
                 } else {
                     "idle".to_string()
                 };
@@ -528,6 +527,49 @@ fn pi_screen_needs_you(screen: &str) -> bool {
                 || lower.contains("save")
                 || lower.contains("select"))
     })
+}
+
+fn screen_needs_you(agent: &str, screen: &str) -> Option<&'static str> {
+    if crate::config::harness_is_pi_like(agent) {
+        return pi_screen_needs_you(screen).then_some("needs you: prompt");
+    }
+    let tail: Vec<&str> = screen
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(12)
+        .collect();
+    let lower_foot = tail.join("\n").to_ascii_lowercase();
+    if crate::config::harness_is_gemini_like(agent) {
+        if lower_foot.contains("allow once")
+            && (lower_foot.contains("allow for this session")
+                || lower_foot.contains("no, suggest changes")
+                || lower_foot.contains("allow always")
+                || lower_foot.contains("deny"))
+        {
+            return Some("needs you: approval");
+        }
+        return None;
+    }
+    if crate::config::harness_is_opencode_like(agent) {
+        if lower_foot.contains("permission required")
+            || (lower_foot.contains("allow once")
+                && (lower_foot.contains("allow always") || lower_foot.contains("reject")))
+        {
+            return Some("needs you: approval");
+        }
+        return None;
+    }
+    if agent == "codex"
+        && (lower_foot.contains("would you like to run")
+            || (lower_foot.contains("yes, proceed")
+                && (lower_foot.contains("no, and tell codex")
+                    || lower_foot.contains("approve")
+                    || lower_foot.contains("esc"))))
+    {
+        return Some("needs you: approval");
+    }
+    None
 }
 
 fn gemini_screen_looks_busy(screen: &str) -> bool {
@@ -1102,6 +1144,19 @@ mod tests {
         ));
         assert!(pi_screen_needs_you("Project trust\n  ↑↓ navigate  enter save  esc cancel\n"));
         assert!(!pi_screen_needs_you("39.6%/262k (auto)\n"));
+        assert_eq!(
+            screen_needs_you("gemini", "Run command?\n  Allow once\n  Allow for this session\n"),
+            Some("needs you: approval")
+        );
+        assert_eq!(
+            screen_needs_you("opencode", "Permission required\n  Allow once  Reject\n"),
+            Some("needs you: approval")
+        );
+        assert_eq!(
+            screen_needs_you("codex", "Would you like to run `npm test`?\n  Yes, proceed\n"),
+            Some("needs you: approval")
+        );
+        assert_eq!(screen_needs_you("gemini", "Done.\n"), None);
 
         let mut custom_cfg = crate::config::UserConfig::default();
         custom_cfg.harnesses.insert(

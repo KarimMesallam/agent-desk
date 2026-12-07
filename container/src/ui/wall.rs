@@ -426,18 +426,31 @@ pub fn clean_wall_capture_for(
             .trim_start()
             .trim_start_matches('│')
             .trim_start();
-        let Some(first_ch) = first_trimmed.chars().next() else {
-            continue;
-        };
-        if !matches!(first_ch, '❯' | '>' | '›') {
+        let is_pi = agent.is_some_and(crate::config::harness_is_pi_like);
+        let first_ch = first_trimmed.chars().next();
+        let has_prompt_marker = first_ch.is_some_and(|ch| matches!(ch, '❯' | '>' | '›'));
+        if !has_prompt_marker && !is_pi {
             continue;
         }
         matched_box = true;
 
-        let is_choice_menu = looks_like_numbered_option(&first_trimmed[first_ch.len_utf8()..])
-            && top + 2 < bot
-            && looks_like_numbered_option(plains[top + 2].trim_start());
-        let has_draft = !is_choice_menu && prompt_box_has_draft(&raw[top + 1..bot], &plains[top + 1..bot]);
+        let is_choice_menu = if let Some(ch) = first_ch
+            && has_prompt_marker
+        {
+            looks_like_numbered_option(&first_trimmed[ch.len_utf8()..])
+                && top + 2 < bot
+                && looks_like_numbered_option(plains[top + 2].trim_start())
+        } else {
+            false
+        };
+        let has_draft = if is_choice_menu {
+            false
+        } else if has_prompt_marker {
+            prompt_box_has_draft(&raw[top + 1..bot], &plains[top + 1..bot])
+        } else {
+            // Pi markerless prompt box: any non-whitespace inner text is a draft.
+            plains[top + 1..bot].iter().any(|l| !l.trim().is_empty())
+        };
 
         if is_choice_menu || has_draft {
             // Keep the active question menu or user draft; strip only the footer chrome below `bot`.
@@ -870,6 +883,21 @@ mod tests {
         let (cleaned_c, _) = clean_wall_capture_for(&custom, Some("custom-tui"));
         let rendered_c: Vec<String> = cleaned_c.iter().map(line_plain).collect();
         assert_eq!(rendered_c, vec!["Real output line"]);
+
+        // Pi 1.8+ markerless empty prompt box + footer are stripped cleanly on Wall tiles.
+        let pi_wall = Text::from(vec![
+            Line::from("Finished updating router."),
+            Line::from("────────────────────────────────────────"),
+            Line::from(""),
+            Line::from("────────────────────────────────────────"),
+            Line::from("~"),
+            Line::from("↑73k ↓78k 39.6%/262k (auto)  (local) my-model · xhigh"),
+        ]);
+        let (pi_cleaned, pi_ctx) = clean_wall_capture_for(&pi_wall, Some("pi"));
+        assert_eq!(pi_ctx, Some(39));
+        assert_eq!(pi_cleaned.len(), 1);
+        assert_eq!(line_plain(&pi_cleaned[0]), "Finished updating router.");
+
         crate::config::apply_in_memory(crate::config::UserConfig::default());
     }
 }
