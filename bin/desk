@@ -4723,6 +4723,214 @@ def wake_ui_instances() -> int:
     return woken
 
 
+def _is_wsl() -> bool:
+    if os.environ.get("WSL_INTEROP") or os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
+    except OSError:
+        return False
+
+
+def _ps_single_quote(text: str) -> str:
+    """Safely single-quote a string for PowerShell, neutralizing ASCII & Unicode smart quotes."""
+    normalized = (
+        text.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201a", "'")
+        .replace("\u201b", "'")
+    )
+    return "'" + normalized.replace("'", "''") + "'"
+
+
+def _win_env_var(var_name: str) -> str | None:
+    """Resolve a Windows environment variable (e.g. TEMP, USERPROFILE) from WSL2 without hanging."""
+    cwd = "/mnt/c" if os.path.isdir("/mnt/c") else None
+    try:
+        done = subprocess.run(
+            ["cmd.exe", "/C", "echo", f"%{var_name}%"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    for line in reversed(done.stdout.splitlines()):
+        val = line.strip()
+        if val and val != f"%{var_name}%":
+            return val
+    return None
+
+
+def _wslpath(flag: str, value: str) -> str | None:
+    try:
+        done = subprocess.run(
+            ["wslpath", flag, value],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    val = done.stdout.strip()
+    return val if done.returncode == 0 and val else None
+
+
+def _resolve_windows_cwd(raw_cwd: str | None) -> str:
+    """Resolve a native Windows working directory (avoiding `\\\\wsl.localhost` UNC paths that break winget/UAC)."""
+    if raw_cwd:
+        stripped = raw_cwd.strip()
+        if re.match(r"^[A-Za-z]:[\\/]", stripped):
+            return stripped
+        expanded = str(Path(stripped).expanduser().resolve())
+        if re.match(r"^/mnt/[a-zA-Z](/|$)", expanded):
+            converted = _wslpath("-w", expanded)
+            if converted:
+                return converted
+    return _win_env_var("USERPROFILE") or "C:\\"
+
+
+def _build_windows_stage_script(title: str, note: str, cmd: str) -> str:
+    """Build a self-cleaning PowerShell launcher script that stages `cmd` for explicit Enter confirmation."""
+    lines = [
+        "$ErrorActionPreference = 'Continue'",
+        "if ($PSCommandPath) { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }",
+        f"$Host.UI.RawUI.WindowTitle = {_ps_single_quote(title)}",
+        "Write-Host ''",
+        f"Write-Host {_ps_single_quote('  ' + title)} -ForegroundColor Yellow",
+    ]
+    if note:
+        lines.append(f"Write-Host {_ps_single_quote('  Note: ' + note)} -ForegroundColor Cyan")
+    if cmd:
+        lines += [
+            f"$stagedCmd = {_ps_single_quote(cmd)}",
+            "Write-Host ''",
+            "Write-Host '  Staged command (not auto-executed):' -ForegroundColor DarkGray",
+            "Write-Host ('  > ' + $stagedCmd) -ForegroundColor White",
+            "Write-Host ''",
+            "$ans = Read-Host 'Press [Enter] to run, [c] to copy, or [q] to open PowerShell without running'",
+            "if ([string]::IsNullOrEmpty($ans)) {",
+            "  Write-Host ''",
+            "  Invoke-Expression $stagedCmd",
+            "} elseif ($ans -eq 'c' -or $ans -eq 'C') {",
+            "  Set-Clipboard -Value $stagedCmd",
+            "  Write-Host '  Copied command to clipboard.' -ForegroundColor Green",
+            "} else {",
+            "  Write-Host '  Skipped running command.' -ForegroundColor DarkGray",
+            "}",
+        ]
+    lines.append("Write-Host ''")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def _launch_windows_shell(
+    target: str | None,
+    raw_cwd: str | None,
+    cmd: str,
+    note: str,
+) -> dict:
+    """Open a visible native Windows Terminal / PowerShell window from WSL2 without blocking."""
+    if not _is_wsl():
+        raise Refused("`desk shell --windows` is only supported on WSL2")
+    win_temp = _win_env_var("TEMP")
+    if not win_temp:
+        raise Refused("could not resolve Windows %TEMP% (is WSL interop enabled?)")
+    linux_temp = _wslpath("-u", win_temp)
+    if not linux_temp or not os.path.isdir(linux_temp):
+        raise Refused(f"could not access Windows %TEMP% from WSL: {win_temp}")
+
+    win_cwd = _resolve_windows_cwd(raw_cwd)
+    title = f"Desk Windows Shell — {target}" if target else "Desk Windows Shell"
+    script_name = f"desk-win-shell-{uuid.uuid4().hex[:12]}.ps1"
+    linux_script = Path(linux_temp) / script_name
+    sep = "" if win_temp.endswith("\\") else "\\"
+    win_script = f"{win_temp}{sep}{script_name}"
+
+    script_body = _build_windows_stage_script(title, note, cmd)
+    # UTF-8 with BOM so Windows PowerShell 5.1 reads non-ASCII characters cleanly.
+    linux_script.write_bytes(b"\xef\xbb\xbf" + script_body.encode("utf-8"))
+
+    run_cwd = "/mnt/c" if os.path.isdir("/mnt/c") else None
+    wt_bin = shutil.which("wt.exe")
+    ps_bin = shutil.which("powershell.exe")
+    if wt_bin:
+        launch_argv = [
+            wt_bin,
+            "-w",
+            "new",
+            "-d",
+            win_cwd,
+            "--title",
+            title,
+            "powershell.exe",
+            "-NoExit",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            win_script,
+        ]
+        launcher = "wt.exe"
+    elif ps_bin:
+        ps_cmd = (
+            "Start-Process powershell.exe "
+            f"-WorkingDirectory {_ps_single_quote(win_cwd)} "
+            "-ArgumentList @('-NoExit','-NoProfile','-ExecutionPolicy','Bypass','-File',"
+            f"{_ps_single_quote(win_script)})"
+        )
+        launch_argv = [
+            ps_bin,
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_cmd,
+        ]
+        launcher = "powershell.exe"
+    else:
+        linux_script.unlink(missing_ok=True)
+        raise Refused("neither wt.exe nor powershell.exe found on PATH")
+
+    try:
+        proc = subprocess.Popen(
+            launch_argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=run_cwd,
+            start_new_session=True,
+            close_fds=True,
+        )
+        try:
+            rc = proc.wait(timeout=3)
+            if rc != 0:
+                raise Refused(f"{launcher} exited with status {rc}")
+        except subprocess.TimeoutExpired:
+            # Detached launcher is still handing off to Windows; do not block the caller.
+            pass
+    except OSError as exc:
+        linux_script.unlink(missing_ok=True)
+        raise Refused(f"failed to launch {launcher}: {exc}") from exc
+
+    return {
+        "mode": "windows",
+        "launcher": launcher,
+        "stream": target,
+        "cwd": win_cwd,
+        "cmd": cmd,
+        "note": note,
+        "script": win_script,
+    }
+
+
 def cmd_shell(args: argparse.Namespace) -> None:
     """Ask Desk's TUI (`desk-ui`) to open a stream's companion terminal (what Alt+t opens) for the user to run
     sudo or interactive commands. Stages `--cmd` without ever executing it."""
@@ -4780,6 +4988,21 @@ def cmd_shell(args: argparse.Namespace) -> None:
             "--cmd must be a single line (join steps with &&); desk shell stages the command without executing it"
         )
     cmd = cmd.strip()
+
+    if getattr(args, "windows", False):
+        target = (
+            lookup(registry, args.stream)["id"]
+            if args.stream
+            else detect_current_stream(registry)
+        )
+        raw_cwd = args.cwd or (registry[target]["dir"] if target and target in registry else None)
+        res = _launch_windows_shell(target, raw_cwd, cmd, (args.note or "").strip())
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return
+        suffix = f" (staged: {cmd})" if cmd else ""
+        print(f"opened Windows PowerShell via {res['launcher']} in {res['cwd']}{suffix}")
+        return
 
     if args.stream:
         entry = lookup(registry, args.stream)
@@ -6896,6 +7119,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--cwd",
         help="folder to open the shell in (default: the stream's folder/worktree)",
+    )
+    p.add_argument(
+        "--windows",
+        "-W",
+        action="store_true",
+        help="on WSL2, open a visible native Windows Terminal / PowerShell window for UAC/winget/Windows commands",
     )
     p.add_argument(
         "--no-focus",

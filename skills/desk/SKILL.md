@@ -36,6 +36,12 @@ terminal — open this stream's `Alt+t` Companion Shell directly inside the Desk
 desk shell --note "<short reason>" --cmd "<single runnable command>"
 ```
 
+- **Windows UAC / `winget` / native Windows consoles (WSL2):** pass `--windows` (`-W`) to open a visible
+  native **Windows Terminal / PowerShell** window directly on the Windows desktop (non-blocking — never hangs
+  the WSL2 caller, stages the command behind an explicit `[Enter]` confirmation prompt, never auto-executes):
+  ```sh
+  desk shell --windows --note "Install Blender via winget" --cmd "winget install -e --id BlenderFoundation.Blender"
+  ```
 - **Auto-detection:** omit the stream argument when running inside a Desk stream (resolved automatically from
   `$DESK_STREAM`, `$TMUX_PANE` / `#{session_group}`, or folder); pass `desk shell <project/stream> ...` to
   target another stream. Add `--cwd <dir>` to open in a different folder.
