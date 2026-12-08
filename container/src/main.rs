@@ -1468,6 +1468,10 @@ fn paste_into_modal(modal: &mut ModalState, text: &str) {
             1 => {
                 f.dir.push_str(text);
                 f.error = None;
+                if f.confirm_create_dir {
+                    f.create_dir = false;
+                    f.confirm_create_dir = false;
+                }
             }
             _ => {}
         },
@@ -2325,7 +2329,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             }
             KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 4,
             KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 3) % 4,
-            KeyCode::Left | KeyCode::Right if f.field == 2 => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if f.field == 2 => {
                 f.create_dir = !f.create_dir;
                 f.confirm_create_dir = false;
                 f.error = None;
@@ -2333,15 +2337,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Left if f.field == 3 => {
                 f.runner_idx = (f.runner_idx + RUNNERS.len() - 1) % RUNNERS.len();
             }
-            KeyCode::Right if f.field == 3 => {
-                f.runner_idx = (f.runner_idx + 1) % RUNNERS.len();
-            }
-            KeyCode::Char(' ') if f.field == 2 => {
-                f.create_dir = !f.create_dir;
-                f.confirm_create_dir = false;
-                f.error = None;
-            }
-            KeyCode::Char(' ') if f.field == 3 => {
+            KeyCode::Right | KeyCode::Char(' ') if f.field == 3 => {
                 f.runner_idx = (f.runner_idx + 1) % RUNNERS.len();
             }
             KeyCode::Backspace => match f.field {
@@ -2383,9 +2379,8 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 Err(e) => f.error = Some(e),
             },
             KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                if !(key.modifiers.contains(KeyModifiers::ALT)
+                    ^ key.modifiers.contains(KeyModifiers::CONTROL)) =>
             {
                 match f.field {
                     0 => {
@@ -6014,13 +6009,20 @@ mod tests {
         ));
         assert!(a_rx.try_recv().is_err());
 
-        // Editing Folder after confirmation resets the auto-armed mkdir flag.
-        handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        // Pasting into Folder after confirmation resets the auto-armed mkdir flag.
+        if let Some(ref mut modal) = st.modal {
+            paste_into_modal(modal, "/extra");
+        }
         assert!(matches!(
             st.modal,
-            Some(ModalState::NewProject(ref f)) if !f.create_dir && !f.confirm_create_dir
+            Some(ModalState::NewProject(ref f))
+                if !f.create_dir
+                    && !f.confirm_create_dir
+                    && f.dir == "/tmp/desk-nonexistent-proj-xyz/extra"
         ));
-        handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        for _ in 0.."/extra".len() {
+            handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        }
 
         // Alt+m toggles Create dir directly from the Folder field without typing 'm' into dir.
         handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
@@ -6028,13 +6030,22 @@ mod tests {
             st.modal,
             Some(ModalState::NewProject(ref f)) if f.create_dir && f.dir == "/tmp/desk-nonexistent-proj-xyz"
         ));
-
-        // Tab to Create dir: Left/Right/Space toggle cleanly, then Enter dispatches ActionCmd::NewProject!
+        // Alt+m again turns it back off, and Left/Right/Space on Create dir row toggle cleanly.
+        handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if !f.create_dir));
         handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if f.create_dir));
         handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
         assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if !f.create_dir));
-        handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if f.create_dir));
+
+        // Enter twice on a nonexistent folder arms and then dispatches ActionCmd::NewProject!
+        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(matches!(
+            st.modal,
+            Some(ModalState::NewProject(ref f)) if f.create_dir && f.confirm_create_dir
+        ));
+        assert!(a_rx.try_recv().is_err());
         handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
         assert!(st.modal.is_none());
 
