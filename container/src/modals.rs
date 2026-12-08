@@ -33,6 +33,7 @@ pub struct NewProjectForm {
     pub name: String,
     pub dir: String,
     pub create_dir: bool,
+    pub confirm_create_dir: bool,
     pub runner_idx: usize,
     pub field: usize, // 0=name, 1=dir, 2=create_dir, 3=runner
     pub error: Option<String>,
@@ -44,6 +45,7 @@ impl NewProjectForm {
             name: String::new(),
             dir: String::new(),
             create_dir: false,
+            confirm_create_dir: false,
             runner_idx: 0,
             field: 0,
             error: None,
@@ -73,18 +75,13 @@ impl NewProjectForm {
         !expanded.is_empty() && std::path::Path::new(&expanded).is_dir()
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate_fields(&self) -> Result<(), String> {
         if !is_valid_name(&self.name) {
             return Err("Use lowercase letters, digits, dot, dash or underscore (max 48).".into());
         }
         let expanded = self.expanded_dir();
         if expanded.is_empty() {
             return Err("Give the project folder path (e.g. ~/my-project).".into());
-        }
-        if !std::path::Path::new(&expanded).is_dir() && !self.create_dir {
-            return Err(format!(
-                "{expanded} does not exist — toggle Create dir (Space) to mkdir -p it."
-            ));
         }
         Ok(())
     }

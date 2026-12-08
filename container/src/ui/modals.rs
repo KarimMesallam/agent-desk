@@ -312,7 +312,7 @@ fn render_remove_project(frame: &mut Frame, area: Rect, state: &AppState, f: &Re
 fn render_new_project(frame: &mut Frame, area: Rect, state: &AppState, f: &NewProjectForm) {
     let rect = centered(area, 78, 15);
     frame.render_widget(Clear, rect);
-    let block = modal_block("New Project (Tab/↑↓: field · Space: toggle · Enter: register · Esc: cancel)");
+    let block = modal_block("New Project (Tab/↑↓: field · Alt+m: mkdir · Enter: register · Esc: cancel)");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
@@ -329,7 +329,7 @@ fn render_new_project(frame: &mut Frame, area: Rect, state: &AppState, f: &NewPr
     } else if f.create_dir {
         "+ will create folder (mkdir -p)"
     } else {
-        "⚠ missing — Space on Create dir"
+        "⚠ missing — Enter twice or Alt+m to create"
     };
 
     let mut lines = vec![
@@ -344,7 +344,7 @@ fn render_new_project(frame: &mut Frame, area: Rect, state: &AppState, f: &NewPr
                 "[ ] use existing folder".to_string()
             },
             f.field == 2,
-            "Space toggle",
+            "Space / ←→ / Alt+m",
         ),
         field_line(
             "Runner",
@@ -366,6 +366,12 @@ fn render_new_project(frame: &mut Frame, area: Rect, state: &AppState, f: &NewPr
         lines.push(Line::from(Span::styled(
             format!(" ✕ {err}"),
             Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+        )));
+    } else if f.confirm_create_dir && !f.dir_exists() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" ℹ {} does not exist — press Enter again to create it (mkdir -p), or edit Folder.", expanded),
+            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
         )));
     } else {
         lines.push(Line::from(""));

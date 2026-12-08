@@ -2318,8 +2318,18 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
         },
         ModalState::NewProject(f) => match key.code {
             KeyCode::Esc => return,
+            KeyCode::Char('m' | 'M') if key.modifiers.contains(KeyModifiers::ALT) => {
+                f.create_dir = !f.create_dir;
+                f.confirm_create_dir = false;
+                f.error = None;
+            }
             KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 4,
             KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 3) % 4,
+            KeyCode::Left | KeyCode::Right if f.field == 2 => {
+                f.create_dir = !f.create_dir;
+                f.confirm_create_dir = false;
+                f.error = None;
+            }
             KeyCode::Left if f.field == 3 => {
                 f.runner_idx = (f.runner_idx + RUNNERS.len() - 1) % RUNNERS.len();
             }
@@ -2328,6 +2338,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             }
             KeyCode::Char(' ') if f.field == 2 => {
                 f.create_dir = !f.create_dir;
+                f.confirm_create_dir = false;
                 f.error = None;
             }
             KeyCode::Char(' ') if f.field == 3 => {
@@ -2341,11 +2352,22 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 1 => {
                     f.dir.pop();
                     f.error = None;
+                    if f.confirm_create_dir {
+                        f.create_dir = false;
+                        f.confirm_create_dir = false;
+                    }
                 }
                 _ => {}
             },
-            KeyCode::Enter => match f.validate() {
+            KeyCode::Enter => match f.validate_fields() {
                 Ok(()) => {
+                    if !f.dir_exists() && !f.create_dir {
+                        f.create_dir = true;
+                        f.confirm_create_dir = true;
+                        f.error = None;
+                        state.modal = Some(modal);
+                        return;
+                    }
                     let name = f.name.clone();
                     let dir = f.expanded_dir();
                     let runner = f.selected_runner().to_string();
@@ -2360,17 +2382,27 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 }
                 Err(e) => f.error = Some(e),
             },
-            KeyCode::Char(c) => match f.field {
-                0 => {
-                    f.name.push(c);
-                    f.error = None;
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                match f.field {
+                    0 => {
+                        f.name.push(c);
+                        f.error = None;
+                    }
+                    1 => {
+                        f.dir.push(c);
+                        f.error = None;
+                        if f.confirm_create_dir {
+                            f.create_dir = false;
+                            f.confirm_create_dir = false;
+                        }
+                    }
+                    _ => {}
                 }
-                1 => {
-                    f.dir.push(c);
-                    f.error = None;
-                }
-                _ => {}
-            },
+            }
             _ => {}
         },
         ModalState::RemoveProject(f) => match key.code {
@@ -5973,14 +6005,36 @@ mod tests {
             handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
         }
 
-        // Submitting without Create dir toggled must fail validation (safety against typos).
+        // First Enter on a nonexistent folder arms 2-step confirmation (safety against typos)
+        // instead of dispatching immediately.
         handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if f.error.is_some()));
+        assert!(matches!(
+            st.modal,
+            Some(ModalState::NewProject(ref f)) if f.create_dir && f.confirm_create_dir && f.error.is_none()
+        ));
         assert!(a_rx.try_recv().is_err());
 
-        // Tab to Create dir, Space to toggle, Enter dispatches ActionCmd::NewProject!
+        // Editing Folder after confirmation resets the auto-armed mkdir flag.
+        handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(matches!(
+            st.modal,
+            Some(ModalState::NewProject(ref f)) if !f.create_dir && !f.confirm_create_dir
+        ));
+        handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+
+        // Alt+m toggles Create dir directly from the Folder field without typing 'm' into dir.
+        handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        assert!(matches!(
+            st.modal,
+            Some(ModalState::NewProject(ref f)) if f.create_dir && f.dir == "/tmp/desk-nonexistent-proj-xyz"
+        ));
+
+        // Tab to Create dir: Left/Right/Space toggle cleanly, then Enter dispatches ActionCmd::NewProject!
         handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if !f.create_dir));
         handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if f.create_dir));
         handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
         assert!(st.modal.is_none());
 
