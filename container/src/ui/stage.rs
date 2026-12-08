@@ -302,12 +302,32 @@ pub fn render(
                 "You can keep browsing other streams while this finishes.",
             );
         } else if label == "Parked" {
+            let server_offline = state
+                .fleet
+                .usage
+                .harnesses
+                .iter()
+                .find(|h| h.id == stream.agent)
+                .is_some_and(|h| h.health.as_ref().is_some_and(|hh| !hh.online));
+            let detail = if server_offline {
+                format!(
+                    "⚠ {} server offline — start the local server first, or press Alt+s to switch harness.",
+                    stream.agent
+                )
+            } else {
+                "Its conversation is saved on disk and ready to resume.".into()
+            };
+            let hint = if server_offline {
+                "Press Alt+s to switch harness, r to retry restore, or Alt+x to remove."
+            } else {
+                "Press r to restore, or Alt+x to remove from Desk."
+            };
             render_status_card(
                 frame,
                 inner,
                 &format!("{} is parked", stream.id),
-                "Its conversation is saved on disk and ready to resume.",
-                "Press r to restore, or Alt+x to remove from Desk.",
+                &detail,
+                hint,
             );
         } else if !stream.in_desk {
             render_status_card(
@@ -318,8 +338,25 @@ pub fn render(
                 "Press Alt+x → M to move into Desk, or e to end the tab.",
             );
         } else {
+            let server_offline = state
+                .fleet
+                .usage
+                .harnesses
+                .iter()
+                .find(|h| h.id == stream.agent)
+                .is_some_and(|h| h.health.as_ref().is_some_and(|hh| !hh.online));
             let stopped_n = state.fleet.stopped_unparked_ids().len();
-            let hint = if stopped_n > 1 {
+            let detail = if server_offline {
+                format!(
+                    "⚠ {} server offline — start the local model server, or switch harness (Alt+s).",
+                    stream.agent
+                )
+            } else {
+                stream.dir.as_deref().unwrap_or("").to_string()
+            };
+            let hint = if server_offline {
+                "Press Alt+s to switch harness, r to retry restore, or Alt+x to remove.".into()
+            } else if stopped_n > 1 {
                 format!(
                     "Press r to restore, a to restore all {stopped_n} stopped streams, or Alt+x to remove."
                 )
@@ -330,7 +367,7 @@ pub fn render(
                 frame,
                 inner,
                 &format!("{} is stopped ({})", stream.id, stream.state),
-                stream.dir.as_deref().unwrap_or(""),
+                &detail,
                 &hint,
             );
         }
