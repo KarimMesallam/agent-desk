@@ -177,6 +177,14 @@ pub fn render(
                     .fg(Color::Rgb(0xC4, 0xC9, 0xD2))
                     .bg(Color::Rgb(0x26, 0x2B, 0x33)),
             ));
+        } else if stream.pane_in_mode {
+            right_spans.push(Span::styled(
+                " SCROLLING (copy-mode · type or q to return) ",
+                Style::default()
+                    .fg(theme::GROUND)
+                    .bg(theme::CORAL)
+                    .add_modifier(Modifier::BOLD),
+            ));
         } else if scroll_offset > 0 {
             right_spans.push(Span::styled(
                 format!(" SCROLLING +{scroll_offset} (Shift+PgDn/type to return) "),

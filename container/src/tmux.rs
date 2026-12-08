@@ -15,6 +15,7 @@ pub struct TmuxSessionFact {
     pub command: String,
     pub desk_mark: String,
     pub desk_note: String,
+    pub pane_in_mode: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +38,18 @@ impl TmuxClient {
         c
     }
 
+    /// Exit tmux copy-mode on `pane_id` if active (100% no-op when not in copy-mode; never injects text).
+    #[cfg(not(test))]
+    pub fn cancel_copy_mode(&self, pane_id: &str) {
+        let _ = self
+            .cmd()
+            .args(["send-keys", "-t", pane_id, "-X", "cancel"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
     /// Read all open tmux sessions, marks, and agent panes in ONE single tmux invocation (~3.7 ms).
     /// Folds `_desk_v_*` grouped views onto their target session group.
     pub fn list_sessions(&self) -> HashMap<String, TmuxSessionFact> {
@@ -46,7 +59,7 @@ impl TmuxClient {
                 "list-panes",
                 "-a",
                 "-F",
-                "#{session_name}\t#{session_group}\t#{session_attached}\t#{session_activity}\t#{pane_id}\t#{@desk_agent}\t#{pane_current_command}\t#{@desk}\t#{@desk_note}",
+                "#{session_name}\t#{session_group}\t#{session_attached}\t#{session_activity}\t#{pane_id}\t#{@desk_agent}\t#{pane_current_command}\t#{@desk}\t#{@desk_note}\t#{pane_in_mode}",
             ])
             .output();
         let Ok(out) = out else {
@@ -73,6 +86,7 @@ impl TmuxClient {
             let command = parts[6];
             let desk_mark = parts[7];
             let desk_note = parts[8];
+            let pane_in_mode = parts.get(9).is_some_and(|v| *v != "0" && !v.is_empty());
 
             if name.starts_with(VIEW_PREFIX) {
                 if !group.is_empty() {
@@ -96,6 +110,7 @@ impl TmuxClient {
                     if (pane_num < cur_num || marked_agent) && !*has_marked {
                         fact.pane_id = pane_id.to_string();
                         fact.command = command.to_string();
+                        fact.pane_in_mode = pane_in_mode;
                         if marked_agent {
                             *has_marked = true;
                         }
@@ -110,6 +125,7 @@ impl TmuxClient {
                             command: command.to_string(),
                             desk_mark: desk_mark.to_string(),
                             desk_note: desk_note.to_string(),
+                            pane_in_mode,
                         },
                         marked_agent,
                         group.to_string(),

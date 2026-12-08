@@ -383,6 +383,7 @@ fn read_local_snapshot_with_screens(
             worktree: entry.worktree.clone(),
             busy_since: None,
             finished_epoch,
+            pane_in_mode: fact.is_some_and(|f| f.pane_in_mode),
         });
     }
 
@@ -842,6 +843,9 @@ fn enrich_tmux_names(snap: &mut CockpitSnapshot, tmux: &TmuxClient) {
             s.tmux_session = resolve_session_name(e, &sessions);
         } else if s.in_desk {
             s.tmux_session = Some(tmux_name(&s.id));
+        }
+        if let Some(ref sess) = s.tmux_session {
+            s.pane_in_mode = sessions.get(sess).is_some_and(|f| f.pane_in_mode);
         }
     }
 }

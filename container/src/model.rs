@@ -79,6 +79,8 @@ pub struct StreamInfo {
     pub busy_since: Option<Instant>,
     #[serde(skip)]
     pub finished_epoch: Option<i64>,
+    #[serde(skip)]
+    pub pane_in_mode: bool,
 }
 
 fn default_true() -> bool {
@@ -820,6 +822,9 @@ fn preserve_local_fields(
     }
     if next.worktree.is_none() {
         next.worktree = prev.worktree.clone();
+    }
+    if !next.pane_in_mode && prev.pane_in_mode && next.is_open_live() {
+        next.pane_in_mode = true;
     }
     let was_busy = prev.normalized_label() == "Working";
     let is_busy = next.normalized_label() == "Working";
@@ -2037,6 +2042,7 @@ mod tests {
             worktree: None,
             busy_since: None,
             finished_epoch: None,
+            pane_in_mode: false,
         };
         fleet.upsert_stream(mk("webapp/a", "busy", "/work/webapp"));
         fleet.upsert_stream(mk("webapp/b", "idle", "/work/webapp"));

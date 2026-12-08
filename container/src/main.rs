@@ -546,6 +546,7 @@ fn apply_action_outcome(
                 existing.pane = local.pane;
                 existing.attached = local.attached;
                 existing.touched_at = local.touched_at;
+                existing.pane_in_mode = local.pane_in_mode;
                 // Immediately reflect live <-> stopped/parked transitions (e.g. restore/park)
                 // without waiting for Phoenix's next `desk ls` poll.
                 if was_live != now_live || !now_live {
@@ -874,6 +875,7 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
                     s.attached = fact.attached;
                     s.touched_at = fact.touched_at;
                     s.pane = Some(fact.pane_id.clone());
+                    s.pane_in_mode = fact.pane_in_mode;
                 }
             }
         }
@@ -1399,6 +1401,9 @@ fn handle_input(
                 return;
             }
             if let Some(pty) = focused_pty(state, pty_pool) {
+                if matches!(state.focus, FocusTarget::Stage(_)) {
+                    exit_copy_mode_if_active(state);
+                }
                 let bytes = input_encode::encode_paste(&text, pty.mode());
                 pty.write_bytes(&bytes);
                 if matches!(state.focus, FocusTarget::Stage(_))
@@ -2123,6 +2128,22 @@ fn handle_key(
             state.pending_shell_stage.remove(&key);
         }
         if let Some(bytes) = input_encode::encode_key(key, pty.mode()) {
+            // If the tmux pane is in copy-mode and the user types a non-scroll key, exit copy-mode
+            // via `tmux send-keys -X cancel` (a 100% no-op if already exited — never injects stray keys).
+            let is_scroll_nav = matches!(
+                key.code,
+                KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if matches!(state.focus, FocusTarget::Stage(_)) && !is_scroll_nav {
+                exit_copy_mode_if_active(state);
+            }
             pty.write_bytes(&bytes);
             if matches!(state.focus, FocusTarget::Stage(_))
                 && let Some(id) = state.active_stream_id().map(str::to_string)
@@ -3906,6 +3927,27 @@ fn flush_voice_triggers(
     }
 }
 
+fn exit_copy_mode_if_active(state: &mut AppState) {
+    let Some(id) = state.active_stream_id().map(str::to_string) else {
+        return;
+    };
+    let pane_id = state
+        .fleet
+        .streams
+        .get(&id)
+        .filter(|s| s.pane_in_mode)
+        .and_then(|s| s.pane.clone());
+    if let Some(pane) = pane_id {
+        #[cfg(not(test))]
+        TmuxClient::from_env().cancel_copy_mode(&pane);
+        #[cfg(test)]
+        let _ = pane;
+        if let Some(s) = state.fleet.streams.get_mut(&id) {
+            s.pane_in_mode = false;
+        }
+    }
+}
+
 fn request_pull_mobile_screenshot(state: &mut AppState, workers: &Workers) {
     let has_target = state.focus == FocusTarget::CompanionShell
         || (state.mode != WorkspaceMode::Wall
@@ -4862,6 +4904,7 @@ mod tests {
             worktree: None,
             busy_since: None,
             finished_epoch: None,
+            pane_in_mode: false,
         };
         st.fleet.upsert_stream(mk("acme/watch", "acme", "watch", 1, "claude", "needs you: question"));
         st.fleet.upsert_stream(mk("desk/improve", "desk", "improve", 2, "agy", "busy"));
@@ -6886,6 +6929,7 @@ mod tests {
             worktree: None,
             busy_since: None,
             finished_epoch: None,
+            pane_in_mode: false,
         };
         st.fleet.streams.insert(parked_gpu.id.clone(), parked_gpu);
         request_restore_stream("acme/parked-gpu".into(), &mut st, &workers);
@@ -6939,6 +6983,7 @@ mod tests {
                 worktree: None,
                 busy_since: None,
                 finished_epoch: None,
+                pane_in_mode: false,
             },
         );
         // Existing Phoenix-synced held request and busy Claude stream must NOT be clobbered.
@@ -7700,6 +7745,7 @@ mod tests {
             worktree: None,
             busy_since: None,
             finished_epoch: None,
+            pane_in_mode: false,
         }
     }
 
