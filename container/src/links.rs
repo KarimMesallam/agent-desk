@@ -102,13 +102,9 @@ pub fn detect_and_style_links(
                     if wrap_step < 5
                         && let Some(next_x) = soft_wrap_continuation_x(
                             buf,
-                            cur_y,
-                            cur_x,
-                            px0,
-                            px1,
-                            py1,
+                            (cur_x, cur_y),
+                            (px0, px1, py1),
                             line_indent,
-                            is_url_char,
                         )
                     {
                         cur_y += 1;
@@ -175,24 +171,13 @@ fn is_label_token(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
         && (cx + 1 == px1 || buf[(cx + 1, y)].symbol() == " ")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn soft_wrap_continuation_x<F: Fn(char) -> bool>(
+fn soft_wrap_continuation_x(
     buf: &Buffer,
-    cur_y: u16,
-    cur_x: u16,
-    px0: u16,
-    px1: u16,
-    py1: u16,
+    (cur_x, cur_y): (u16, u16),
+    (px0, px1, py1): (u16, u16, u16),
     line_indent: u16,
-    is_cont_char: F,
 ) -> Option<u16> {
-    if cur_y + 1 >= py1 {
-        return None;
-    }
-    // Require the token to reach the right edge of the pane (allowing at most 1 trailing space
-    // for right-padded markdown renderers).
-    let reached_edge = cur_x == px1 || (cur_x + 1 == px1 && buf[(cur_x, cur_y)].symbol() == " ");
-    if !reached_edge {
+    if cur_x != px1 || cur_y + 1 >= py1 {
         return None;
     }
     let next_y = cur_y + 1;
@@ -205,15 +190,12 @@ fn soft_wrap_continuation_x<F: Fn(char) -> bool>(
         return None;
     }
     let sym = buf[(next_x, next_y)].symbol();
-    if sym.chars().count() != 1 || !sym.chars().next().is_some_and(is_cont_char) {
+    if sym.chars().count() != 1 || !sym.chars().next().is_some_and(is_url_char) {
         return None;
     }
-    if starts_with_scheme(buf, next_x, next_y, px1) {
-        return None;
-    }
-    if next_x > px0
-        && (is_markdown_bullet(buf, next_x, next_y, px1)
-            || is_label_token(buf, next_x, next_y, px1))
+    if starts_with_scheme(buf, next_x, next_y, px1)
+        || is_markdown_bullet(buf, next_x, next_y, px1)
+        || is_label_token(buf, next_x, next_y, px1)
     {
         return None;
     }
@@ -570,14 +552,13 @@ pub fn detect_and_style_file_links(
                     continue;
                 }
 
-                let line_indent = leading_space_indent(buf, y, px0, px1);
                 let start_x = x;
                 let mut raw = String::new();
                 let mut positions: Vec<(u16, u16)> = Vec::new();
                 let mut cur_y = y;
                 let mut cur_x = x;
 
-                for wrap_step in 0..3 {
+                for wrap_step in 0..2 {
                     while cur_x < px1 {
                         let s = buf[(cur_x, cur_y)].symbol();
                         let c = s.chars().next().unwrap_or(' ');
@@ -588,20 +569,19 @@ pub fn detect_and_style_file_links(
                         positions.push((cur_y, cur_x));
                         cur_x += UnicodeWidthStr::width(s).max(1) as u16;
                     }
-                    if wrap_step < 2
-                        && let Some(next_x) = soft_wrap_continuation_x(
-                            buf,
-                            cur_y,
-                            cur_x,
-                            px0,
-                            px1,
-                            py1,
-                            line_indent,
-                            is_file_path_char,
-                        )
+                    // Continue onto next line ONLY if the token reached the exact right edge of
+                    // the pane and the next row starts immediately with a path char at `px0`.
+                    if cur_x == px1
+                        && cur_y + 1 < py1
+                        && wrap_step == 0
+                        && buf[(px0, cur_y + 1)]
+                            .symbol()
+                            .chars()
+                            .next()
+                            .is_some_and(is_file_path_char)
                     {
                         cur_y += 1;
-                        cur_x = next_x;
+                        cur_x = px0;
                     } else {
                         break;
                     }
@@ -1941,17 +1921,32 @@ mod tests {
         assert!(hits[1].contains(5, 4));
         assert!(!hits[1].contains(2, 5));
 
-        // Negative guard: URL hitting exact right edge followed by `  Mobile:` label must NOT merge `Mobile:`.
+        // Negative guards: exact-edge URL followed immediately by `Mobile:`, `- bullet`,
+        // or a second `https://` URL must NOT merge; and a URL ending 1 col before the right edge
+        // must NOT fuse with the next row's prose.
         let exact = "  https://workstation.example.ts.net:4475/files?path=%2Fhome%2Fuser%2Fok.htm";
         let w2 = exact.len() as u16;
-        let mut buf2 = Buffer::empty(Rect::new(0, 0, w2, 3));
+        let mut buf2 = Buffer::empty(Rect::new(0, 0, w2, 6));
         buf2.set_string(0, 0, exact, Style::default());
         buf2.set_string(0, 1, "  Mobile:", Style::default());
-        buf2.set_string(0, 2, "  https://example.org/second", Style::default());
-        let hits2 = detect_and_style_links(&mut buf2, &[Rect::new(0, 0, w2, 3)], vec![]);
-        assert_eq!(hits2.len(), 2);
+        buf2.set_string(0, 2, exact, Style::default());
+        buf2.set_string(0, 3, "  - next bullet item", Style::default());
+        buf2.set_string(0, 4, exact, Style::default());
+        buf2.set_string(0, 5, "  https://example.org/second", Style::default());
+        let hits2 = detect_and_style_links(&mut buf2, &[Rect::new(0, 0, w2, 6)], vec![]);
+        assert_eq!(hits2.len(), 4, "got hits2: {hits2:?}");
         assert_eq!(hits2[0].url, exact.trim());
-        assert_eq!(hits2[1].url, "https://example.org/second");
+        assert_eq!(hits2[1].url, exact.trim());
+        assert_eq!(hits2[2].url, exact.trim());
+        assert_eq!(hits2[3].url, "https://example.org/second");
+
+        // 1-col spare before right edge must NOT join next row's prose.
+        let mut buf3 = Buffer::empty(Rect::new(0, 0, 30, 2));
+        buf3.set_string(0, 0, "Docs: https://example.com/a/b", Style::default());
+        buf3.set_string(0, 1, "is the reference.", Style::default());
+        let hits3 = detect_and_style_links(&mut buf3, &[Rect::new(0, 0, 30, 2)], vec![]);
+        assert_eq!(hits3.len(), 1);
+        assert_eq!(hits3[0].url, "https://example.com/a/b");
     }
 
     #[test]
