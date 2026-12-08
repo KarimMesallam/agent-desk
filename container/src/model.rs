@@ -528,6 +528,10 @@ impl Fleet {
         }
         if !s.is_open_live() {
             self.requests.retain(|_, r| r.stream_id != s.id);
+        } else if s.normalized_label() != "Needs you" {
+            self.requests.retain(|_, r| {
+                r.stream_id != s.id || !matches!(r.status.as_str(), "terminal" | "released")
+            });
         }
         self.streams.insert(s.id.clone(), s);
     }
@@ -614,14 +618,19 @@ impl Fleet {
     }
 
     pub fn request_for_stream(&self, stream_id: &str) -> Option<&HeldRequest> {
-        if let Some(s) = self.streams.get(stream_id)
+        let stream = self.streams.get(stream_id);
+        if let Some(s) = stream
             && !s.is_open_live()
         {
             return None;
         }
+        let needs_you = stream.is_none_or(|s| s.normalized_label() == "Needs you");
         self.requests
             .values()
-            .filter(|r| r.stream_id == stream_id)
+            .filter(|r| {
+                r.stream_id == stream_id
+                    && (needs_you || !matches!(r.status.as_str(), "terminal" | "released"))
+            })
             .max_by(|a, b| {
                 a.inserted_at
                     .as_deref()
@@ -2224,5 +2233,55 @@ mod tests {
         let gemini = fleet.usage.plans.iter().find(|p| p.id == "gemini").expect("gemini kept");
         assert_eq!(gemini.windows.len(), 1);
         assert_eq!(gemini.windows[0].used, Some(15));
+    }
+
+    #[test]
+    fn upsert_stream_evicts_terminal_and_released_requests_when_answered_in_terminal() {
+        let mut fleet = Fleet::default();
+        let make_stream = |state: &str, label: &str| -> StreamInfo {
+            serde_json::from_value(serde_json::json!({
+                "id": "proj/s1",
+                "project": "proj",
+                "name": "s1",
+                "number": 1,
+                "agent": "claude",
+                "runner": "tmux",
+                "state": state,
+                "state_label": label,
+                "in_desk": true,
+                "attached": true,
+                "steerable": true
+            }))
+            .unwrap()
+        };
+        let make_req = |id: &str, status: &str, ts: &str| HeldRequest {
+            id: id.into(),
+            stream_id: "proj/s1".into(),
+            status: status.into(),
+            questions: vec![],
+            default_answers: None,
+            deadline_at: None,
+            waits_because: None,
+            second_opinion: None,
+            second_agrees: None,
+            inserted_at: Some(ts.into()),
+        };
+
+        fleet.upsert_stream(make_stream("waiting", "Needs you"));
+        fleet.upsert_request(make_req("req-term", "terminal", "2026-12-08T15:00:00Z"));
+        assert!(fleet.request_for_stream("proj/s1").is_some());
+
+        // User answers directly in the terminal; stream moves to Working then Idle.
+        fleet.upsert_stream(make_stream("working", "Working"));
+        assert!(fleet.request_for_stream("proj/s1").is_none());
+        assert!(!fleet.requests.contains_key("req-term"));
+
+        // Same for "released" requests when stream transitions to Idle.
+        fleet.upsert_stream(make_stream("waiting", "Needs you"));
+        fleet.upsert_request(make_req("req-rel", "released", "2026-12-08T15:01:00Z"));
+        assert!(fleet.request_for_stream("proj/s1").is_some());
+        fleet.upsert_stream(make_stream("idle", "Idle"));
+        assert!(fleet.request_for_stream("proj/s1").is_none());
+        assert!(!fleet.requests.contains_key("req-rel"));
     }
 }
