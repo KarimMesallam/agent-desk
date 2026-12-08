@@ -80,13 +80,15 @@ pub fn detect_and_style_links(
                     continue;
                 }
 
-                // Collect raw URL characters across this row and up to 3 soft-wrapped continuation rows.
+                // Collect raw URL characters across this row and up to 5 soft-wrapped continuation rows
+                // (including indented wraps like Claude Code's 2-space left margin on narrow mobile screens).
+                let line_indent = leading_space_indent(buf, y, px0, px1);
                 let mut raw = String::new();
                 let mut cell_positions: Vec<(u16, u16)> = Vec::new();
                 let mut cur_y = y;
                 let mut cur_x = x;
 
-                for wrap_step in 0..4 {
+                for wrap_step in 0..6 {
                     while cur_x < px1 {
                         let sym = buf[(cur_x, cur_y)].symbol();
                         let ch = sym.chars().next().unwrap_or(' ');
@@ -97,19 +99,20 @@ pub fn detect_and_style_links(
                         cell_positions.push((cur_y, cur_x));
                         cur_x += UnicodeWidthStr::width(sym).max(1) as u16;
                     }
-                    // Continue onto next line ONLY if the URL hit the exact right edge of the pane
-                    // and the next line immediately begins with a URL character at column `px0`.
-                    if cur_x == px1
-                        && cur_y + 1 < py1
-                        && wrap_step < 3
-                        && buf[(px0, cur_y + 1)]
-                            .symbol()
-                            .chars()
-                            .next()
-                            .is_some_and(is_url_char)
+                    if wrap_step < 5
+                        && let Some(next_x) = soft_wrap_continuation_x(
+                            buf,
+                            cur_y,
+                            cur_x,
+                            px0,
+                            px1,
+                            py1,
+                            line_indent,
+                            is_url_char,
+                        )
                     {
                         cur_y += 1;
-                        cur_x = px0;
+                        cur_x = next_x;
                     } else {
                         break;
                     }
@@ -136,6 +139,85 @@ pub fn detect_and_style_links(
     }
 
     hits
+}
+
+fn leading_space_indent(buf: &Buffer, y: u16, px0: u16, px1: u16) -> u16 {
+    let limit = px0.saturating_add(8).min(px1);
+    let mut x = px0;
+    while x < limit && buf[(x, y)].symbol() == " " {
+        x += 1;
+    }
+    x - px0
+}
+
+fn is_markdown_bullet(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
+    if x + 1 >= px1 {
+        return false;
+    }
+    matches!(buf[(x, y)].symbol(), "-" | "*" | "+") && buf[(x + 1, y)].symbol() == " "
+}
+
+fn is_label_token(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
+    let mut cx = x;
+    let mut letters = 0u16;
+    while cx < px1 && letters < 24 {
+        let sym = buf[(cx, y)].symbol();
+        if sym.len() == 1 && sym.as_bytes()[0].is_ascii_alphabetic() {
+            letters += 1;
+            cx += 1;
+        } else {
+            break;
+        }
+    }
+    letters > 0
+        && cx < px1
+        && buf[(cx, y)].symbol() == ":"
+        && (cx + 1 == px1 || buf[(cx + 1, y)].symbol() == " ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn soft_wrap_continuation_x<F: Fn(char) -> bool>(
+    buf: &Buffer,
+    cur_y: u16,
+    cur_x: u16,
+    px0: u16,
+    px1: u16,
+    py1: u16,
+    line_indent: u16,
+    is_cont_char: F,
+) -> Option<u16> {
+    if cur_y + 1 >= py1 {
+        return None;
+    }
+    // Require the token to reach the right edge of the pane (allowing at most 1 trailing space
+    // for right-padded markdown renderers).
+    let reached_edge = cur_x == px1 || (cur_x + 1 == px1 && buf[(cur_x, cur_y)].symbol() == " ");
+    if !reached_edge {
+        return None;
+    }
+    let next_y = cur_y + 1;
+    let max_indent = px0.saturating_add(line_indent).saturating_add(4).min(px1);
+    let mut next_x = px0;
+    while next_x < max_indent && buf[(next_x, next_y)].symbol() == " " {
+        next_x += 1;
+    }
+    if next_x >= px1 {
+        return None;
+    }
+    let sym = buf[(next_x, next_y)].symbol();
+    if sym.chars().count() != 1 || !sym.chars().next().is_some_and(is_cont_char) {
+        return None;
+    }
+    if starts_with_scheme(buf, next_x, next_y, px1) {
+        return None;
+    }
+    if next_x > px0
+        && (is_markdown_bullet(buf, next_x, next_y, px1)
+            || is_label_token(buf, next_x, next_y, px1))
+    {
+        return None;
+    }
+    Some(next_x)
 }
 
 fn starts_with_scheme(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
@@ -488,13 +570,14 @@ pub fn detect_and_style_file_links(
                     continue;
                 }
 
+                let line_indent = leading_space_indent(buf, y, px0, px1);
                 let start_x = x;
                 let mut raw = String::new();
                 let mut positions: Vec<(u16, u16)> = Vec::new();
                 let mut cur_y = y;
                 let mut cur_x = x;
 
-                for wrap_step in 0..2 {
+                for wrap_step in 0..3 {
                     while cur_x < px1 {
                         let s = buf[(cur_x, cur_y)].symbol();
                         let c = s.chars().next().unwrap_or(' ');
@@ -505,19 +588,20 @@ pub fn detect_and_style_file_links(
                         positions.push((cur_y, cur_x));
                         cur_x += UnicodeWidthStr::width(s).max(1) as u16;
                     }
-                    // Continue onto next line ONLY if the token reached the exact right edge of
-                    // the pane and the next row starts immediately with a path char at `px0`.
-                    if cur_x == px1
-                        && cur_y + 1 < py1
-                        && wrap_step == 0
-                        && buf[(px0, cur_y + 1)]
-                            .symbol()
-                            .chars()
-                            .next()
-                            .is_some_and(is_file_path_char)
+                    if wrap_step < 2
+                        && let Some(next_x) = soft_wrap_continuation_x(
+                            buf,
+                            cur_y,
+                            cur_x,
+                            px0,
+                            px1,
+                            py1,
+                            line_indent,
+                            is_file_path_char,
+                        )
                     {
                         cur_y += 1;
-                        cur_x = px0;
+                        cur_x = next_x;
                     } else {
                         break;
                     }
@@ -1819,6 +1903,55 @@ mod tests {
         // Clickable on BOTH wrapped rows!
         assert!(hits[0].contains(10, 0));
         assert!(hits[0].contains(3, 1));
+    }
+
+    #[test]
+    fn joins_indented_soft_wrapped_urls_on_mobile_without_merging_labels_or_bullets() {
+        // Reproduces narrow mobile Claude Code output (2-space left margin, wrapped at col 76).
+        let row0 = "  Local: http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproject%2F.planni";
+        let row1 = "  ng%2F2026-12-08-model%2FTOWN_PLAN.html";
+        let row2 = "  Mobile:";
+        let row3 = "  https://workstation.example.ts.net:4475/files?path=%2Fhome%2Fuser%2Fproj%2";
+        let row4 = "  F.planning%2F2026-12-08-model%2FTOWN_PLAN.html";
+        let row5 = "  - next bullet item";
+        let width = row0.len() as u16;
+        assert_eq!(row3.len() as u16, width);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, 6));
+        for (y, text) in [row0, row1, row2, row3, row4, row5].iter().enumerate() {
+            buf.set_string(0, y as u16, text, Style::default());
+        }
+        let pane = Rect::new(0, 0, width, 6);
+        let hits = detect_and_style_links(&mut buf, &[pane], vec![]);
+
+        assert_eq!(hits.len(), 2, "got hits: {hits:?}");
+        assert_eq!(
+            hits[0].url,
+            "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproject%2F.planning%2F2026-12-08-model%2FTOWN_PLAN.html"
+        );
+        assert!(hits[0].contains(12, 0));
+        assert!(hits[0].contains(5, 1));
+        assert!(!hits[0].contains(2, 2));
+
+        assert_eq!(
+            hits[1].url,
+            "https://workstation.example.ts.net:4475/files?path=%2Fhome%2Fuser%2Fproj%2F.planning%2F2026-12-08-model%2FTOWN_PLAN.html"
+        );
+        assert!(hits[1].contains(10, 3));
+        assert!(hits[1].contains(5, 4));
+        assert!(!hits[1].contains(2, 5));
+
+        // Negative guard: URL hitting exact right edge followed by `  Mobile:` label must NOT merge `Mobile:`.
+        let exact = "  https://workstation.example.ts.net:4475/files?path=%2Fhome%2Fuser%2Fok.htm";
+        let w2 = exact.len() as u16;
+        let mut buf2 = Buffer::empty(Rect::new(0, 0, w2, 3));
+        buf2.set_string(0, 0, exact, Style::default());
+        buf2.set_string(0, 1, "  Mobile:", Style::default());
+        buf2.set_string(0, 2, "  https://example.org/second", Style::default());
+        let hits2 = detect_and_style_links(&mut buf2, &[Rect::new(0, 0, w2, 3)], vec![]);
+        assert_eq!(hits2.len(), 2);
+        assert_eq!(hits2[0].url, exact.trim());
+        assert_eq!(hits2[1].url, "https://example.org/second");
     }
 
     #[test]
