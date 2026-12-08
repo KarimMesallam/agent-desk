@@ -278,6 +278,20 @@ fn is_markdown_path(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
 }
 
+fn is_image_extension(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")
+}
+
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| is_image_extension(&ext.to_ascii_lowercase()))
+}
+
+fn is_viewable_file(path: &Path) -> bool {
+    is_image_path(path) || is_likely_text_file(path)
+}
+
 fn is_binary_extension(ext: &str) -> bool {
     matches!(
         ext,
@@ -430,7 +444,7 @@ fn resolve_file_url_path(url: &str) -> Option<(PathBuf, Option<String>)> {
         .or_else(|| url.strip_prefix("file://").map(str::to_string))?;
     let (clean_len, fragment) = extract_file_path_and_line(&raw)?;
     let path = Path::new(&raw[..clean_len]);
-    if !path.is_file() || !is_likely_text_file(path) {
+    if !path.is_file() || !is_viewable_file(path) {
         return None;
     }
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -670,6 +684,7 @@ fn extract_file_path_and_line(raw: &str) -> Option<(usize, Option<String>)> {
         .map(|(_, e)| e.to_ascii_lowercase());
 
     if let Some(ref e) = ext
+        && !is_image_extension(e)
         && is_binary_extension(e)
     {
         return None;
@@ -678,7 +693,7 @@ fn extract_file_path_and_line(raw: &str) -> Option<(usize, Option<String>)> {
     let plausible = if check_part.contains('/') {
         true
     } else if let Some(ref e) = ext {
-        is_known_text_extension(e)
+        is_known_text_extension(e) || is_image_extension(e)
     } else {
         is_known_extensionless_filename(last_seg)
     };
@@ -763,7 +778,7 @@ fn is_generic_basename(candidate: &str) -> bool {
 }
 
 fn verify_text_file(path: PathBuf) -> Option<PathBuf> {
-    if !path.is_file() || !is_likely_text_file(&path) {
+    if !path.is_file() || !is_viewable_file(&path) {
         return None;
     }
     Some(std::fs::canonicalize(&path).unwrap_or(path))
@@ -870,11 +885,12 @@ pub fn open_file_link(
     if !path.is_file() {
         return Err(format!("File not found: {abs_path}"));
     }
-    if !is_likely_text_file(path) {
-        return Err("Binary files cannot be opened in the text viewer.".into());
+    let is_image = is_image_path(path);
+    if !is_image && !is_likely_text_file(path) {
+        return Err("Binary files cannot be opened in the viewer.".into());
     }
 
-    if !is_markdown_path(path) && crate::config::code_opener() == "editor" {
+    if !is_image && !is_markdown_path(path) && crate::config::code_opener() == "editor" {
         let template = crate::config::effective_editor_cmd();
         return open_in_editor(&template, abs_path, fragment);
     }
@@ -890,6 +906,10 @@ pub fn open_file_link(
     if is_ssh_session() && std::env::var("DESK_BROWSER").ok().filter(|v| !v.trim().is_empty()).is_none() {
         crate::terminal_guard::emit_osc52(abs_path);
         return Ok("phone clipboard (path)");
+    }
+
+    if is_image {
+        return open_local_preview_file(path, None);
     }
 
     let content =
@@ -1923,6 +1943,48 @@ mod tests {
         assert!(saved.is_file());
         assert!(saved.file_name().unwrap().to_string_lossy().ends_with("-Screenshot_2026.png"));
         assert_eq!(std::fs::read(&saved).unwrap(), fake_png);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_osc8_and_plain_image_file_links_while_skipping_non_image_binaries() {
+        let tmp = std::env::temp_dir().join(format!("desk-img-links-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let scratch = tmp.join(".hidden").join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let png = scratch.join("smoke_53.png");
+        let bin = scratch.join("scene.bin");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR").unwrap();
+        std::fs::write(&bin, b"\x7fELF\x00\x00\x01binary").unwrap();
+
+        let osc8 = vec![
+            LinkHit {
+                url: format!("file://{}", png.display()),
+                spans: vec![(0, 2, 14)],
+            },
+            LinkHit {
+                url: format!("file://{}", bin.display()),
+                spans: vec![(0, 16, 25)],
+            },
+        ];
+        let line = format!("  smoke_53.png  scene.bin  {}", png.display());
+        let mut buf = make_buf(&[line.as_str()], 140);
+        let pane = Rect::new(0, 0, 140, 1);
+
+        let osc_hits = detect_and_style_links(&mut buf, &[pane], osc8);
+        let canon_png = std::fs::canonicalize(&png).unwrap();
+        assert_eq!(osc_hits.len(), 1);
+        assert_eq!(osc_hits[0].url, format!("deskfile://{}", canon_png.display()));
+
+        let file_hits = detect_and_style_file_links(
+            &mut buf,
+            &[(pane, Some(tmp.to_string_lossy().into_owned()))],
+            &[],
+            &osc_hits,
+        );
+        assert_eq!(file_hits.len(), 1);
+        assert_eq!(file_hits[0].url, format!("deskfile://{}", canon_png.display()));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
