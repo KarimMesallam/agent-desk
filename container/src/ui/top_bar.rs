@@ -268,14 +268,81 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         ));
     }
 
-    let live_span = if state.fleet.desk_connected {
-        Span::styled("│ ● live ", Style::default().fg(theme::MINT))
-    } else {
-        Span::styled("│ ○ local ", Style::default().fg(theme::MUTED))
-    };
-    right.push(live_span);
+    let is_compact = area.width < 85;
+    let mut mobile_rail_offset: u16 = 0;
+    let mut mobile_rail_w: u16 = 0;
+    let mut mobile_next_offset: u16 = 0;
+    let mut mobile_next_w: u16 = 0;
 
-    let show_settings_btn = area.width >= 60;
+    if is_compact {
+        // When the sidebar is hidden (< 85 cols), show tappable Streams (Ctrl+Space s)
+        // and Next Urgent (Ctrl+Space a) pills right in the top bar.
+        let rail_active = state.focus == crate::model::FocusTarget::Rail;
+        let rail_lbl = if area.width >= 54 {
+            " ≡ Streams "
+        } else {
+            " ≡ "
+        };
+        mobile_rail_offset = right
+            .iter()
+            .map(|s| s.content.chars().count() as u16)
+            .sum();
+        mobile_rail_w = rail_lbl.chars().count() as u16;
+        right.push(Span::styled(
+            rail_lbl,
+            Style::default()
+                .fg(if rail_active { theme::AMBER_INK } else { theme::TEXT })
+                .bg(if rail_active { theme::AMBER } else { theme::RAISED })
+                .add_modifier(if rail_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ));
+
+        let urgent_count = counts.needs_you + counts.finished;
+        let next_lbl = if urgent_count > 0 {
+            format!(" ● {urgent_count} ")
+        } else if area.width >= 54 {
+            " ● Next ".to_string()
+        } else {
+            " ● ".to_string()
+        };
+        right.push(Span::raw(" "));
+        mobile_next_offset = right
+            .iter()
+            .map(|s| s.content.chars().count() as u16)
+            .sum();
+        mobile_next_w = next_lbl.chars().count() as u16;
+        right.push(Span::styled(
+            next_lbl,
+            Style::default()
+                .fg(if urgent_count > 0 {
+                    theme::AMBER_INK
+                } else {
+                    theme::QUIET
+                })
+                .bg(if urgent_count > 0 {
+                    theme::AMBER
+                } else {
+                    theme::RAISED
+                })
+                .add_modifier(if urgent_count > 0 {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ));
+    } else {
+        let live_span = if state.fleet.desk_connected {
+            Span::styled("│ ● live ", Style::default().fg(theme::MINT))
+        } else {
+            Span::styled("│ ○ local ", Style::default().fg(theme::MUTED))
+        };
+        right.push(live_span);
+    }
+
+    let show_settings_btn = area.width >= 64;
     let settings_offset_in_right: u16 = right
         .iter()
         .map(|s| s.content.chars().count() as u16)
@@ -297,6 +364,26 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         state.hit_regions.push(HitRegion {
             rect: Rect::new(usage_x, area.y, usage_w, 1),
             target: ClickTarget::TopBarUsage,
+        });
+    }
+    if mobile_rail_w > 0 {
+        let rx = area
+            .x
+            .saturating_add((left_len + pad) as u16)
+            .saturating_add(mobile_rail_offset);
+        state.hit_regions.push(HitRegion {
+            rect: Rect::new(rx, area.y, mobile_rail_w, 1),
+            target: ClickTarget::TopBarToggleRail,
+        });
+    }
+    if mobile_next_w > 0 {
+        let nx = area
+            .x
+            .saturating_add((left_len + pad) as u16)
+            .saturating_add(mobile_next_offset);
+        state.hit_regions.push(HitRegion {
+            rect: Rect::new(nx, area.y, mobile_next_w, 1),
+            target: ClickTarget::TopBarNextUrgent,
         });
     }
     if settings_w > 0 {

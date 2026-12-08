@@ -1100,12 +1100,10 @@ fn clear_prompt_outcome(
         return None;
     }
     let is_pi = crate::config::harness_is_pi_like(&stream.agent);
-    if stream.normalized_label() == "Needs you"
-        || (!is_pi && stream.normalized_label() == "Working")
-    {
+    if stream.normalized_label() == "Needs you" {
         state.pending_prompt_clear = None;
         state.toast = Some(Toast::info(
-            "Agent is busy or waiting on a dialog — use Esc or Ctrl+C directly",
+            "Agent is waiting on a dialog — use Esc or Ctrl+C directly",
         ));
         return None;
     }
@@ -1117,6 +1115,15 @@ fn clear_prompt_outcome(
         state.pending_prompt_clear = None;
         state.toast = Some(Toast::info("Terminal not attached yet"));
         return None;
+    }
+    // While a non-Pi agent is actively Working, clear its input textbox with Ctrl+E + Ctrl+U
+    // (readline kill-line) so we NEVER send Ctrl+C and never interrupt the running turn!
+    if !is_pi && stream.normalized_label() == "Working" {
+        state.pending_prompt_clear = None;
+        state.draft_streams.remove(&stream.id);
+        state.typed_draft_streams.remove(&stream.id);
+        state.toast = Some(Toast::info("Cleared input line (agent still working)"));
+        return Some(("stage", b"\x05\x15".to_vec()));
     }
     // Debounce double-taps / auto-repeat so a second Ctrl+C can never land on an already-cleared prompt.
     if state
@@ -3553,6 +3560,16 @@ fn handle_mouse(
                     ClickTarget::TopBarWallToggle => {
                         state.selection = None;
                         toggle_wall(state);
+                        return;
+                    }
+                    ClickTarget::TopBarToggleRail => {
+                        state.selection = None;
+                        if state.focus == FocusTarget::Rail {
+                            state.rail_skim_force = false;
+                            state.focus = FocusTarget::Stage(state.active_slot);
+                        } else {
+                            state.focus_rail();
+                        }
                         return;
                     }
                     ClickTarget::TopBarNextUrgent => {
@@ -8215,12 +8232,19 @@ mod tests {
         assert!(matches!(next_prompt_clear_action(stuck, &mut stalled), PromptClearAction::Send(_)));
         assert_eq!(next_prompt_clear_action(stuck, &mut stalled), PromptClearAction::Stalled);
 
-        // 6) Alt+c refuses while agent is Working or Needs you (never interrupts a run or menu).
+        // 6) Alt+c while agent is Working sends safe Ctrl+E+Ctrl+U (never Ctrl+C!),
+        //    and refuses while Needs you (waiting on an interactive dialog).
         let mut st = sample_state();
         st.focus = FocusTarget::Stage(0);
         let active_id = st.active_stream_id().expect("sample_state active stream").to_string();
         st.fleet.streams.get_mut(&active_id).unwrap().state = "busy".into();
         st.fleet.streams.get_mut(&active_id).unwrap().state_label = "Working".into();
+        assert_eq!(
+            clear_prompt_outcome(&mut st, false, None, None, true),
+            Some(("stage", b"\x05\x15".to_vec())),
+            "Alt+c while Working should clear textbox with Ctrl+E+Ctrl+U without Ctrl+C"
+        );
+        st.fleet.streams.get_mut(&active_id).unwrap().state_label = "Needs you".into();
         let (a_tx, _a_rx) = bounded(8);
         let (g_tx, _g_rx) = bounded(8);
         let workers = Workers { action_tx: a_tx, git_tx: g_tx };
@@ -8231,7 +8255,7 @@ mod tests {
         assert!(
             st.toast
                 .as_ref()
-                .is_some_and(|t| t.text.contains("busy or waiting")),
+                .is_some_and(|t| t.text.contains("waiting on a dialog")),
             "expected safety toast, got {:?}",
             st.toast
         );

@@ -945,6 +945,7 @@ pub enum ClickTarget {
     ShellDismissBanner,
     InspectorTab(InspectorTab),
     TopBarWallToggle,
+    TopBarToggleRail,
     TopBarNextUrgent,
     TopBarUsage,
     TopBarSettings,
