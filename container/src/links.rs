@@ -1496,19 +1496,82 @@ pub fn mobile_bridge_url() -> String {
         .unwrap_or_else(|| "http://127.0.0.1:19876".to_string())
 }
 
-/// Rewrite `http(s)://localhost...` or `http(s)://127.0.0.1...` URLs to the SSH server's IP
-/// (3rd field of `$SSH_CONNECTION`, e.g. the host's Tailscale IP) so links openable on the host
-/// also resolve from a remote phone browser.
-pub fn rewrite_localhost_for_ssh(url: &str, ssh_connection: Option<&str>) -> String {
-    let Some(conn) = ssh_connection else {
-        return url.to_string();
-    };
-    let Some(server_ip) = conn.split_whitespace().nth(2) else {
-        return url.to_string();
-    };
-    if server_ip.is_empty() || matches!(server_ip, "127.0.0.1" | "::1" | "localhost") {
-        return url.to_string();
+/// Parse `tailscale serve status` output into `local_port -> "https://<magicdns>[:<serve_port>]"`
+/// (preferring a same-port mapping if a local port is exposed on multiple tailscale ports).
+fn parse_tailscale_serve_map(output: &str) -> HashMap<u16, String> {
+    let mut map: HashMap<u16, String> = HashMap::new();
+    let mut current_base: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            let base = trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_string();
+            current_base = (!base.is_empty()).then_some(base);
+            continue;
+        }
+        if let Some(ref base) = current_base
+            && let Some(idx) = trimmed.find("proxy ")
+        {
+            let target = trimmed[idx + 6..].trim();
+            let port_str = target
+                .strip_prefix("http://127.0.0.1:")
+                .or_else(|| target.strip_prefix("http://localhost:"))
+                .or_else(|| target.strip_prefix("https://127.0.0.1:"))
+                .or_else(|| target.strip_prefix("https://localhost:"))
+                .and_then(|s| s.split(['/', ' ', '\t']).next());
+            if let Some(Ok(local_port)) = port_str.map(str::parse::<u16>) {
+                let same_port = base.ends_with(&format!(":{local_port}"));
+                if same_port || !map.contains_key(&local_port) {
+                    map.insert(local_port, base.clone());
+                }
+            }
+        }
     }
+    map
+}
+
+#[cfg(not(test))]
+fn cached_tailscale_serve_map() -> &'static HashMap<u16, String> {
+    static SERVE_MAP: OnceLock<HashMap<u16, String>> = OnceLock::new();
+    SERVE_MAP.get_or_init(|| {
+        let Ok(out) = Command::new("tailscale")
+            .args(["serve", "status"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return HashMap::new();
+        };
+        if !out.status.success() {
+            return HashMap::new();
+        }
+        parse_tailscale_serve_map(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+/// Rewrite `http(s)://localhost...` or `http(s)://127.0.0.1...` URLs for remote SSH clients:
+/// 1) If the local port is published via `tailscale serve`, rewrite to its HTTPS MagicDNS URL
+///    (e.g. `http://127.0.0.1:4475/files?...` -> `https://host.ts.net:4475/files?...`).
+/// 2) Otherwise fall back to the SSH server's IP (3rd field of `$SSH_CONNECTION`).
+pub fn rewrite_localhost_for_ssh(url: &str, ssh_connection: Option<&str>) -> String {
+    #[cfg(not(test))]
+    let serve_map = cached_tailscale_serve_map();
+    #[cfg(test)]
+    let empty_map = HashMap::new();
+    #[cfg(test)]
+    let serve_map = &empty_map;
+    rewrite_localhost_for_ssh_with_serves(url, ssh_connection, serve_map)
+}
+
+fn rewrite_localhost_for_ssh_with_serves(
+    url: &str,
+    ssh_connection: Option<&str>,
+    serve_map: &HashMap<u16, String>,
+) -> String {
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https://", r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -1525,6 +1588,29 @@ pub fn rewrite_localhost_for_ssh(url: &str, ssh_connection: Option<&str>) -> Str
         return url.to_string();
     };
     if !tail.is_empty() && !matches!(tail.as_bytes()[0], b':' | b'/' | b'?' | b'#') {
+        return url.to_string();
+    }
+
+    // 1) Prefer a verified `tailscale serve` HTTPS proxy for this local port.
+    if let Some(port_and_path) = tail.strip_prefix(':') {
+        let port_end = port_and_path
+            .find(['/', '?', '#'])
+            .unwrap_or(port_and_path.len());
+        if let Ok(port) = port_and_path[..port_end].parse::<u16>()
+            && let Some(ts_base) = serve_map.get(&port)
+        {
+            return format!("{ts_base}{}", &port_and_path[port_end..]);
+        }
+    }
+
+    // 2) Fallback: rewrite host to SSH server IP (3rd field of `$SSH_CONNECTION`).
+    let Some(conn) = ssh_connection else {
+        return url.to_string();
+    };
+    let Some(server_ip) = conn.split_whitespace().nth(2) else {
+        return url.to_string();
+    };
+    if server_ip.is_empty() || matches!(server_ip, "127.0.0.1" | "::1" | "localhost") {
         return url.to_string();
     }
     let host = if server_ip.contains(':') {
@@ -1912,6 +1998,31 @@ mod tests {
             "Screenshot_2026-12-07.png"
         );
         assert_eq!(sanitize_upload_filename("...hidden"), "hidden.png");
+
+        // Tailscale serve status mapping prefers same-port HTTPS URL when exposed on multiple ports.
+        let ts_out = "\
+https://mybox.tail123.ts.net:8477 (tailnet only)
+|-- / proxy http://127.0.0.1:4475
+
+https://mybox.tail123.ts.net:4475 (tailnet only)
+|-- / proxy http://127.0.0.1:4475
+
+https://mybox.tail123.ts.net:7456 (tailnet only)
+|-- / proxy http://127.0.0.1:7456
+";
+        let serves = parse_tailscale_serve_map(ts_out);
+        assert_eq!(
+            rewrite_localhost_for_ssh_with_serves(
+                "http://127.0.0.1:4475/files?path=%2Ftmp%2Findex.html",
+                ssh,
+                &serves
+            ),
+            "https://mybox.tail123.ts.net:4475/files?path=%2Ftmp%2Findex.html"
+        );
+        assert_eq!(
+            rewrite_localhost_for_ssh_with_serves("http://localhost:7456/demo", ssh, &serves),
+            "https://mybox.tail123.ts.net:7456/demo"
+        );
     }
 
     #[test]
