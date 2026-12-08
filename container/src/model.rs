@@ -498,6 +498,22 @@ impl Fleet {
                 next.gpu_holder = self.usage.gpu_holder.take();
             }
         }
+        if !self.usage.plans.is_empty() {
+            let prev_plans = std::mem::take(&mut self.usage.plans);
+            for prev in prev_plans {
+                if prev.windows.is_empty() {
+                    continue;
+                }
+                if let Some(incoming) = next.plans.iter_mut().find(|p| p.id == prev.id) {
+                    if incoming.windows.is_empty() {
+                        incoming.windows = prev.windows;
+                        incoming.read = prev.read;
+                    }
+                } else {
+                    next.plans.push(prev);
+                }
+            }
+        }
         self.usage = next;
     }
 
@@ -2152,5 +2168,61 @@ mod tests {
             "  │ col1 │ col2 │\n  │ val1 │ val2 │"
         );
         assert!(extract_quote_block_at(&buf, pane, 2, 4).is_none());
+    }
+
+    #[test]
+    fn apply_usage_preserves_existing_plans_when_incoming_probe_is_empty_or_omitted() {
+        let mut fleet = Fleet::default();
+        fleet.apply_usage(UsageState {
+            plans: vec![
+                UsagePlan {
+                    id: "claude".into(),
+                    name: "Claude".into(),
+                    read: Some("read just now".into()),
+                    windows: vec![UsageWindow {
+                        name: "7-day".into(),
+                        used: Some(42),
+                        resets_at: None,
+                        reset: false,
+                        detail: None,
+                        pace: None,
+                    }],
+                },
+                UsagePlan {
+                    id: "gemini".into(),
+                    name: "Gemini (agy)".into(),
+                    read: Some("read just now".into()),
+                    windows: vec![UsageWindow {
+                        name: "weekly".into(),
+                        used: Some(15),
+                        resets_at: None,
+                        reset: false,
+                        detail: None,
+                        pace: None,
+                    }],
+                },
+            ],
+            ..UsageState::default()
+        });
+
+        // Next update has Claude with empty windows (transient probe failure) and omits Gemini.
+        fleet.apply_usage(UsageState {
+            plans: vec![UsagePlan {
+                id: "claude".into(),
+                name: "Claude".into(),
+                read: None,
+                windows: vec![],
+            }],
+            ..UsageState::default()
+        });
+
+        let claude = fleet.usage.plans.iter().find(|p| p.id == "claude").expect("claude kept");
+        assert_eq!(claude.windows.len(), 1);
+        assert_eq!(claude.windows[0].used, Some(42));
+        assert_eq!(claude.read.as_deref(), Some("read just now"));
+
+        let gemini = fleet.usage.plans.iter().find(|p| p.id == "gemini").expect("gemini kept");
+        assert_eq!(gemini.windows.len(), 1);
+        assert_eq!(gemini.windows[0].used, Some(15));
     }
 }

@@ -5415,14 +5415,177 @@ def _try_phoenix_usage() -> dict | None:
     return None
 
 
+def _live_usage_cache_file() -> Path:
+    return home() / "usage_live_cache.json"
+
+
+def _load_live_usage_cache() -> dict[str, tuple[datetime.datetime, list[dict]]]:
+    path = _live_usage_cache_file()
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[datetime.datetime, list[dict]]] = {}
+    for plan_id, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        rdt = _parse_iso_utc(entry.get("read_at"))
+        raw_wins = entry.get("windows")
+        if rdt is None or not isinstance(raw_wins, list) or not raw_wins:
+            continue
+        wins: list[dict] = []
+        for w in raw_wins:
+            if not isinstance(w, dict) or not isinstance(w.get("name"), str):
+                continue
+            used = w.get("used")
+            if not isinstance(used, (int, float)):
+                continue
+            resets_dt = _parse_iso_utc(w.get("resets_at"))
+            length = w.get("length")
+            if not isinstance(length, int):
+                length = _window_length_secs(str(plan_id), w["name"], resets_dt)
+            wins.append(
+                {
+                    "name": w["name"],
+                    "used": round(used),
+                    "resets_at": resets_dt,
+                    "length": length,
+                }
+            )
+        if wins:
+            out[str(plan_id)] = (rdt, wins)
+    return out
+
+
+def _save_live_usage_cache(
+    live_claude: dict[str, tuple[datetime.datetime, list[dict]]],
+    live_gemini: list[dict],
+    now: datetime.datetime,
+) -> None:
+    if not live_claude and not live_gemini:
+        return
+    path = _live_usage_cache_file()
+    existing: dict = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+
+    for plan_id, (rdt, wins) in live_claude.items():
+        if not wins:
+            continue
+        existing[plan_id] = {
+            "read_at": _format_iso_utc(rdt),
+            "windows": [
+                {
+                    "name": w["name"],
+                    "used": w["used"],
+                    "resets_at": _format_iso_utc(w.get("resets_at")),
+                    "length": w.get("length"),
+                }
+                for w in wins
+            ],
+        }
+    if live_gemini:
+        existing["gemini"] = {
+            "read_at": _format_iso_utc(now),
+            "windows": [
+                {
+                    "name": w["name"],
+                    "used": w["used"],
+                    "resets_at": _format_iso_utc(w.get("resets_at")),
+                    "length": w.get("length"),
+                }
+                for w in live_gemini
+            ],
+        }
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _render_cached_plan_windows(
+    plan_id: str,
+    rdt: datetime.datetime,
+    raw_wins: list[dict],
+    plan_db: dict[str, list[tuple[datetime.datetime, float, datetime.datetime | None]]],
+    now: datetime.datetime,
+) -> list[dict]:
+    windows_out: list[dict] = []
+    for w in raw_wins:
+        resets_dt = w.get("resets_at")
+        hist = [
+            (t, val)
+            for t, val, res in plan_db.get(w["name"], [])
+            if (res == resets_dt)
+            or (res and resets_dt and abs((res - resets_dt).total_seconds()) < 120)
+        ]
+        hist.append((rdt, float(w["used"])))
+        is_reset = bool(resets_dt and resets_dt <= now)
+        windows_out.append(
+            {
+                "name": w["name"],
+                "used": w["used"],
+                "resets_at": _format_iso_utc(resets_dt),
+                "reset": is_reset,
+                "detail": None,
+                "pace": None
+                if is_reset
+                else _compute_pace(w["used"], resets_dt, w["length"], hist, now),
+            }
+        )
+    return windows_out
+
+
 def collect_usage(refresh: bool = False) -> dict:
     """Collect clean per-harness consumption across Claude, Gemini (agy), Codex, OpenCode, OpenRouter, and configured custom harnesses."""
     now = datetime.datetime.now(datetime.UTC)
     fleet_counts, gpu_holder = _harness_fleet_summary()
+    cached_live = _load_live_usage_cache()
 
     if not refresh:
         live = _try_phoenix_usage()
         if live is not None:
+            if cached_live and isinstance(live.get("plans"), list):
+                db_data = _read_db_usage_readings()
+                by_id = {p.get("id"): p for p in live["plans"] if isinstance(p, dict)}
+                for plan_id, (rdt, raw_wins) in cached_live.items():
+                    existing = by_id.get(plan_id)
+                    if existing is None:
+                        display = (
+                            "Claude"
+                            if plan_id == "claude"
+                            else "Gemini (agy)"
+                            if plan_id == "gemini"
+                            else f"Claude {plan_id.title()}"
+                        )
+                        live["plans"].append(
+                            {
+                                "id": plan_id,
+                                "name": display,
+                                "read": _ago_label(rdt, now),
+                                "windows": _render_cached_plan_windows(
+                                    plan_id, rdt, raw_wins, db_data.get(plan_id, {}), now
+                                ),
+                            }
+                        )
+                    elif not existing.get("windows"):
+                        existing["read"] = _ago_label(rdt, now)
+                        existing["windows"] = _render_cached_plan_windows(
+                            plan_id, rdt, raw_wins, db_data.get(plan_id, {}), now
+                        )
             return _attach_harness_summary(live, fleet_counts, gpu_holder, "phoenix", now)
 
     db_data = _read_db_usage_readings()
@@ -5431,6 +5594,9 @@ def collect_usage(refresh: bool = False) -> dict:
     if refresh:
         live_gemini = _probe_live_gemini(now)
         live_claude = _probe_live_claude(now)
+        if live_claude or live_gemini:
+            _save_live_usage_cache(live_claude, live_gemini, now)
+            cached_live = _load_live_usage_cache()
 
     codex_read_at, codex_wins = _read_codex_latest_rate_limits()
 
@@ -5441,8 +5607,8 @@ def collect_usage(refresh: bool = False) -> dict:
         ("openrouter", "OpenRouter"),
     ]
     known_ids = {p[0] for p in plan_defs}
-    # Dynamically include any scoped model plans present in live Claude or desk.db readings.
-    extra_plans = sorted((set(live_claude) | set(db_data)) - known_ids)
+    # Dynamically include any scoped model plans present in live Claude, live cache, or desk.db readings.
+    extra_plans = sorted((set(live_claude) | set(cached_live) | set(db_data)) - known_ids)
     for idx, extra_plan in enumerate(extra_plans):
         plan_defs.insert(1 + idx, (extra_plan, f"Claude {extra_plan.title()}"))
 
@@ -5524,6 +5690,15 @@ def collect_usage(refresh: bool = False) -> dict:
                             else _compute_pace(w["used"], w["resets_at"], w["length"], hist, now),
                         }
                     )
+
+        if not windows_out and plan_id in cached_live:
+            cached_rdt, cached_wins = cached_live[plan_id]
+            db_latest = max((pts[-1][0] for pts in plan_db.values() if pts), default=None)
+            if db_latest is None or cached_rdt >= db_latest:
+                latest_read = cached_rdt
+                windows_out = _render_cached_plan_windows(
+                    plan_id, cached_rdt, cached_wins, plan_db, now
+                )
 
         if not windows_out and plan_db:
             for wname in sorted(plan_db):

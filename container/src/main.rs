@@ -522,7 +522,7 @@ fn apply_action_outcome(
         let _ = config::reload_from_disk();
     }
     if let Some(usage) = outcome.usage {
-        state.fleet.usage = usage;
+        state.fleet.apply_usage(usage);
     }
     let (snap, _) = read_local_snapshot(tmux);
     let snap_projects_empty = snap.projects.is_empty();

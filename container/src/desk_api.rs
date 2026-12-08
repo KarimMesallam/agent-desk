@@ -761,18 +761,42 @@ pub fn spawn_sync_thread(tmux: TmuxClient, tx: Sender<SyncEvent>) {
             }
         });
 
-    // 1c) Lightweight local per-harness consumption poller (immediate on startup, then every 30 s)
-    // so Top Bar, Inspector, and Alt+u Usage modal stay populated even in standalone (`local`) mode.
+    // 1c) Local per-harness consumption poller (immediate on startup, then every 30 s).
+    // When Phoenix isn't serving usage (standalone mode), also live-probe Claude/Gemini every 2 min
+    // (and once right away if cached plans are empty) so usage stays fresh without manual 'r'.
     let tx_usage = tx.clone();
     let _ = thread::Builder::new()
         .name("usage-poll".into())
-        .spawn(move || loop {
-            if let Ok(usage) = read_local_usage(false)
-                && tx_usage.send(SyncEvent::UsageChanged(usage)).is_err()
-            {
-                break;
+        .spawn(move || {
+            let mut ticks_since_live: u32 = 0;
+            let mut bootstrapped = false;
+            loop {
+                let mut phoenix_served = false;
+                let mut has_any_windows = false;
+                if let Ok(usage) = read_local_usage(false) {
+                    phoenix_served = usage.source.as_deref() == Some("phoenix");
+                    has_any_windows = usage.plans.iter().any(|p| !p.windows.is_empty());
+                    if tx_usage.send(SyncEvent::UsageChanged(usage)).is_err() {
+                        break;
+                    }
+                }
+                let should_live_probe =
+                    !phoenix_served && ((!bootstrapped && !has_any_windows) || ticks_since_live >= 4);
+                bootstrapped = true;
+                if should_live_probe {
+                    ticks_since_live = 0;
+                    if let Ok(usage) = read_local_usage(true)
+                        && tx_usage.send(SyncEvent::UsageChanged(usage)).is_err()
+                    {
+                        break;
+                    }
+                } else if phoenix_served {
+                    ticks_since_live = 0;
+                } else {
+                    ticks_since_live = ticks_since_live.saturating_add(1);
+                }
+                thread::sleep(Duration::from_secs(30));
             }
-            thread::sleep(Duration::from_secs(30));
         });
 
     // 2) Desk HTTP snapshot + real-time SSE subscriber (with automatic standalone fallback).
