@@ -4179,6 +4179,7 @@ def cmd_rename(args: argparse.Namespace) -> None:
         return True
 
     update_registry(_apply_rename)
+    _rename_peer_state(old, new)
     said = [
         f"{old} is now {new}"
         + (", with the same agent still running." if running else ".")
@@ -4297,6 +4298,7 @@ def type_into(pane: str, text: str, interrupt: bool) -> None:
 
 
 PEER_MAX_HOP = 2
+PEER_PENDING_TTL = 1800
 
 
 def peer_state_dir() -> Path:
@@ -4342,6 +4344,47 @@ def _peer_state_lock():
             lock_file.close()
 
 
+def _rename_peer_state(old: str, new: str) -> None:
+    """Migrate a renamed stream's peer-state file and update any pending `reply_to` pointers."""
+    d = peer_state_dir()
+    if not d.is_dir():
+        return
+    with _peer_state_lock():
+        old_path = peer_state_path(old)
+        if old_path.is_file():
+            data = read_peer_state(old)
+            if data.get("to") == old:
+                data["to"] = new
+            write_peer_state(new, data)
+            old_path.unlink(missing_ok=True)
+        for p in d.glob("*.json"):
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            changed = False
+            if raw.get("reply_to") == old:
+                raw["reply_to"] = new
+                changed = True
+            if raw.get("from") == old:
+                raw["from"] = new
+                changed = True
+            if changed:
+                tmp = p.with_suffix(f".tmp.{os.getpid()}")
+                tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, p)
+
+
+def _remove_peer_state(stream: str) -> None:
+    d = peer_state_dir()
+    if not d.is_dir():
+        return
+    with _peer_state_lock():
+        peer_state_path(stream).unlink(missing_ok=True)
+
+
 def _cockpit_url() -> str | None:
     """Base URL of the local Desk Phoenix cockpit API, or None when isolated/disabled."""
     url_base = os.environ.get("DESK_URL")
@@ -4371,9 +4414,16 @@ def _check_cockpit_reachable(target_id: str) -> bool:
         raise Refused(f"Desk refused: {err}") from exc
     except (OSError, ValueError, TimeoutError):
         return False
+    if not isinstance(snap, dict):
+        return False
+    streams = snap.get("streams")
+    if not isinstance(streams, list):
+        return False
     reachable = any(
-        s.get("id") == target_id and s.get("state_label") in ("Needs you", "Working", "Idle")
-        for s in snap.get("streams") or []
+        isinstance(s, dict)
+        and s.get("id") == target_id
+        and s.get("state_label") in ("Needs you", "Working", "Idle")
+        for s in streams
     )
     if not reachable:
         raise Refused(f"Desk refused: {target_id} is not running in Desk's view")
@@ -4491,17 +4541,12 @@ def _detect_reply_sender(registry: dict, stream_arg: str | None) -> str:
 
     pane = os.environ.get("TMUX_PANE", "").strip()
     if pane:
-        out = subprocess.run(
-            [
-                "tmux",
-                "display-message",
-                "-p",
-                "-t",
-                pane,
-                "#{session_name}\t#{session_group}",
-            ],
-            capture_output=True,
-            text=True,
+        out = tmux(
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{session_name}\t#{session_group}",
             check=False,
         ).stdout.strip()
         sess, _, group = out.partition("\t")
@@ -4560,6 +4605,15 @@ def cmd_reply(args: argparse.Namespace) -> None:
         if raw_reply_to is not None and not isinstance(raw_reply_to, str):
             raise Refused(f"corrupt peer-state for {sender}: invalid reply_to")
         reply_to = (raw_reply_to or "").strip()
+        raw_ts = state.get("ts")
+        if (
+            reply_to
+            and isinstance(raw_ts, int)
+            and not isinstance(raw_ts, bool)
+            and raw_ts > 0
+            and (time.time() - raw_ts) > PEER_PENDING_TTL
+        ):
+            reply_to = ""
 
         if raw_hop is None:
             hop = 1 if reply_to else 0
@@ -4966,6 +5020,7 @@ def cmd_rm(args: argparse.Namespace) -> None:
             )
         stop_agent(entry)
     update_registry(lambda disk: disk.pop(entry["id"], None) is not None)
+    _remove_peer_state(entry["id"])
     print(f"{entry['id']} removed from desk; its conversation and files are untouched")
 
 
@@ -5103,17 +5158,12 @@ def detect_current_stream(
 
     pane = os.environ.get("TMUX_PANE", "").strip()
     if pane:
-        out = subprocess.run(
-            [
-                "tmux",
-                "display-message",
-                "-p",
-                "-t",
-                pane,
-                "#{session_name}\t#{session_group}",
-            ],
-            capture_output=True,
-            text=True,
+        out = tmux(
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{session_name}\t#{session_group}",
             check=False,
         ).stdout.strip()
         sess, _, group = out.partition("\t")
@@ -5597,12 +5647,11 @@ def _parse_agy_usage_output(out: str, now: datetime.datetime) -> list[dict]:
 def _nobrowser_probe_env(probe_dir: Path) -> dict[str, str]:
     """Environment for background CLI probes that prevents spawning an OAuth browser window."""
     stub_dir = probe_dir / "nobrowser"
-    stub_dir.mkdir(parents=True, exist_ok=True)
+    stub_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name in ("xdg-open", "wslview", "open", "sensible-browser", "x-www-browser"):
         stub = stub_dir / name
-        if not stub.exists():
-            stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-            stub.chmod(0o755)
+        stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        stub.chmod(0o700)
     false_bin = shutil.which("false") or "/usr/bin/false"
     cur_path = os.environ.get("PATH", "")
     return os.environ | {
@@ -5620,22 +5669,22 @@ def _probe_live_gemini(now: datetime.datetime) -> list[dict]:
     # Linux Secret Service, JETSKI_OAUTH_TOKEN, or DESK_AGY_HOME setups.
     if not os.environ.get("JETSKI_OAUTH_TOKEN") and not agy_home().is_dir():
         return []
-    probe_dir = Path(tempfile.gettempdir()) / f"desk-usage-probe-{os.getuid()}"
-    probe_dir.mkdir(parents=True, exist_ok=True)
-    probe_env = _nobrowser_probe_env(probe_dir)
-    try:
-        done = subprocess.run(
-            [agy_bin, "-p", "/usage", "--output-format", "text"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=12,
-            cwd=str(probe_dir),
-            env=probe_env,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
+    with tempfile.TemporaryDirectory(prefix="desk-usage-probe-") as tmp:
+        probe_dir = Path(tmp)
+        probe_env = _nobrowser_probe_env(probe_dir)
+        try:
+            done = subprocess.run(
+                [agy_bin, "-p", "/usage", "--output-format", "text"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=12,
+                cwd=str(probe_dir),
+                env=probe_env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
     if done.returncode != 0:
         return []
     return _parse_agy_usage_output(done.stdout, now)

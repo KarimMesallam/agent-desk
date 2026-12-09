@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -364,17 +365,29 @@ def test_hop_chaining_blocked_for_same_peer_third_peer_and_post_reply(closed_env
     assert "just replied" in post_reply_third.stderr
     assert len(server.received) == 2
 
-    # Pending unanswered reply_to blocks chaining even past the 120s cooldown (matches desk reply).
-    stale_ts = 1_700_000_000
+    # Pending unanswered reply_to blocks chaining past 120s (within PEER_PENDING_TTL=1800s),
+    # and expires cleanly once older than PEER_PENDING_TTL in BOTH `handoff` and `desk reply`.
+    mid_ts = int(time.time()) - 300
     (desk_home / "peer-state" / "proj%2Fgamma.json").write_text(
-        json.dumps({"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": stale_ts}),
+        json.dumps({"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": mid_ts}),
         encoding="utf-8",
     )
     env_gamma = env_base | {"DESK_STREAM": "proj/gamma"}
-    stale_chain = _run_handoff(["send", "proj/beta", "--ask"], env_gamma, "Long task >2m chaining")
-    assert stale_chain.returncode != 0
-    assert "already handling a peer request" in stale_chain.stderr
+    mid_chain = _run_handoff(["send", "proj/beta", "--ask"], env_gamma, "5m task chaining")
+    assert mid_chain.returncode != 0
+    assert "already handling a peer request" in mid_chain.stderr
     assert len(server.received) == 2
+
+    expired_ts = int(time.time()) - 2000
+    (desk_home / "peer-state" / "proj%2Fgamma.json").write_text(
+        json.dumps({"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": expired_ts}),
+        encoding="utf-8",
+    )
+    expired_rep = _run_desk(["reply", "Too late"], env_gamma)
+    assert expired_rep.returncode != 0
+    assert "no pending peer request" in expired_rep.stderr
+    expired_send = _run_handoff(["send", "proj/beta", "--dry-run"], env_gamma, "Fresh task after TTL")
+    assert expired_send.returncode == 0, expired_send.stderr
 
 
 def test_peer_now_blocked_on_dry_run_and_without_reply(closed_env):

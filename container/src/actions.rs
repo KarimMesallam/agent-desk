@@ -549,7 +549,10 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
         },
         ActionCmd::CancelDirective { id, stream_id } => {
             match desk_api::post_cancel_directive(&id) {
-                Ok(()) => ok_outcome(format!("Cancelled queued directive for {stream_id}")),
+                Ok(()) => {
+                    clear_pending_peer_reply(&stream_id);
+                    ok_outcome(format!("Cancelled queued directive for {stream_id}"))
+                }
                 Err(e) => err_outcome(format!("Cancel directive failed: {e}")),
             }
         }
@@ -727,6 +730,41 @@ fn build_new_stream_args(
     args
 }
 
+/// Clear any pending `reply_to` in `<desk_home>/peer-state/<stream_id>.json` when a queued
+/// directive is vetoed from the TUI so the target stream is not stuck waiting to answer a
+/// cancelled peer request.
+fn clear_pending_peer_reply(stream_id: &str) {
+    clear_pending_peer_reply_in(&crate::desk_api::desk_home(), stream_id);
+}
+
+fn clear_pending_peer_reply_in(desk_home: &std::path::Path, stream_id: &str) {
+    let dir = desk_home.join("peer-state");
+    let path = dir.join(format!("{}.json", stream_id.replace('/', "%2F")));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if obj.get("reply_to").and_then(|v| v.as_str()).is_none() {
+        return;
+    }
+    obj.insert("reply_to".to_string(), serde_json::Value::Null);
+    if let Ok(encoded) = serde_json::to_string_pretty(&val) {
+        let tmp = dir.join(format!(
+            "{}.tmp.{}",
+            stream_id.replace('/', "%2F"),
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, format!("{encoded}\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::build_new_stream_args;
@@ -818,5 +856,29 @@ mod tests {
             ]
         );
         crate::config::apply_in_memory(crate::config::UserConfig::default());
+    }
+
+    #[test]
+    fn clear_pending_peer_reply_clears_reply_to_and_preserves_other_fields() {
+        let tmp = std::env::temp_dir().join(format!(
+            "desk-actions-peer-state-{}",
+            std::process::id()
+        ));
+        let peer_dir = tmp.join("peer-state");
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        let path = peer_dir.join("proj%2Fbeta.json");
+        std::fs::write(
+            &path,
+            r#"{"from":"proj/alpha","reply_to":"proj/alpha","hop":1,"last_reply_hop":2}"#,
+        )
+        .unwrap();
+
+        super::clear_pending_peer_reply_in(&tmp, "proj/beta");
+
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(updated.get("reply_to").unwrap().is_null());
+        assert_eq!(updated.get("last_reply_hop").unwrap().as_u64(), Some(2));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

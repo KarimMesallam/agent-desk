@@ -30,10 +30,15 @@ from pathlib import Path
 HOME = str(Path.home())
 PEER_MAX_HOP = 2
 PEER_PINGPONG_TTL = 120
+PEER_PENDING_TTL = 1800
 
 
 class Refused(Exception):
     """The request cannot be done; the message says why and what to do instead."""
+
+
+class RpcTimedOut(Refused):
+    """Legacy Elixir RPC timed out after potentially accepting the directive (do not retry)."""
 
 
 def desk_home() -> Path:
@@ -239,7 +244,7 @@ def rpc(script: Path, expression: str) -> str:
             env=env,
         )
     except subprocess.TimeoutExpired as exc:
-        raise Refused("Desk did not answer (timed out)") from exc
+        raise RpcTimedOut("Desk did not answer (timed out)") from exc
     if done.returncode != 0:
         raise Refused(f"Desk did not answer: {(done.stderr or done.stdout).strip()[-300:]}")
     return done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
@@ -284,9 +289,16 @@ def post_cockpit_directive(
             raise Refused(f"Desk refused: {err}") from exc
         except (OSError, ValueError, TimeoutError):
             return False
+        if not isinstance(snap, dict):
+            return False
+        streams = snap.get("streams")
+        if not isinstance(streams, list):
+            return False
         reachable = any(
-            s.get("id") == target_id and s.get("state_label") in ("Needs you", "Working", "Idle")
-            for s in snap.get("streams") or []
+            isinstance(s, dict)
+            and s.get("id") == target_id
+            and s.get("state_label") in ("Needs you", "Working", "Idle")
+            for s in streams
         )
         if not reachable:
             raise Refused("Desk refused: not running in Desk's view")
@@ -375,23 +387,25 @@ def cmd_send(args: argparse.Namespace) -> None:
                 "report to the user instead of chaining another peer send (or pass --force-human if explicitly asked)"
             )
 
+        raw_pending = my_state.get("reply_to")
+        pending_from = raw_pending.strip() if isinstance(raw_pending, str) else ""
         raw_in_hop = my_state.get("hop")
         raw_in_ts = my_state.get("ts")
-        in_hop = (
-            raw_in_hop
-            if isinstance(raw_in_hop, int) and not isinstance(raw_in_hop, bool)
-            else 0
-        )
+        if raw_in_hop is None:
+            in_hop = 1 if pending_from else 0
+        elif isinstance(raw_in_hop, int) and not isinstance(raw_in_hop, bool):
+            in_hop = raw_in_hop
+        else:
+            in_hop = 0
         in_ts = (
             raw_in_ts
             if isinstance(raw_in_ts, int) and not isinstance(raw_in_ts, bool)
             else 0
         )
-        raw_pending = my_state.get("reply_to")
-        pending_from = raw_pending.strip() if isinstance(raw_pending, str) else ""
-        # While an incoming peer request is still unanswered (matching `desk reply`, which has no TTL),
-        # refuse chaining another `handoff send` regardless of elapsed time.
-        if pending_from and in_hop >= 1:
+        pending_expired = in_ts > 0 and (now_s - in_ts) > PEER_PENDING_TTL
+        # Share the exact PEER_PENDING_TTL boundary with `bin/desk` `cmd_reply` so an unanswered
+        # request blocks chaining during its lifetime without permanently bricking abandoned streams.
+        if pending_from and in_hop >= 1 and not pending_expired:
             if row["id"] == pending_from:
                 raise Refused(
                     f"hop limit ({in_hop}/{PEER_MAX_HOP}): {sender} has a pending peer request from {pending_from}; "
@@ -474,6 +488,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                     f'Desk.Streams.refresh(); id = {json.dumps(row["id"])}; label = Base.decode64!("{base64.b64encode(label.encode()).decode()}"); '
                     f'text = Base.decode64!("{encoded}"); {act}',
                 )
+            except RpcTimedOut:
+                raise
             except Refused:
                 if not row.get("in_desk"):
                     raise

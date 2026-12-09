@@ -2195,9 +2195,10 @@ class ContainerIntegration(unittest.TestCase):
                 return True
 
             with mock.patch.dict(os.environ, {"DESK_HOME": str(desk_home), "DESK_URL": "http://127.0.0.1:4475"}):
+                now_ts = int(desk.time.time())
                 # Seed alpha with an unrelated pending request from gamma AND beta with a pending request from alpha.
-                desk.write_peer_state("proj/alpha", {"from": "proj/gamma", "reply_to": "proj/gamma", "hop": 1, "ts": 100})
-                desk.write_peer_state("proj/beta", {"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": 100})
+                desk.write_peer_state("proj/alpha", {"from": "proj/gamma", "reply_to": "proj/gamma", "hop": 1, "ts": now_ts})
+                desk.write_peer_state("proj/beta", {"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": now_ts})
 
                 ns = argparse.Namespace(stream="proj/beta", dry_run=False, text=["done"])
                 with mock.patch.object(desk, "_post_cockpit_directive", side_effect=fake_post):
@@ -2282,7 +2283,8 @@ class ContainerIntegration(unittest.TestCase):
             with mock.patch.dict(os.environ, {"DESK_HOME": str(desk_home)}, clear=False):
                 os.environ.pop("DESK_URL", None)
                 desk.write_peer_state(
-                    "proj/beta", {"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": 100}
+                    "proj/beta",
+                    {"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": int(desk.time.time())},
                 )
                 with (
                     mock.patch.object(desk, "open_sessions", return_value={"proj/alpha": {"pane_cmd": "bash"}}),
@@ -2310,34 +2312,45 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertEqual(str(ctx.exception), "Desk refused: HTTP 502")
 
             # 4) Live-renamed stream: stale DESK_STREAM with leftover peer-state file must NOT
-            #    shadow TMUX_PANE's renamed stream id.
-            desk.write_peer_state("proj/old", {"from": "proj/beta", "reply_to": "proj/beta", "hop": 1})
-            renamed_reg = {
-                "proj/new": {
-                    "id": "proj/new",
-                    "dir": tmp,
-                    "agent": "claude",
-                    "runner": "tmux",
-                    "history": [{"agent": "claude"}],
+            #    shadow TMUX_PANE's renamed stream id; _rename_peer_state migrates state and
+            #    _remove_peer_state removes it.
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(desk_home)}, clear=False):
+                desk.write_peer_state("proj/old", {"from": "proj/beta", "reply_to": "proj/beta", "hop": 1})
+                desk.write_peer_state("proj/beta", {"from": "proj/old", "reply_to": "proj/old", "hop": 1})
+                renamed_reg = {
+                    "proj/new": {
+                        "id": "proj/new",
+                        "dir": tmp,
+                        "agent": "claude",
+                        "runner": "tmux",
+                        "history": [{"agent": "claude"}],
+                    }
                 }
-            }
-            with (
-                mock.patch.dict(
-                    os.environ,
-                    {"DESK_HOME": str(desk_home), "DESK_STREAM": "proj/old", "TMUX_PANE": "%9"},
-                    clear=False,
-                ),
-                mock.patch.object(
-                    desk.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess([], 0, stdout="proj/new\t\n", stderr=""),
-                ),
-                mock.patch.object(desk, "session_name", return_value="proj/new"),
-            ):
-                self.assertEqual(desk._detect_reply_sender(renamed_reg, None), "proj/new")
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"DESK_HOME": str(desk_home), "DESK_STREAM": "proj/old", "TMUX_PANE": "%9"},
+                        clear=False,
+                    ),
+                    mock.patch.object(
+                        desk,
+                        "tmux",
+                        return_value=subprocess.CompletedProcess([], 0, stdout="proj/new\t\n", stderr=""),
+                    ),
+                    mock.patch.object(desk, "session_name", return_value="proj/new"),
+                ):
+                    self.assertEqual(desk._detect_reply_sender(renamed_reg, None), "proj/new")
+
+                desk._rename_peer_state("proj/old", "proj/new")
+                self.assertFalse(desk.peer_state_path("proj/old").exists())
+                self.assertEqual(desk.read_peer_state("proj/new").get("reply_to"), "proj/beta")
+                self.assertEqual(desk.read_peer_state("proj/beta").get("reply_to"), "proj/new")
+                desk._remove_peer_state("proj/new")
+                self.assertFalse(desk.peer_state_path("proj/new").exists())
 
             # 5) _probe_live_gemini works without a token file (macOS Keychain / Secret Service)
-            #    as long as agy_home() exists, prepends nobrowser stubs, and skips uninitialized homes.
+            #    as long as agy_home() exists, prepends an ephemeral 0700 nobrowser dir, cleans it up,
+            #    and skips uninitialized homes.
             now = desk.datetime.datetime(2026, 12, 9, 12, 0, tzinfo=desk.datetime.timezone.utc)
             fake_agy = Path(tmp) / "agy"
             fake_agy.write_text("#!/bin/sh\nexit 0\n")
@@ -2361,7 +2374,9 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertEqual(windows[0]["used"], 20)
                 env_passed = run_mock.call_args.kwargs["env"]
                 self.assertEqual(env_passed["NO_BROWSER"], "1")
-                self.assertTrue(env_passed["PATH"].split(":")[0].endswith("/nobrowser"))
+                stub_dir = Path(env_passed["PATH"].split(":")[0])
+                self.assertEqual(stub_dir.name, "nobrowser")
+                self.assertFalse(stub_dir.exists())
 
     def test_capture_screens_parses_batched_panes(self):
         def fake_tmux(*args, check=True):
