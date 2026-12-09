@@ -29,6 +29,21 @@ impl LinkHit {
     }
 }
 
+#[derive(Copy, Clone)]
+enum Osc8Style {
+    Http,
+    Markdown,
+    CodeFile,
+}
+
+fn osc8_contains(entries: &[(LinkHit, Osc8Style)], col: u16, row: u16) -> bool {
+    entries.iter().any(|(h, _)| h.contains(col, row))
+}
+
+fn hits_contain(hits: &[LinkHit], col: u16, row: u16) -> bool {
+    hits.iter().any(|h| h.contains(col, row))
+}
+
 /// Scan every visible pane's inner rect for `http://` and `https://` URLs (including URLs that
 /// soft-wrap across lines inside the pane), merge with explicit OSC 8 hyperlinks, style all link
 /// cells underlined (and accented in link-blue when using default text fg), and return hit regions.
@@ -37,31 +52,31 @@ pub fn detect_and_style_links(
     panes: &[Rect],
     osc8_links: Vec<LinkHit>,
 ) -> Vec<LinkHit> {
-    let mut hits: Vec<LinkHit> = Vec::new();
     let area = buf.area;
     let max_x = area.x.saturating_add(area.width);
     let max_y = area.y.saturating_add(area.height);
 
-    // 1) Style & retain valid OSC 8 hyperlinks first (they can bind arbitrary anchor text).
+    // 1) Validate OSC 8 hyperlinks FIRST without mutating `buf` yet so plain-text wrap detection
+    //    only inspects authentic terminal SGR underline (`\x1b[4m`), never Desk's own styling.
+    let mut osc8_entries: Vec<(LinkHit, Osc8Style)> = Vec::new();
     for mut link in osc8_links {
         if link.spans.is_empty() {
             continue;
         }
         if is_safe_http_url(&link.url) {
-            style_spans(buf, &link.spans, max_x, max_y);
-            hits.push(link);
+            osc8_entries.push((link, Osc8Style::Http));
         } else if let Some((canon, fragment)) = resolve_file_url_path(&link.url) {
-            if is_markdown_path(&canon) {
-                style_md_spans(buf, &link.spans, max_x, max_y);
+            let kind = if is_markdown_path(&canon) {
+                Osc8Style::Markdown
             } else {
-                style_code_file_spans(buf, &link.spans, max_x, max_y);
-            }
+                Osc8Style::CodeFile
+            };
             link.url = format_deskfile_url(&canon, fragment.as_deref());
-            hits.push(link);
+            osc8_entries.push((link, kind));
         }
     }
-
-    // 2) Auto-detect plain-text http(s):// URLs inside each pane.
+    // 2) Auto-detect plain-text http(s):// URLs inside each pane using untouched buffer modifiers.
+    let mut plain_hits: Vec<LinkHit> = Vec::new();
     for &pane in panes {
         let px0 = pane.x.max(area.x);
         let px1 = pane.x.saturating_add(pane.width).min(max_x);
@@ -75,21 +90,35 @@ pub fn detect_and_style_links(
         while y < py1 {
             let mut x = px0;
             while x + 7 < px1 {
-                if !starts_with_scheme(buf, x, y, px1) {
+                if !starts_with_scheme(buf, x, y, px1)
+                    || osc8_contains(&osc8_entries, x, y)
+                    || hits_contain(&plain_hits, x, y)
+                {
                     x += 1;
                     continue;
                 }
 
-                // Collect raw URL characters across this row and up to 5 soft-wrapped continuation rows
-                // (including indented wraps like Claude Code's 2-space left margin on narrow mobile screens).
+                // Collect raw URL characters across this row and up to 9 soft-wrapped continuation rows
+                // (including indented & right-padded markdown wraps like agy / Claude Code on mobile).
                 let line_indent = leading_space_indent(buf, y, px0, px1);
+                let url_closing_bracket = (x > px0).then(|| buf[(x - 1, y)].symbol()).and_then(
+                    |s| match s {
+                        "(" => Some(')'),
+                        "[" => Some(']'),
+                        _ => None,
+                    },
+                );
                 let mut raw = String::new();
                 let mut cell_positions: Vec<(u16, u16)> = Vec::new();
                 let mut cur_y = y;
                 let mut cur_x = x;
+                let mut wrap_col: Option<u16> = None;
 
-                for wrap_step in 0..6 {
+                for wrap_step in 0..10 {
                     while cur_x < px1 {
+                        if osc8_contains(&osc8_entries, cur_x, cur_y) {
+                            break;
+                        }
                         let sym = buf[(cur_x, cur_y)].symbol();
                         let ch = sym.chars().next().unwrap_or(' ');
                         if sym.chars().count() != 1 || !is_url_char(ch) {
@@ -99,14 +128,22 @@ pub fn detect_and_style_links(
                         cell_positions.push((cur_y, cur_x));
                         cur_x += UnicodeWidthStr::width(sym).max(1) as u16;
                     }
-                    if wrap_step < 5
+                    if wrap_step < 9
                         && let Some(next_x) = soft_wrap_continuation_x(
                             buf,
                             (cur_x, cur_y),
                             (px0, px1, py1),
                             line_indent,
+                            url_closing_bracket,
+                            &raw,
+                            wrap_step,
+                            wrap_col,
+                            &osc8_entries,
                         )
                     {
+                        if wrap_col.is_none() {
+                            wrap_col = Some(cur_x);
+                        }
                         cur_y += 1;
                         cur_x = next_x;
                     } else {
@@ -119,8 +156,7 @@ pub fn detect_and_style_links(
                     let url = raw[..trimmed_len].to_string();
                     if is_valid_detected_url(&url) {
                         let spans = positions_to_spans(&cell_positions[..trimmed_len]);
-                        style_spans(buf, &spans, max_x, max_y);
-                        hits.push(LinkHit { url, spans });
+                        plain_hits.push(LinkHit { url, spans });
                     }
                 }
 
@@ -132,6 +168,21 @@ pub fn detect_and_style_links(
             }
             y += 1;
         }
+    }
+
+    // 3) Style both OSC 8 and plain-text hits now that all detection passes are complete.
+    let mut hits: Vec<LinkHit> = Vec::with_capacity(osc8_entries.len() + plain_hits.len());
+    for (link, kind) in osc8_entries {
+        match kind {
+            Osc8Style::Http => style_spans(buf, &link.spans, max_x, max_y),
+            Osc8Style::Markdown => style_md_spans(buf, &link.spans, max_x, max_y),
+            Osc8Style::CodeFile => style_code_file_spans(buf, &link.spans, max_x, max_y),
+        }
+        hits.push(link);
+    }
+    for link in plain_hits {
+        style_spans(buf, &link.spans, max_x, max_y);
+        hits.push(link);
     }
 
     hits
@@ -153,31 +204,509 @@ fn is_markdown_bullet(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
     matches!(buf[(x, y)].symbol(), "-" | "*" | "+") && buf[(x + 1, y)].symbol() == " "
 }
 
-fn is_label_token(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
+/// Heading/field label like `Mobile:`, `Local:`, or (when `allow_extended` is true) `v2:`,
+/// `next_step:`, `v2-draft:`. Keep `allow_extended = false` before exact-edge wraps so wrapped URL
+/// tails like `oint2: returns 200` or `point_v2: returns 200` still join.
+fn is_label_token(buf: &Buffer, x: u16, y: u16, px1: u16, allow_extended: bool) -> bool {
     let mut cx = x;
-    let mut letters = 0u16;
-    while cx < px1 && letters < 24 {
+    let mut chars = 0u16;
+    let mut has_alpha = false;
+    while cx < px1 && chars < 24 {
         let sym = buf[(cx, y)].symbol();
-        if sym.len() == 1 && sym.as_bytes()[0].is_ascii_alphabetic() {
-            letters += 1;
+        if sym.len() == 1 {
+            let b = sym.as_bytes()[0];
+            if b.is_ascii_alphabetic()
+                || (allow_extended && (b.is_ascii_digit() || matches!(b, b'_' | b'-')))
+            {
+                if b.is_ascii_alphabetic() {
+                    has_alpha = true;
+                }
+                chars += 1;
+                cx += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    has_alpha
+        && cx < px1
+        && buf[(cx, y)].symbol() == ":"
+        && (cx.saturating_add(1) == px1 || buf[(cx + 1, y)].symbol() == " ")
+}
+
+fn is_numbered_list_item(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
+    let mut cx = x;
+    let mut digits = 0u16;
+    while cx < px1 && digits < 4 {
+        let sym = buf[(cx, y)].symbol();
+        if sym.len() == 1 && sym.as_bytes()[0].is_ascii_digit() {
+            digits += 1;
             cx += 1;
         } else {
             break;
         }
     }
-    letters > 0
-        && cx < px1
-        && buf[(cx, y)].symbol() == ":"
-        && (cx + 1 == px1 || buf[(cx + 1, y)].symbol() == " ")
+    digits > 0
+        && cx.saturating_add(1) < px1
+        && matches!(buf[(cx, y)].symbol(), "." | ")")
+        && buf[(cx + 1, y)].symbol() == " "
+        && !rest_of_row_is_spaces(buf, cx + 1, y, px1)
 }
 
+fn is_markdown_heading(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
+    if buf[(x, y)].symbol() != "#" {
+        return false;
+    }
+    let mut cx = x + 1;
+    while cx < px1 && buf[(cx, y)].symbol() == "#" {
+        cx += 1;
+    }
+    cx < px1 && buf[(cx, y)].symbol() == " "
+}
+
+fn rest_of_row_is_spaces(buf: &Buffer, start_x: u16, y: u16, px1: u16) -> bool {
+    (start_x..px1).all(|x| matches!(buf[(x, y)].symbol(), " " | ""))
+}
+
+fn is_complete_url_extension(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "bmp"
+            | "ico"
+            | "pdf"
+            | "html"
+            | "htm"
+            | "heex"
+            | "eex"
+            | "md"
+            | "mdx"
+            | "markdown"
+            | "txt"
+            | "json"
+            | "jsonl"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "csv"
+            | "css"
+            | "scss"
+            | "sass"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "vue"
+            | "svelte"
+            | "py"
+            | "rs"
+            | "go"
+            | "ex"
+            | "exs"
+            | "rb"
+            | "php"
+            | "java"
+            | "kt"
+            | "cpp"
+            | "hpp"
+            | "lua"
+            | "sh"
+            | "sql"
+            | "log"
+            | "diff"
+            | "patch"
+            | "env"
+            | "zip"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "tgz"
+            | "tar"
+            | "glb"
+            | "gltf"
+            | "obj"
+    )
+}
+
+/// True only for all-lowercase or all-uppercase file extensions (never TitleCase prose like
+/// `Go`, `Log`, `Zip`, `Tar`, or `On`).
+fn is_case_consistent_extension(ext: &str) -> bool {
+    if ext.is_empty() {
+        return false;
+    }
+    let all_lower = ext
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let all_upper = ext
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    (all_lower || all_upper) && is_complete_url_extension(ext)
+}
+
+fn is_rustdoc_item_prefix(path_without_dot: &str) -> bool {
+    let seg = path_without_dot.rsplit('/').next().unwrap_or("");
+    matches!(
+        seg,
+        "struct"
+            | "enum"
+            | "trait"
+            | "fn"
+            | "type"
+            | "macro"
+            | "constant"
+            | "static"
+            | "union"
+            | "mod"
+            | "primitive"
+    )
+}
+
+fn is_common_tld(label: &str) -> bool {
+    matches!(
+        label,
+        "com"
+            | "net"
+            | "org"
+            | "io"
+            | "dev"
+            | "ai"
+            | "app"
+            | "co"
+            | "edu"
+            | "gov"
+            | "rs"
+            | "sh"
+            | "so"
+            | "to"
+            | "cc"
+            | "me"
+            | "tv"
+            | "gg"
+            | "uk"
+            | "de"
+            | "fr"
+            | "nl"
+            | "se"
+            | "ch"
+            | "es"
+            | "it"
+            | "pl"
+            | "jp"
+            | "kr"
+            | "in"
+            | "br"
+            | "ca"
+            | "au"
+            | "nz"
+            | "sg"
+            | "eg"
+            | "cloud"
+            | "site"
+            | "land"
+            | "xyz"
+            | "info"
+            | "tech"
+            | "local"
+            | "internal"
+    )
+}
+
+fn is_cctld_two_letter(label: &str) -> bool {
+    matches!(
+        label,
+        "uk" | "au"
+            | "eg"
+            | "jp"
+            | "nz"
+            | "za"
+            | "il"
+            | "in"
+            | "kr"
+            | "br"
+            | "mx"
+            | "tr"
+            | "id"
+            | "th"
+            | "sg"
+            | "hk"
+            | "tw"
+            | "my"
+            | "pk"
+            | "ke"
+            | "ng"
+            | "sa"
+            | "ae"
+    )
+}
+
+fn is_compound_middle_ext(stem: &str) -> bool {
+    matches!(stem, "tar" | "min" | "d" | "module" | "stories" | "bundle")
+}
+
+fn strip_token_closing_punct(tok: &str) -> &str {
+    tok.trim_end_matches(['.', ',', ';', '!', '?', ':'])
+        .trim_end_matches(['.', ',', ';', '!', '?', ')', ']'])
+}
+
+fn is_title_prose_word(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_uppercase() && b[1..].iter().all(u8::is_ascii_lowercase)
+}
+
+fn is_non_continuation_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    // Nested/adjacent URLs, parenthesized/bracketed tokens, mentions, CLI flags, or horizontal rules.
+    if matches!(bytes[0], b'(' | b'[' | b'@') || tok.starts_with("--") || tok.contains("://") {
+        return true;
+    }
+    // Pure punctuation / horizontal rules (`---`, `===`, `___`, `***`).
+    !bytes.iter().any(u8::is_ascii_alphanumeric)
+}
+
+fn has_percent_encoding(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+}
+
+fn has_tier1_url_syntax(tok: &str) -> bool {
+    let core = strip_token_closing_punct(tok);
+    if core.is_empty() || core.starts_with("..") || is_non_continuation_token(tok) {
+        return false;
+    }
+    if has_percent_encoding(core) {
+        return true;
+    }
+    let bytes = core.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'=' && bytes[1] != b'=' {
+        return true;
+    }
+    // Leading query param (`?v=1`, `&raw=1`) with `=` or line-anchor `#L<digits>` (`#L42`).
+    if bytes.len() >= 3
+        && matches!(bytes[0], b'?' | b'&')
+        && bytes.iter().position(|&b| b == b'=').is_some_and(|eq| {
+            eq > 1 && eq + 1 < bytes.len() && bytes[eq + 1] != b'='
+        })
+    {
+        return true;
+    }
+    if core
+        .strip_prefix("#L")
+        .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    {
+        return true;
+    }
+    false
+}
+
+fn token_has_url_syntax(tok: &str, url_ends_here: bool) -> bool {
+    if has_tier1_url_syntax(tok) {
+        return true;
+    }
+    let core = strip_token_closing_punct(tok);
+    if core.is_empty() || core.starts_with("..") || is_non_continuation_token(tok) {
+        return false;
+    }
+    let bytes = core.as_bytes();
+    // Tier 2: General URL/path syntax ONLY when Row 1 ends the URL (EOL, `[HTTP 200]` tag, or
+    // matching closing bracket), preventing word-wrapped prose/code tokens (`detect_and_style_links`,
+    // `links.rs`, `container/src/links.rs`, `/clear`, `2-space`, `utf-8`, `&mut`, `width=62`) from
+    // corrupting an extensionless URL on Row 0.
+    if !url_ends_here {
+        return false;
+    }
+    // Query assignment (`ath=...`, `w=1`), excluding `==` / `===` and `!=` / `<=` / `>=`.
+    if let Some(eq) = bytes.iter().position(|&b| b == b'=')
+        && eq + 1 < bytes.len()
+        && bytes[eq + 1] != b'='
+        && (eq == 0 || !matches!(bytes[eq - 1], b'!' | b'<' | b'>'))
+    {
+        return true;
+    }
+    // Query delimiters (`?v=1`, `&raw=1`, `html?v=1`, `a=1&b=2`) — excludes `Q&A`.
+    if bytes.len() >= 2
+        && bytes.iter().any(|&b| matches!(b, b'?' | b'&'))
+        && (matches!(bytes[0], b'?' | b'&') || bytes.contains(&b'=') || bytes.contains(&b'/'))
+    {
+        return true;
+    }
+    // Fragment anchors (`#L42`, `#L42-L55`, `#section-1`, `ml#L42`) — excludes `##` headings.
+    if bytes.len() >= 2
+        && bytes.contains(&b'#')
+        && !core.starts_with("##")
+        && (bytes[0] != b'#' || bytes[1].is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    // Snake-case / identifier underscore (`report_v1`, `build_log`), excluding markdown `_italic_`.
+    if bytes.contains(&b'_')
+        && !(bytes[0] == b'_' && bytes[bytes.len() - 1] == b'_')
+        && bytes.iter().any(u8::is_ascii_alphanumeric)
+    {
+        return true;
+    }
+    // File extension or dot-segment (`.png`, `.gz`, `w.png`, `oblique.png`, `.planning`).
+    if let Some(dot) = core.rfind('.')
+        && (dot == 0 || bytes[dot - 1] != b'.')
+    {
+        let after = &core[dot + 1..];
+        if after.len() >= 2
+            && after.bytes().all(|b| b.is_ascii_alphanumeric())
+            && after.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    // Path slash (`/pull/12345/files`, `foo/bar`).
+    if bytes.contains(&b'/') && bytes.iter().any(u8::is_ascii_alphanumeric) {
+        return true;
+    }
+    // Internal hyphen (`2026-12-08`, `s1-draft`, `slug-tail`).
+    let trimmed_h = core.trim_matches('-');
+    if trimmed_h.contains('-') && trimmed_h.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return true;
+    }
+    false
+}
+
+/// True ONLY when `raw` ended mid-percent-escape (`%`, `%2`), encoded slash (`%2F`), or
+/// query continuation (`&`, `=`) — never on `.`, `:`, `?`, or plain `/`.
+fn prev_ended_mid_escape_or_query(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if matches!(last, b'%' | b'&' | b'=') {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[bytes.len() - 2] == b'%' && last.is_ascii_hexdigit() {
+        return true;
+    }
+    if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b"%2f") {
+        return true;
+    }
+    false
+}
+
+/// True when `raw` ended with an unmatched closing delimiter (`)` / `]`) — including when followed
+/// by sentence punctuation (`).`, `),`, `);`, `]:`) — which terminates the URL even at exact edge.
+fn prev_ended_with_unmatched_bracket(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    let bytes = trimmed.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if last == b')' {
+        let opens = bytes.iter().filter(|&&b| b == b'(').count();
+        let closes = bytes.iter().filter(|&&b| b == b')').count();
+        return closes > opens;
+    }
+    if last == b']' {
+        let opens = bytes.iter().filter(|&&b| b == b'[').count();
+        let closes = bytes.iter().filter(|&&b| b == b']').count();
+        return closes > opens;
+    }
+    false
+}
+
+/// True when `raw` ended with prose-ending punctuation (`;`, `!`, `,`, or `:` after the path has
+/// started) — checked only for right-padded plain text so exact-edge and underlined wraps of URLs
+/// containing `,`, `;`, or `Category:` still join.
+fn prev_ended_with_prose_punct(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if matches!(last, b';' | b'!' | b',') {
+        return true;
+    }
+    if last == b':' {
+        let after_scheme = raw
+            .strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or(raw);
+        let before_last = &after_scheme[..after_scheme.len() - 1];
+        // Ignore colons inside IPv6 bracketed literals (`http://[::1]:`).
+        let after_ipv6 = before_last
+            .rsplit_once(']')
+            .map(|(_, rest)| rest)
+            .unwrap_or(before_last);
+        return after_scheme.contains('/') || after_ipv6.contains(':');
+    }
+    false
+}
+
+fn path_tail_extension(raw: &str) -> Option<&str> {
+    let after_scheme = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let dot_idx = after_scheme.rfind('.')?;
+    if !after_scheme[..dot_idx].contains('/') {
+        return None;
+    }
+    let after_dot = &after_scheme[dot_idx + 1..];
+    if !after_dot.is_empty()
+        && after_dot.len() <= 8
+        && after_dot.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        Some(after_dot)
+    } else {
+        None
+    }
+}
+
+fn prev_ended_with_complete_extension(raw: &str) -> bool {
+    path_tail_extension(raw).is_some_and(is_complete_url_extension)
+}
+
+fn rest_is_end_or_tag(buf: &Buffer, next_end_x: u16, next_y: u16, px1: u16) -> bool {
+    let mut cx = next_end_x;
+    while cx < px1 && matches!(buf[(cx, next_y)].symbol(), " " | "") {
+        cx += 1;
+    }
+    if cx >= px1 {
+        return true;
+    }
+    // Trailing status badge like `  [HTTP 200]` preceded by >=2 spaces and ending the line.
+    if cx >= next_end_x.saturating_add(2) && buf[(cx, next_y)].symbol() == "[" {
+        let mut bx = cx + 1;
+        while bx < px1 {
+            if buf[(bx, next_y)].symbol() == "]" {
+                return rest_of_row_is_spaces(buf, bx + 1, next_y, px1);
+            }
+            bx += 1;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn soft_wrap_continuation_x(
     buf: &Buffer,
     (cur_x, cur_y): (u16, u16),
     (px0, px1, py1): (u16, u16, u16),
     line_indent: u16,
+    url_closing_bracket: Option<char>,
+    raw: &str,
+    wrap_step: usize,
+    wrap_col: Option<u16>,
+    osc8_entries: &[(LinkHit, Osc8Style)],
 ) -> Option<u16> {
-    if cur_x != px1 || cur_y + 1 >= py1 {
+    if cur_y + 1 >= py1 || cur_x <= px0 || !rest_of_row_is_spaces(buf, cur_x, cur_y, px1) {
         return None;
     }
     let next_y = cur_y + 1;
@@ -186,20 +715,401 @@ fn soft_wrap_continuation_x(
     while next_x < max_indent && buf[(next_x, next_y)].symbol() == " " {
         next_x += 1;
     }
-    if next_x >= px1 {
+    if next_x >= px1 || osc8_contains(osc8_entries, next_x, next_y) {
         return None;
     }
     let sym = buf[(next_x, next_y)].symbol();
     if sym.chars().count() != 1 || !sym.chars().next().is_some_and(is_url_char) {
         return None;
     }
+    let trailing_spaces = px1 - cur_x;
+    let prev_underlined = buf[(cur_x - 1, cur_y)]
+        .modifier
+        .contains(Modifier::UNDERLINED);
+    let next_underlined = buf[(next_x, next_y)]
+        .modifier
+        .contains(Modifier::UNDERLINED);
+    let both_underlined = prev_underlined && next_underlined;
+
     if starts_with_scheme(buf, next_x, next_y, px1)
         || is_markdown_bullet(buf, next_x, next_y, px1)
-        || is_label_token(buf, next_x, next_y, px1)
+        || is_markdown_heading(buf, next_x, next_y, px1)
+        || (!both_underlined && is_label_token(buf, next_x, next_y, px1, false))
     {
         return None;
     }
-    Some(next_x)
+
+    let prev_ended_digit = raw.as_bytes().last().is_some_and(u8::is_ascii_digit);
+
+    // Block numbered list items (`1. `, `2. `) EXCEPT when continuing a split number, query value
+    // (`page_size=` + `25.`), host port (`127.0.0.1:` + `4475.`), or closing a parenthesized URL
+    // (`(https://.../34` + `8) is ready`).
+    let allow_numbered_cont = (prev_ended_digit && (trailing_spaces == 0 || both_underlined))
+        || prev_ended_mid_escape_or_query(raw)
+        || raw.ends_with(':')
+        || (prev_ended_digit && url_closing_bracket == Some(')'));
+    if is_numbered_list_item(buf, next_x, next_y, px1) && !allow_numbered_cont {
+        return None;
+    }
+
+    // Collect the first URL-char token on `next_y` to inspect its structure.
+    let mut next_tok = String::new();
+    let mut next_end_x = next_x;
+    while next_end_x < px1 {
+        if osc8_contains(osc8_entries, next_end_x, next_y) {
+            break;
+        }
+        let s = buf[(next_end_x, next_y)].symbol();
+        let c = s.chars().next().unwrap_or(' ');
+        if s.chars().count() != 1 || !is_url_char(c) {
+            break;
+        }
+        next_tok.push(c);
+        next_end_x += UnicodeWidthStr::width(s).max(1) as u16;
+    }
+    if next_tok.is_empty() || prev_ended_with_unmatched_bracket(raw) {
+        return None;
+    }
+
+    let clean_tok = strip_token_closing_punct(&next_tok);
+    let rest_is_end = rest_is_end_or_tag(buf, next_end_x, next_y, px1);
+    let closed_url_bracket = url_closing_bracket.is_some_and(|close| {
+        next_tok
+            .trim_end_matches(['.', ',', ';', '!', '?', ':'])
+            .ends_with(close)
+    });
+    let url_ends_here = rest_is_end || closed_url_bracket;
+
+    // 1) Exact right-edge wrap (raw terminal / Claude Code), stopping on markdown horizontal rules
+    //    or if a valid URL ended with a sentence-final `.` followed by a TitleCase prose word.
+    if trailing_spaces == 0 {
+        if !both_underlined
+            && next_tok.len() >= 3
+            && next_tok
+                .bytes()
+                .all(|b| matches!(b, b'-' | b'=' | b'_' | b'*'))
+            && rest_is_end
+        {
+            return None;
+        }
+        if let Some(without_dot) = raw.strip_suffix('.')
+            && !(raw.ends_with("/.") || raw.ends_with("%2F.") || raw.ends_with("%2f."))
+            && is_valid_detected_url(without_dot)
+            && !both_underlined
+            && !clean_tok.is_empty()
+            && (is_title_prose_word(clean_tok)
+                || (clean_tok.len() == 1
+                    && clean_tok.as_bytes()[0].is_ascii_uppercase()
+                    && !rest_is_end))
+        {
+            return None;
+        }
+        return Some(next_x);
+    }
+
+    // 2) Authentic terminal underline continuation (`\x1b[4m` emitted by agy/glamour across wrapped
+    //    rows): requires `cur_x` to be at a real wrap edge (<=8 trailing spaces, OR a consistent
+    //    fixed-width wrap >=70 cols across rows, tolerating +/-2 cols for hyphen breaks).
+    let at_desktop_wrap = cur_x.saturating_sub(px0) >= 70
+        && wrap_col.is_none_or(|wc| cur_x.abs_diff(wc) <= 2);
+    if both_underlined && (trailing_spaces <= 8 || at_desktop_wrap) {
+        return Some(next_x);
+    }
+
+    // 3) Right-padded plain-text markdown wrap (e.g. agy's 3-col right margin for `http://` links,
+    //    or fixed-width desktop markdown wraps).
+    if is_non_continuation_token(&next_tok)
+        || is_label_token(buf, next_x, next_y, px1, true)
+        || prev_ended_with_prose_punct(raw)
+    {
+        return None;
+    }
+    let same_wrap_edge = next_end_x.abs_diff(cur_x) <= 2
+        && next_end_x.saturating_sub(next_x) >= 24
+        && rest_of_row_is_spaces(buf, next_end_x, next_y, px1);
+    let in_glamour_band = (74..=82).contains(&cur_x.saturating_sub(px0));
+    let desktop_plain_ok = at_desktop_wrap
+        && (same_wrap_edge
+            || wrap_col.is_some_and(|wc| cur_x.abs_diff(wc) <= 2)
+            || prev_ended_mid_escape_or_query(raw)
+            || has_tier1_url_syntax(&next_tok)
+            || (in_glamour_band && raw.len() >= 55 && !next_tok.contains('/')));
+    if trailing_spaces > 8 && !desktop_plain_ok {
+        return None;
+    }
+
+    // Trailing `:` on a host-only URL (`https://docs.rs:` vs `http://127.0.0.1:` + `4475/...`)
+    // only continues into a genuine u16 non-zero numeric port (rejecting dates like `2026/12/09`,
+    // fractions like `1/2`, and prose numbers like `https://docs.rs:` + `42` / `2026.`).
+    if let Some(without_colon) = raw.strip_suffix(':') {
+        let port = clean_tok.split(['/', '?', '#', '&']).next().unwrap_or("");
+        let Ok(port_num) = port.parse::<u16>() else {
+            return None;
+        };
+        if port_num == 0 {
+            return None;
+        }
+        let after_port = &clean_tok[port.len()..];
+        if !after_port.is_empty() {
+            let numeric_slash_prose = after_port
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'/');
+            return (!numeric_slash_prose
+                && (url_ends_here || has_percent_encoding(&next_tok) || port_num >= 80))
+                .then_some(next_x);
+        }
+        let host = without_colon
+            .strip_prefix("https://")
+            .or_else(|| without_colon.strip_prefix("http://"))
+            .unwrap_or(without_colon);
+        let is_local_or_ip_host = host.eq_ignore_ascii_case("localhost")
+            || (host.starts_with('[') && host.ends_with(']'))
+            || host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        return (is_local_or_ip_host
+            && (url_ends_here || (next_tok.ends_with('.') && port_num >= 80)))
+            .then_some(next_x);
+    }
+
+    // Trailing `?` in prose (`Did you open https://.../pull/348?`) only continues into a genuine
+    // query string (`key=val`, `=val`, percent-encoding, or same-column wrapped line).
+    if raw.ends_with('?') {
+        let has_query_assign = next_tok
+            .as_bytes()
+            .windows(3)
+            .any(|w| {
+                w[1] == b'='
+                    && !matches!(w[0], b'=' | b'!' | b'<' | b'>')
+                    && w[2] != b'='
+            })
+            || (next_tok.starts_with('=') && !next_tok.starts_with("=="));
+        return (same_wrap_edge || has_query_assign || has_percent_encoding(&next_tok))
+            .then_some(next_x);
+    }
+
+    // Trailing `.` on `cur_y` is usually a sentence period (`https://docs.rs/ratatui.`), EXCEPT:
+    // - dotfile/dotdir segments (`/.` or `%2F.`, e.g. `...%2F.` + `planning%2F...` / `gitignore`),
+    // - split hostnames/IPs (`https://host.` / `app.staging.example.` / `http://127.0.`),
+    // - version segments (`v2.` + `3/changelog`), percent-encoded tails, or genuine extensions.
+    if let Some(without_dot) = raw.strip_suffix('.') {
+        let is_dot_segment =
+            raw.ends_with("/.") || raw.ends_with("%2F.") || raw.ends_with("%2f.");
+        if is_dot_segment {
+            let starts_alnum = clean_tok
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric);
+            return (starts_alnum
+                && (url_ends_here || has_percent_encoding(&next_tok) || same_wrap_edge))
+                .then_some(next_x);
+        }
+        let after_scheme = without_dot
+            .strip_prefix("https://")
+            .or_else(|| without_dot.strip_prefix("http://"))
+            .unwrap_or(without_dot);
+        if !after_scheme.contains('/') {
+            let host_is_ipv4_prefix = after_scheme
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.');
+            let host_has_port_or_localhost =
+                after_scheme.contains(':') || after_scheme.eq_ignore_ascii_case("localhost");
+            let last_host_label = after_scheme
+                .rsplit_once('.')
+                .map(|(_, l)| l.to_ascii_lowercase());
+            let host_already_complete_tld = last_host_label
+                .as_deref()
+                .is_some_and(is_common_tld);
+            let host_already_full_ipv4 = host_is_ipv4_prefix
+                && after_scheme.bytes().filter(|&b| b == b'.').count() >= 3;
+            if host_has_port_or_localhost || host_already_full_ipv4 {
+                return None;
+            }
+            if same_wrap_edge || has_percent_encoding(&next_tok) {
+                return Some(next_x);
+            }
+            if !is_valid_detected_url(without_dot) {
+                return (!is_title_prose_word(clean_tok)
+                    && clean_tok
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric))
+                .then_some(next_x);
+            }
+            let host_part = clean_tok.split(['/', '?', '#', '&']).next().unwrap_or("");
+            let has_port = host_part.rsplit_once(':').is_some_and(|(h, p)| {
+                let h_last = h.rsplit_once('.').map(|(_, l)| l).unwrap_or(h);
+                let h_valid_tld = host_is_ipv4_prefix
+                    || (!h_last.is_empty()
+                        && h_last.bytes().all(|b| b.is_ascii_alphabetic())
+                        && is_common_tld(h_last));
+                !h.is_empty()
+                    && h_valid_tld
+                    && p.parse::<u16>().is_ok_and(|port| port > 0)
+                    && h.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')
+                    })
+                    && (host_is_ipv4_prefix || !h.bytes().all(|b| b.is_ascii_digit()))
+                    && (clean_tok.contains('/') || (url_ends_here && !host_already_complete_tld))
+            });
+            // Subdomain label matching a TLD (`.dev.` + `tailnet.ts.net:4475/dashboard`) or
+            // second-level ccTLD (`.co.` + `uk/docs/...`) still continues cleanly, while complete
+            // domains (`docs.rs.` + `links.rs` / `app/page.tsx` / `dev/null`) stop.
+            let cctld_second_level = matches!(
+                last_host_label.as_deref(),
+                Some("co" | "com" | "org" | "net" | "edu" | "gov" | "ac" | "ne" | "or")
+            ) && clean_tok.contains('/')
+                && is_cctld_two_letter(host_part);
+            if host_already_complete_tld {
+                return (has_port || cctld_second_level).then_some(next_x);
+            }
+            let lower_host_with_dot = host_part.rsplit_once('.').is_some_and(|(_, tld)| {
+                !tld.is_empty()
+                    && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                    && is_common_tld(tld)
+                    && host_part.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')
+                    })
+                    && (clean_tok.contains('/')
+                        || (url_ends_here && host_part.bytes().filter(|&b| b == b'.').count() >= 2))
+            });
+            let tld_with_path = clean_tok.contains('/') && is_common_tld(host_part);
+            let ipv4_cont = host_is_ipv4_prefix
+                && !host_part.is_empty()
+                && host_part.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            return (has_port || lower_host_with_dot || tld_with_path || ipv4_cont)
+                .then_some(next_x);
+        }
+
+        if prev_ended_with_complete_extension(without_dot) {
+            return None;
+        }
+        if same_wrap_edge || has_percent_encoding(&next_tok) {
+            return Some(next_x);
+        }
+        // Dotted version continuation (`releases/v2.` + `3/changelog` or `v1.0.` + `2`), never
+        // merging bare numeric IDs like `pull/348.` with dates (`2026/12/09`) or prose decimals.
+        let last_seg = after_scheme.rsplit('/').next().unwrap_or("");
+        let version_seg = last_seg.starts_with('v')
+            || last_seg.contains('.')
+            || last_seg.contains("-v");
+        if version_seg
+            && without_dot.as_bytes().last().is_some_and(u8::is_ascii_digit)
+            && clean_tok.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && url_ends_here
+        {
+            return Some(next_x);
+        }
+        let ext_part = clean_tok.split(['?', '#', '&']).next().unwrap_or("");
+        let has_query_or_frag = ext_part.len() < clean_tok.len();
+        if !ext_part.is_empty() && !ext_part.contains('/') {
+            if (url_ends_here || has_query_or_frag) && is_case_consistent_extension(ext_part) {
+                return Some(next_x);
+            }
+            if url_ends_here
+                && let Some((stem, last_ext)) = ext_part.rsplit_once('.')
+                && !stem.is_empty()
+                && is_case_consistent_extension(last_ext)
+                && (is_compound_middle_ext(stem)
+                    || is_rustdoc_item_prefix(without_dot)
+                    || (stem
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                        && stem.bytes().any(|b| b == b'_' || b.is_ascii_digit())))
+            {
+                return Some(next_x);
+            }
+        }
+        return None;
+    }
+
+    // Split extension completing a real case-consistent extension (`.htm`+`l`, `.htm`+`l?v=1`,
+    // `.ts`+`x#L42`, `.js`+`on%2F...`, `.js`+`on.gz`, `.markdo`+`wn`), while preventing
+    // `.js` + `on the staging server` prose merges.
+    let ext_tail_len = clean_tok
+        .bytes()
+        .take_while(u8::is_ascii_alphanumeric)
+        .count();
+    let ext_tail = &clean_tok[..ext_tail_len];
+    let tail_rest = &clean_tok[ext_tail_len..];
+    let has_valid_ext_suffix = tail_rest.starts_with(['?', '#', '&', '/'])
+        || (tail_rest.len() >= 3 && tail_rest.as_bytes()[..3].eq_ignore_ascii_case(b"%2f"))
+        || tail_rest
+            .strip_prefix('.')
+            .and_then(|s| s.split(['?', '#', '&']).next())
+            .is_some_and(is_case_consistent_extension);
+    if !ext_tail.is_empty()
+        && (tail_rest.is_empty() || has_valid_ext_suffix)
+        && let Some(ext_prefix) = path_tail_extension(raw)
+        && is_case_consistent_extension(&format!("{ext_prefix}{ext_tail}"))
+        && (!is_complete_url_extension(ext_prefix)
+            || has_valid_ext_suffix
+            || url_ends_here
+            || same_wrap_edge)
+    {
+        return Some(next_x);
+    }
+
+    // If `raw` already ends with a complete file extension (`.png`, `.html`, `.js`, `.tar`, etc.)
+    // and Row 1 did not extend it above, only continue for queries/fragments (`?`, `#`, `&`),
+    // path segments (`/` / `%2F`, e.g. `next.js/pull/123`), compound extensions (`.tar`+`.gz`),
+    // or unambiguous wrapped percent-encoding / same-wrap-edge continuations (`proj.go`+`lang%2F...`).
+    if prev_ended_with_complete_extension(raw) {
+        let starts_query_or_path =
+            matches!(next_tok.as_bytes().first(), Some(b'?' | b'#' | b'&' | b'/'))
+                || (next_tok.len() >= 3 && next_tok.as_bytes()[..3].eq_ignore_ascii_case(b"%2f"));
+        let starts_compound_ext = clean_tok
+            .strip_prefix('.')
+            .and_then(|s| s.split(['?', '#', '&']).next())
+            .is_some_and(is_case_consistent_extension);
+        if !(starts_query_or_path
+            || starts_compound_ext
+            || same_wrap_edge
+            || has_percent_encoding(&next_tok))
+        {
+            return None;
+        }
+    }
+
+    if same_wrap_edge {
+        return Some(next_x);
+    }
+
+    if token_has_url_syntax(&next_tok, url_ends_here) {
+        return Some(next_x);
+    }
+
+    if clean_tok.is_empty() {
+        return None;
+    }
+    if prev_ended_mid_escape_or_query(raw) {
+        return Some(next_x);
+    }
+
+    // Pure-alphanumeric final tail (allowing trailing `)` / `.` / `,` / `]`):
+    // - 3rd+ row continuing from the exact prior wrap column, OR
+    // - 2-row hash/id tail (>=4 chars mixing letters and digits, e.g. `commits/a8f9c2e4b1` + `d03f8a`).
+    if clean_tok.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if closed_url_bracket
+            && prev_ended_digit
+            && clean_tok.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(next_x);
+        }
+        if wrap_step >= 1
+            && wrap_col.is_some_and(|wc| cur_x.abs_diff(wc) <= 2)
+            && url_ends_here
+            && !next_tok.ends_with('.')
+            && !is_title_prose_word(clean_tok)
+        {
+            return Some(next_x);
+        }
+        let is_mixed_id = clean_tok.len() >= 4
+            && clean_tok.bytes().any(|b| b.is_ascii_digit())
+            && clean_tok.bytes().any(|b| b.is_ascii_lowercase());
+        if is_mixed_id && !next_tok.ends_with('.') && url_ends_here {
+            return Some(next_x);
+        }
+    }
+    None
 }
 
 fn starts_with_scheme(buf: &Buffer, x: u16, y: u16, px1: u16) -> bool {
@@ -552,13 +1462,16 @@ pub fn detect_and_style_file_links(
                     continue;
                 }
 
+                let line_indent = leading_space_indent(buf, y, px0, px1);
                 let start_x = x;
                 let mut raw = String::new();
                 let mut positions: Vec<(u16, u16)> = Vec::new();
                 let mut cur_y = y;
                 let mut cur_x = x;
+                let mut row_lens: Vec<usize> = Vec::with_capacity(3);
+                let mut row_exact_wrap: Vec<bool> = Vec::with_capacity(3);
 
-                for wrap_step in 0..2 {
+                for wrap_step in 0..3 {
                     while cur_x < px1 {
                         let s = buf[(cur_x, cur_y)].symbol();
                         let c = s.chars().next().unwrap_or(' ');
@@ -569,62 +1482,129 @@ pub fn detect_and_style_file_links(
                         positions.push((cur_y, cur_x));
                         cur_x += UnicodeWidthStr::width(s).max(1) as u16;
                     }
-                    // Continue onto next line ONLY if the token reached the exact right edge of
-                    // the pane and the next row starts immediately with a path char at `px0`.
-                    if cur_x == px1
-                        && cur_y + 1 < py1
-                        && wrap_step == 0
-                        && buf[(px0, cur_y + 1)]
-                            .symbol()
-                            .chars()
-                            .next()
-                            .is_some_and(is_file_path_char)
-                    {
-                        cur_y += 1;
-                        cur_x = px0;
-                    } else {
-                        break;
+                    if row_lens.last().copied() != Some(raw.len()) {
+                        row_lens.push(raw.len());
+                        row_exact_wrap.push(cur_x == px1);
                     }
+                    // Continue onto next line when wrapped at the right edge (or within a padded
+                    // markdown margin of <=6 trailing spaces for a path containing `/`, or a long
+                    // >=30-char path hitting a fixed-width desktop wrap >=70 cols), never
+                    // continuing past a prose terminator or an already attached `#anchor`/`:line`.
+                    let has_colon_digits = raw
+                        .rsplit_once(':')
+                        .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+                    let exact_edge = cur_x == px1;
+                    let padded_ok = !raw.ends_with([':', '!', '?', ',', ';'])
+                        && !raw.contains('#')
+                        && !has_colon_digits
+                        && raw.contains('/')
+                        && (px1 - cur_x <= 6
+                            || (cur_x.saturating_sub(px0) >= 70 && raw.len() >= 30));
+                    if wrap_step < 2
+                        && cur_y + 1 < py1
+                        && rest_of_row_is_spaces(buf, cur_x, cur_y, px1)
+                        && (exact_edge || padded_ok)
+                    {
+                        let next_y = cur_y + 1;
+                        let max_indent =
+                            px0.saturating_add(line_indent).saturating_add(4).min(px1);
+                        let mut cont_x = px0;
+                        while cont_x < max_indent && buf[(cont_x, next_y)].symbol() == " " {
+                            cont_x += 1;
+                        }
+                        let raw_exact_cont = exact_edge && cont_x == px0;
+                        let exact_anchor_guard_ok = raw_exact_cont
+                            || (!raw.ends_with([':', '!', '?', ',', ';'])
+                                && !raw.contains('#')
+                                && !has_colon_digits);
+                        if cont_x < px1
+                            && exact_anchor_guard_ok
+                            && {
+                                let ns = buf[(cont_x, next_y)].symbol();
+                                ns.chars().count() == 1
+                                    && ((raw_exact_cont && !(has_colon_digits && ns == "#"))
+                                        || !matches!(ns, "#" | ":"))
+                                    && ns.chars().next().is_some_and(is_file_path_char)
+                            }
+                            && !starts_with_scheme(buf, cont_x, next_y, px1)
+                            && !is_markdown_bullet(buf, cont_x, next_y, px1)
+                            && !is_markdown_heading(buf, cont_x, next_y, px1)
+                            && !is_numbered_list_item(buf, cont_x, next_y, px1)
+                        {
+                            cur_y = next_y;
+                            cur_x = cont_x;
+                            continue;
+                        }
+                    }
+                    break;
                 }
 
-                let next_x = if cur_y > y { px1 } else { cur_x.max(start_x + 1) };
-
-                if let Some((clean_len, fragment)) = extract_file_path_and_line(&raw) {
-                    let candidate = &raw[..clean_len];
-                    if !candidate.contains("://") || candidate.starts_with("file://") {
-                        // Highlight up through any `:line` / `#L42` suffix so clicking the line
-                        // number works too, trimming only trailing prose punctuation.
-                        let span_len = trim_trailing_prose_len(&raw).max(clean_len);
-                        let spans = positions_to_spans(&positions[..span_len]);
-                        let overlaps_existing = spans.iter().any(|&(sy, sx0, sx1)| {
-                            (sx0..sx1).any(|cx| existing_hits.iter().any(|h| h.contains(cx, sy)))
-                        });
-                        if !overlaps_existing {
-                            let cache_key = (base_dir.clone(), candidate.to_string());
-                            let resolved = frame_cache
-                                .entry(cache_key)
-                                .or_insert_with(|| {
-                                    resolve_existing_file_path_cached(
-                                        candidate,
-                                        base_dir.as_deref(),
-                                        project_dirs,
-                                    )
+                let first_row_len = row_lens.first().copied().unwrap_or(0);
+                let mut matched_len: Option<usize> = None;
+                for (idx, &cand_len) in row_lens.iter().enumerate().rev() {
+                    if cand_len == 0 {
+                        continue;
+                    }
+                    let slice = &raw[..cand_len];
+                    if let Some((clean_len, fragment)) = extract_file_path_and_line(slice) {
+                        if idx > 0 && clean_len <= row_lens[idx - 1] {
+                            let prev_slice = &raw[..row_lens[idx - 1]];
+                            let added_fragment = row_exact_wrap[idx - 1]
+                                && fragment.is_some()
+                                && extract_file_path_and_line(prev_slice)
+                                    != Some((clean_len, fragment.clone()));
+                            if !added_fragment {
+                                continue;
+                            }
+                        }
+                        let candidate = &slice[..clean_len];
+                        if !candidate.contains("://") || candidate.starts_with("file://") {
+                            // Highlight up through any `:line` / `#L42` suffix so clicking the line
+                            // number works too, trimming only trailing prose punctuation.
+                            let span_len = trim_trailing_prose_len(slice).max(clean_len);
+                            let spans = positions_to_spans(&positions[..span_len]);
+                            let overlaps_existing = spans.iter().any(|&(sy, sx0, sx1)| {
+                                (sx0..sx1).any(|cx| {
+                                    existing_hits.iter().any(|h| h.contains(cx, sy))
+                                        || hits.iter().any(|h| h.contains(cx, sy))
                                 })
-                                .clone();
-                            if let Some(canon) = resolved {
-                                if is_markdown_path(&canon) {
-                                    style_md_spans(buf, &spans, max_x, max_y);
-                                } else {
-                                    style_code_file_spans(buf, &spans, max_x, max_y);
+                            });
+                            if !overlaps_existing {
+                                let cache_key = (base_dir.clone(), candidate.to_string());
+                                let resolved = frame_cache
+                                    .entry(cache_key)
+                                    .or_insert_with(|| {
+                                        resolve_existing_file_path_cached(
+                                            candidate,
+                                            base_dir.as_deref(),
+                                            project_dirs,
+                                        )
+                                    })
+                                    .clone();
+                                if let Some(canon) = resolved {
+                                    if is_markdown_path(&canon) {
+                                        style_md_spans(buf, &spans, max_x, max_y);
+                                    } else {
+                                        style_code_file_spans(buf, &spans, max_x, max_y);
+                                    }
+                                    hits.push(LinkHit {
+                                        url: format_deskfile_url(&canon, fragment.as_deref()),
+                                        spans,
+                                    });
+                                    matched_len = Some(cand_len);
+                                    break;
                                 }
-                                hits.push(LinkHit {
-                                    url: format_deskfile_url(&canon, fragment.as_deref()),
-                                    spans,
-                                });
                             }
                         }
                     }
                 }
+                let next_x = if matched_len.is_some_and(|l| l > first_row_len) {
+                    px1
+                } else if cur_y > y {
+                    (start_x + first_row_len as u16).max(start_x + 1)
+                } else {
+                    cur_x.max(start_x + 1)
+                };
                 x = next_x;
             }
             y += 1;
@@ -1940,13 +2920,700 @@ mod tests {
         assert_eq!(hits2[2].url, exact.trim());
         assert_eq!(hits2[3].url, "https://example.org/second");
 
-        // 1-col spare before right edge must NOT join next row's prose.
-        let mut buf3 = Buffer::empty(Rect::new(0, 0, 30, 2));
+        // 1-col spare before right edge must NOT join next row's prose or trailing-dot words.
+        let mut buf3 = Buffer::empty(Rect::new(0, 0, 30, 6));
         buf3.set_string(0, 0, "Docs: https://example.com/a/b", Style::default());
         buf3.set_string(0, 1, "is the reference.", Style::default());
-        let hits3 = detect_and_style_links(&mut buf3, &[Rect::new(0, 0, 30, 2)], vec![]);
-        assert_eq!(hits3.len(), 1);
+        buf3.set_string(0, 2, "Docs: https://example.com/a/b", Style::default());
+        buf3.set_string(0, 3, "done.", Style::default());
+        buf3.set_string(0, 4, "See: https://example.com/v1.0", Style::default());
+        buf3.set_string(0, 5, "is released today.", Style::default());
+        let hits3 = detect_and_style_links(&mut buf3, &[Rect::new(0, 0, 30, 6)], vec![]);
+        assert_eq!(hits3.len(), 3);
         assert_eq!(hits3[0].url, "https://example.com/a/b");
+        assert_eq!(hits3[1].url, "https://example.com/a/b");
+        assert_eq!(hits3[2].url, "https://example.com/v1.0");
+    }
+
+    #[test]
+    fn joins_right_padded_agy_markdown_wrapped_urls_and_file_paths_on_mobile() {
+        // Reproduces exact 62-col mobile `agy` output where markdown wraps at col 59 (3 trailing spaces):
+        // - `Local:` is plain text across 3 rows
+        // - `Mobile:` is underlined (`\x1b[4m`) across 3 rows
+        // - Followed by numbered list item `2. Town Aerial Oblique` (must NOT merge)
+        let width: u16 = 62;
+        let rows: Vec<(&str, bool)> = vec![
+            ("  Local:", false),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fscene%2", false),
+            ("  F.planning%2F2026-12-08-bay-model%2FSTILLS_S1_DRAFT_VI.ht", false),
+            ("  ml  [HTTP 200]", false),
+            ("  Mobile:", false),
+            ("  https://workstation.example.ts.net:4475/files?path=%2Fhom", true),
+            ("  e%2Fuser%2Fscene%2F.planning%2F2026-12-08-bay-model%2FSTI", true),
+            ("  LLS_S1_DRAFT_VIEW.html", true),
+            ("  1. Gulf Overview", false),
+            ("  Local:", false),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fforks%2", false),
+            ("  Fs1-draft-01%2Frenders%2Freference%2Frendered_map_top_dow", false),
+            ("  n.png  [HTTP 200]", false),
+            ("  Mobile:", false),
+            ("  https://workstation.example.ts.net:4475/files?path=%2Fhom", true),
+            ("  e%2Fuser%2Fforks%2Fs1-draft%2Frenders%2Freference%2Fgulf_", true),
+            ("  overview.png", true),
+            ("  2. Town Aerial Oblique", false),
+        ];
+        for idx in [1usize, 2, 5, 6, 10, 11, 14, 15] {
+            assert_eq!(rows[idx].0.len(), 59, "row {idx} expected exact 59/62 wrap");
+        }
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, rows.len() as u16));
+        for (y, (text, ul)) in rows.iter().enumerate() {
+            let style = if *ul {
+                Style::default().add_modifier(Modifier::UNDERLINED)
+            } else {
+                Style::default()
+            };
+            buf.set_string(0, y as u16, *text, style);
+            if *ul && (y == 7 || y == 16) {
+                buf.set_string(text.len() as u16, y as u16, "  [HTTP 200]", Style::default());
+            }
+        }
+
+        let pane = Rect::new(0, 0, width, rows.len() as u16);
+        let hits = detect_and_style_links(&mut buf, &[pane], vec![]);
+        assert_eq!(hits.len(), 4, "got hits: {hits:?}");
+
+        assert_eq!(
+            hits[0].url,
+            "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fscene%2F.planning%2F2026-12-08-bay-model%2FSTILLS_S1_DRAFT_VI.html"
+        );
+        assert!(hits[0].contains(10, 1));
+        assert!(hits[0].contains(10, 2));
+        assert!(hits[0].contains(3, 3));
+        assert_eq!(buf[(10, 2)].fg, theme::BLUE);
+        assert_eq!(buf[(3, 3)].fg, theme::BLUE);
+        assert!(!hits[0].contains(2, 4));
+
+        assert_eq!(
+            hits[1].url,
+            "https://workstation.example.ts.net:4475/files?path=%2Fhome%2Fuser%2Fscene%2F.planning%2F2026-12-08-bay-model%2FSTILLS_S1_DRAFT_VIEW.html"
+        );
+        assert!(hits[1].contains(10, 5));
+        assert!(hits[1].contains(10, 6));
+        assert!(hits[1].contains(10, 7));
+        assert_eq!(buf[(10, 6)].fg, theme::BLUE);
+        assert_eq!(buf[(10, 7)].fg, theme::BLUE);
+        assert!(!hits[1].contains(2, 8));
+
+        assert_eq!(
+            hits[2].url,
+            "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fforks%2Fs1-draft-01%2Frenders%2Freference%2Frendered_map_top_down.png"
+        );
+        assert!(hits[2].contains(10, 10));
+        assert!(hits[2].contains(10, 11));
+        assert!(hits[2].contains(4, 12));
+
+        assert_eq!(
+            hits[3].url,
+            "https://workstation.example.ts.net:4475/files?path=%2Fhome%2Fuser%2Fforks%2Fs1-draft%2Frenders%2Freference%2Fgulf_overview.png"
+        );
+        assert!(hits[3].contains(10, 14));
+        assert!(hits[3].contains(10, 15));
+        assert!(hits[3].contains(5, 16));
+        assert!(!hits[3].contains(2, 17));
+
+        // Additional true-positive wraps: trailing `)`/`.`, prefix-valid extension splits + query/
+        // fragment, 2-row hex hash, `%2F`+`Makefile`, `.mark`+`down`, dotdir `%2F.`, multi-label
+        // hostnames/IPs, compound extensions, rustdoc, `#L42`, `next.js/...`, leading `=25`,
+        // underlined `Category:` / `,` URLs, and exact-edge split numeric PR.
+        let ul_style = Style::default().add_modifier(Modifier::UNDERLINED);
+        let pos_pairs: &[(&str, &str, bool, &str)] = &[
+            ("  (http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fview.ht", "  ml) is live", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fview.html"),
+            ("  (http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fview.ht", "  ml): details", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fview.html"),
+            ("  (http://127.0.0.1:4475/files/renders/reference/gulf_over", "  view.png). Next sentence continues here.", false, "http://127.0.0.1:4475/files/renders/reference/gulf_overview.png"),
+            ("  (http://127.0.0.1:4475/files/renders/reference/gulf_over", "  view.png): details", false, "http://127.0.0.1:4475/files/renders/reference/gulf_overview.png"),
+            ("  http://127.0.0.1:4000/projects/alpha/commits/a8f9c2e4b1", "  d03f8a", false, "http://127.0.0.1:4000/projects/alpha/commits/a8f9c2e4b1d03f8a"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Frepo%2F", "  Makefile", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Frepo%2FMakefile"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Frepo%2F", "  Makefile.", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Frepo%2FMakefile"),
+            ("  http://127.0.0.1:4475/api/items?category=books&page_size=", "  25.", false, "http://127.0.0.1:4475/api/items?category=books&page_size=25"),
+            ("  http://127.0.0.1:4475/api/items?category=books&page_size=", "  25. Check the response.", false, "http://127.0.0.1:4475/api/items?category=books&page_size=25"),
+            ("  (https://github.com/example/webapp/issues/long-slug/34", "  8) is ready", false, "https://github.com/example/webapp/issues/long-slug/348"),
+            ("  (https://github.com/example/webapp/issues/long-slug/34", "  8): see below", false, "https://github.com/example/webapp/issues/long-slug/348"),
+            ("  Preview server is listening right here http://127.0.0.1:", "  4475. It serves the dashboard.", false, "http://127.0.0.1:4475"),
+            ("  IPv6 local preview server is listening on http://[::1]:", "  4475/api/health", false, "http://[::1]:4475/api/health"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fdoc.mark", "  down.", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fdoc.markdown"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fu%2Fdoc.markdo", "  wn", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fu%2Fdoc.markdown"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fpage.htm", "  l  [HTTP 200]", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fpage.html"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fpage.htm", "  l?v=1", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fpage.html?v=1"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2FApp.ts", "  x", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2FApp.tsx"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2FApp.ts", "  x#L42", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2FApp.tsx#L42"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fapp.js", "  on%2Fvery-long-next-segment-that-also-wraps-at-column-58", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fapp.json%2Fvery-long-next-segment-that-also-wraps-at-column-58"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fapp.js", "  on%2Ffoo", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fapp.json%2Ffoo"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fdmp.js", "  on.gz", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fdmp.json.gz"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproj%2F.", "  planning%2Freport.html", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproj%2F.planning%2Freport.html"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproj%2F.", "  gitignore", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproj%2F.gitignore"),
+            ("  Preview link: https://my-long-workstation-host-name-here.", "  tailnet.ts.net:4475/dashboard", false, "https://my-long-workstation-host-name-here.tailnet.ts.net:4475/dashboard"),
+            ("  Preview link: https://my-long-workstation-host-name.dev.", "  tailnet.ts.net:4475/files?path=%2Fa", false, "https://my-long-workstation-host-name.dev.tailnet.ts.net:4475/files?path=%2Fa"),
+            ("  Preview link: https://my-long-workstation-host-name.dev.", "  tailnet.ts.net:4475/dashboard", false, "https://my-long-workstation-host-name.dev.tailnet.ts.net:4475/dashboard"),
+            ("  Check the UK portal documentation at https://portal.co.", "  uk/docs/getting-started", false, "https://portal.co.uk/docs/getting-started"),
+            ("  Check the team preview link at https://workstation.example.", "  ts.net/dashboard", false, "https://workstation.example.ts.net/dashboard"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproj.go", "  lang%2Frenders%2Freport.png", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproj.golang%2Frenders%2Freport.png"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2F.ex", "  ample%2Frenders%2Foverview.png", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2F.example%2Frenders%2Foverview.png"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fmy.py", "  %20backup.txt", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fmy.py%20backup.txt"),
+            ("  Open preview at http://workstation-01.tailscale-example.", "  ts.net:4475/dashboard", false, "http://workstation-01.tailscale-example.ts.net:4475/dashboard"),
+            ("  Check the deployment logs at https://app.staging.example.", "  com/deployments/12345", false, "https://app.staging.example.com/deployments/12345"),
+            ("  Preview link on this host is available at http://127.0.", "  0.1:4475/dashboard", false, "http://127.0.0.1:4475/dashboard"),
+            ("  Preview link on this host is available at http://127.0.", "  0.1/status", false, "http://127.0.0.1/status"),
+            ("  Preview server is listening right here http://127.0.0.1:", "  4475/files?path=%2Fhome%2Fuser%2Findex.html", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Findex.html"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Farchive.", "  tar.gz", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Farchive.tar.gz"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fapp-v1.", "  2%2Frenders%2Foverview.png", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fapp-v1.2%2Frenders%2Foverview.png"),
+            ("  See API reference https://api.example.com/v1/releases/v2.", "  3/changelog", false, "https://api.example.com/v1/releases/v2.3/changelog"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fscene.", "  S1_DRAFT.png", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fscene.S1_DRAFT.png"),
+            ("  https://docs.rs/ratatui/latest/ratatui/buffer/struct.", "  Buffer.html", false, "https://docs.rs/ratatui/latest/ratatui/buffer/struct.Buffer.html"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Freport.", "  html?v=1", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Freport.html?v=1"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Freport.", "  html&raw=1", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Freport.html&raw=1"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Flinks.rs", "  #L42", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Flinks.rs#L42"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Flinks.rs", "  #L42 has the bug.", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Flinks.rs#L42"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Flinks.rs", "  ?v=1 is cached.", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Flinks.rs?v=1"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Flinks.rs", "  &raw=1 works.", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Flinks.rs&raw=1"),
+            ("  Upstream fix landed in https://github.com/vercel/next.js", "  /pull/12345/files", false, "https://github.com/vercel/next.js/pull/12345/files"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fnext.js", "  %2Fpackages%2Fnext%2Fpackage.json", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fnext.js%2Fpackages%2Fnext%2Fpackage.json"),
+            ("  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fdump.tar", "  .gz", false, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fdump.tar.gz"),
+            ("  http://127.0.0.1:4475/api/items?category=books&page_size", "  =25", false, "http://127.0.0.1:4475/api/items?category=books&page_size=25"),
+            ("  Read the docs https://en.wikipedia.org/wiki/Category:", "  Rust_programming_language", true, "https://en.wikipedia.org/wiki/Category:Rust_programming_language"),
+            ("  Location pin: https://maps.google.com/?q=30.0444,", "  31.2357", true, "https://maps.google.com/?q=30.0444,31.2357"),
+        ];
+        for (r0, r1, ul, expected) in pos_pairs {
+            if *ul {
+                assert!(r0.len() >= 49 && r0.len() <= 62, "unexpected r0 len {} for {r0:?}", r0.len());
+            } else {
+                assert!(r0.len() >= 54 && r0.len() < 62, "right-padded r0 must be 54..62, got {} for {r0:?}", r0.len());
+            }
+            let w = if *ul { r0.len().max(54) + 3 } else { 62 };
+            let mut pbuf = Buffer::empty(Rect::new(0, 0, w as u16, 2));
+            let st = if *ul { ul_style } else { Style::default() };
+            pbuf.set_string(0, 0, *r0, st);
+            pbuf.set_string(0, 1, *r1, st);
+            let phits = detect_and_style_links(&mut pbuf, &[Rect::new(0, 0, w as u16, 2)], vec![]);
+            assert_eq!(phits.len(), 1, "expected 1 hit for ({r0:?}, {r1:?}), got {phits:?}");
+            assert_eq!(phits[0].url, *expected, "failed join for ({r0:?}, {r1:?})");
+        }
+
+        // Exact-edge and SGR-underlined wraps that start Row 1 with `(`, `@`, `[`, `--`, `=https://`,
+        // `_label:`, or a split PR number must ALL join cleanly with zero duplicate inner hits.
+        let exact_and_ul_pairs: &[(&str, &str, &str)] = &[
+            ("  (https://github.com/org/repo/pull/34", "  8) is ready", "https://github.com/org/repo/pull/348"),
+            ("Docs: https://en.wikipedia.org/wiki/Rust_", "(programming_language)", "https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+            ("Pkg: https://www.npmjs.com/package/", "@types/node", "https://www.npmjs.com/package/@types/node"),
+            ("https://api.example.com/v1/items?filter", "[status]=open", "https://api.example.com/v1/items?filter[status]=open"),
+            ("https://example.com/docs/my-feature", "--design-notes.html", "https://example.com/docs/my-feature--design-notes.html"),
+            ("https://auth.example.com/login?next", "=https://app.example.com/callback", "https://auth.example.com/login?next=https://app.example.com/callback"),
+            ("  Check https://example.com/api/v2/my_end", "  point_v2: returns 200", "https://example.com/api/v2/my_endpoint_v2"),
+            ("  Check https://example.com/api/v2/myendp", "  oint2: returns 200", "https://example.com/api/v2/myendpoint2"),
+            ("See https://example.com/api/items?page_size=", "25. Check the response.", "https://example.com/api/items?page_size=25"),
+        ];
+        for (r0, r1, expected) in exact_and_ul_pairs {
+            // Exact right-edge wrap (trailing_spaces == 0).
+            let w_exact = r0.len() as u16;
+            let mut ebuf = Buffer::empty(Rect::new(0, 0, w_exact, 2));
+            ebuf.set_string(0, 0, *r0, Style::default());
+            ebuf.set_string(0, 1, *r1, Style::default());
+            let ehits = detect_and_style_links(&mut ebuf, &[Rect::new(0, 0, w_exact, 2)], vec![]);
+            assert_eq!(ehits.len(), 1, "exact-edge expected 1 hit for ({r0:?}, {r1:?}), got {ehits:?}");
+            assert_eq!(ehits[0].url, *expected, "exact-edge failed for ({r0:?}, {r1:?})");
+
+            // Authentic SGR-underlined right-padded wrap (trailing_spaces == 3).
+            let w_ul = r0.len() as u16 + 3;
+            let mut ubuf = Buffer::empty(Rect::new(0, 0, w_ul, 2));
+            ubuf.set_string(0, 0, *r0, ul_style);
+            ubuf.set_string(0, 1, *r1, ul_style);
+            let uhits = detect_and_style_links(&mut ubuf, &[Rect::new(0, 0, w_ul, 2)], vec![]);
+            assert_eq!(uhits.len(), 1, "underlined expected 1 hit for ({r0:?}, {r1:?}), got {uhits:?}");
+            assert_eq!(uhits[0].url, *expected, "underlined failed for ({r0:?}, {r1:?})");
+        }
+
+        // Negative guards: trailing `.`/`:`/`/`/`?`/unmatched `)` + prose/files, case-sensitive
+        // extensions (`.js`+`on`, `.`+`Go`/`Log`/`Done.`), ellipsis/decimals/prose tokens, rules,
+        // flags, short tags (`v2`), hyphenated/snake labels, complete `.png` + path.
+        let neg_pairs: &[(&str, &str, &str)] = &[
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  The buffer layout matches.", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  Cargo.toml pins it.", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  detect_and_style_links handles it.", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  Log into the portal.", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  log output is clean.", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  README.md#L42 explains how it works.", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  src/links.rs#L42 fixes it.", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  README.md", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  links.rs", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  src/links.rs", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  desk_api.rs", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  test.rs", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  config.toml", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the docs at https://docs.rs/ratatui/latest/ratatui.", "  v2.md", "https://docs.rs/ratatui/latest/ratatui"),
+            ("  Check the bundle at https://cdn.example.com/dist/index.js", "  on the staging server before deploying.", "https://cdn.example.com/dist/index.js"),
+            ("  Check the bundle at https://cdn.example.com/dist/index.js", "  On the staging server before deploying.", "https://cdn.example.com/dist/index.js"),
+            ("  Check the bundle at https://cdn.example.com/dist/index.js", "  on (staging)", "https://cdn.example.com/dist/index.js"),
+            ("  Visit the official crate registry now at https://docs.rs.", "  The docs are great.", "https://docs.rs"),
+            ("  Visit the official crate registry now at https://docs.rs.", "  Go ahead and run cargo test.", "https://docs.rs"),
+            ("  Visit the official crate registry now at https://docs.rs.", "  09:30 standup starts soon.", "https://docs.rs"),
+            ("  Visit the official crate registry now at https://docs.rs.", "  README.md:42 explains it.", "https://docs.rs"),
+            ("  Visit the official crate registry now at https://docs.rs.", "  links.rs:12 has the bug.", "https://docs.rs"),
+            ("  Visit the official crate registry now at https://docs.rs.", "  app/page.tsx renders the UI.", "https://docs.rs"),
+            ("  Visit the official crate registry now at https://docs.rs.", "  dev/null is empty.", "https://docs.rs"),
+            ("  Visit the official crate registry now at https://docs.rs.", "  links.rs", "https://docs.rs"),
+            ("  Visit the official crate registry now at https://DOCS.RS.", "  links.rs", "https://DOCS.RS"),
+            ("  Check the deployment status right now at https://app.sh.", "  links.rs:12 has the bug.", "https://app.sh"),
+            ("  Check the deployment status right now at https://app.sh.", "  links.rs", "https://app.sh"),
+            ("  Check the deployment status right now at https://app.sh.", "  links.rs:12", "https://app.sh"),
+            ("  Check the deployment status right now at https://app.sh.", "  package.json", "https://app.sh"),
+            ("  Check the deployment status right now at https://app.sh.", "  v2.0/notes explains the migration.", "https://app.sh"),
+            ("  See https://github.com/org/repo/blob/main/src/index.heex", "  src/other.heex", "https://github.com/org/repo/blob/main/src/index.heex"),
+            ("  The local server is running right now at http://127.0.0.1.", "  100 requests succeeded.", "http://127.0.0.1"),
+            ("  The local server is running right now at http://127.0.0.1.", "  3.14 is pi", "http://127.0.0.1"),
+            ("  The dev server is listening at http://127.0.0.1:4475.", "  links.rs:12 has the bug.", "http://127.0.0.1:4475"),
+            ("  The dev server is listening at http://127.0.0.1:4475.", "  dev/null is empty.", "http://127.0.0.1:4475"),
+            ("  The dev server is listening at http://127.0.0.1:4475.", "  links.rs", "http://127.0.0.1:4475"),
+            ("  Open preview at https://workstation.example.ts.net:4475.", "  links.rs:12 has the bug.", "https://workstation.example.ts.net:4475"),
+            ("  The local preview server is running at http://localhost.", "  links.rs:12 has the bug.", "http://localhost"),
+            ("  Details at https://github.com/example/webapp/pull/348.", "  2026/12/09 release is live.", "https://github.com/example/webapp/pull/348"),
+            ("  Details at https://github.com/example/webapp/pull/348.", "  3.14 is pi", "https://github.com/example/webapp/pull/348"),
+            ("  See https://example.com/renders/reference/overview.png.", "  README.md", "https://example.com/renders/reference/overview.png"),
+            ("  See https://example.com/renders/reference/overview.png.", "  links.rs", "https://example.com/renders/reference/overview.png"),
+            ("  See https://example.com/renders/reference/overview.png.", "  html", "https://example.com/renders/reference/overview.png"),
+            ("  See [PR](https://github.com/org/repo/pull/348000000000).", "  report.html", "https://github.com/org/repo/pull/348000000000"),
+            ("  See [PR](https://github.com/org/repo/pull/348000000000).", "  html", "https://github.com/org/repo/pull/348000000000"),
+            ("  Visit the official crate registry online at https://docs.rs.", "  The docs are great.", "https://docs.rs"),
+            ("  Visit the official crate registry online at https://docs.rs.", "  Go ahead and run cargo test.", "https://docs.rs"),
+            ("  Visit the official crate registry online at https://docs.rs.", "  Done.", "https://docs.rs"),
+            ("  Open http://127.0.0.1:4000/projects/workspace/dashboard/", "  and check the sidebar.", "http://127.0.0.1:4000/projects/workspace/dashboard/"),
+            ("  Details at https://github.com/org/repo/pull/34800000000:", "  CI is green.", "https://github.com/org/repo/pull/34800000000"),
+            ("  Details at https://github.com/org/repo/pull/34800000000:", "  container/src/links.rs — fixed wrap", "https://github.com/org/repo/pull/34800000000"),
+            ("  Read the official crate documentation at https://docs.rs:", "  container/src/links.rs shows how", "https://docs.rs"),
+            ("  Read the official crate documentation at https://docs.rs:", "  42 crates were updated", "https://docs.rs"),
+            ("  Read the official crate documentation at https://docs.rs:", "  99999 items", "https://docs.rs"),
+            ("  Read the official crate documentation at https://docs.rs:", "  2026/12/09 release notes", "https://docs.rs"),
+            ("  Read the official crate documentation at https://docs.rs:", "  0/5 failures", "https://docs.rs"),
+            ("  Read the official crate documentation at https://docs.rs:", "  1/2 of crates updated", "https://docs.rs"),
+            ("  Read the official crate documentation at https://docs.rs:", "  42", "https://docs.rs"),
+            ("  Read the official crate documentation at https://docs.rs:", "  2026. All rights reserved.", "https://docs.rs"),
+            ("  The preview server is listening at http://127.0.0.1:4475:", "  42", "http://127.0.0.1:4475"),
+            ("  The preview server is listening at http://127.0.0.1:4475:", "  2026/12/09 release", "http://127.0.0.1:4475"),
+            ("  Did you open https://github.com/org/repo/pull/3480000000?", "  Let me know if it works.", "https://github.com/org/repo/pull/3480000000"),
+            ("  Did you open https://github.com/org/repo/pull/3480000000?", "  a!=b fails", "https://github.com/org/repo/pull/3480000000"),
+            ("  Did you open https://github.com/org/repo/pull/3480000000?", "  Cargo.toml has the change.", "https://github.com/org/repo/pull/3480000000"),
+            ("  Did you open https://github.com/org/repo/pull/3480000000?", "  src/links.rs needs a fix.", "https://github.com/org/repo/pull/3480000000"),
+            ("  Did you open https://github.com/org/repo/pull/3480000000?", "  detect_and_style_links handles it.", "https://github.com/org/repo/pull/3480000000"),
+            ("  See [PR](https://github.com/org/repo/pull/3480000000000)", "  src/links.rs was updated.", "https://github.com/org/repo/pull/3480000000000"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  (https://github.com/example/webapp/pull/349)", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  ---", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  --verbose output", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  detect_and_style_links handles it.", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  DESK_BROWSER overrides it.", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  _note_ that it wraps.", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  links.rs was updated.", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  links.rs (updated)", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  links.rs [see diff](https://example.com/diff)", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  follow-up (PR #349)", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  follow-up [PR #349] needs review", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  detect_and_style_links (in links.rs)", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  detect_and_style_links [1] handles it", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  &mut (borrowed)", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  console.log prints it.", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  .env holds secrets.", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  container/src/links.rs fixes wrap", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  /clear resets session", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  2026/12/09 release", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  frontend/backend split", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  2-space indent", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  utf-8 encoding", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  2026-12-09 release", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  right-padded-markdown wrap", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  &mut buf is mutated", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  width=62 in tests", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  a!=b fails", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  follow-up PR will fix it", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  end-to-end tests pass", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  and/or check logs", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  read/write access granted", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  ...and more details", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  v1.23 fixes it", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  3.14 is pi", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  Q&A session starts soon", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  UTF-8 encoding enabled", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  Cargo.toml pins it.", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  e.g. run tests", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  100% done", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  @alice review", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  v2: next draft", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  next_step: run tests", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  v2-draft: see below", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  See https://github.com/example/webapp/pull/348/files/12", "  v2", "https://github.com/example/webapp/pull/348/files/12"),
+            ("  Preview: https://example.com/renders/reference/overview.png", "  Summary", "https://example.com/renders/reference/overview.png"),
+            ("  Preview: https://example.com/renders/reference/overview.png", "  renders/reference/overview.png", "https://example.com/renders/reference/overview.png"),
+            ("  Preview: https://example.com/renders/reference/overview.png", "  draft_preview looks sharp", "https://example.com/renders/reference/overview.png"),
+        ];
+        for (r0, r1, expected) in neg_pairs {
+            assert!(r0.len() >= 54 && r0.len() <= 62, "unexpected neg r0 len {} for {r0:?}", r0.len());
+            let mut nbuf = Buffer::empty(Rect::new(0, 0, 62, 2));
+            nbuf.set_string(0, 0, *r0, Style::default());
+            nbuf.set_string(0, 1, *r1, Style::default());
+            let nhits = detect_and_style_links(&mut nbuf, &[Rect::new(0, 0, 62, 2)], vec![]);
+            assert_eq!(nhits[0].url, *expected, "false merge for ({r0:?}, {r1:?}): {nhits:?}");
+            assert!(
+                !nhits[0].spans.iter().any(|&(y, _, _)| y == 1),
+                "row 1 highlighted on false merge for ({r0:?}, {r1:?}): {nhits:?}"
+            );
+        }
+
+        // Exact-edge unmatched `)` (including `),` and `).`) terminates before Row 1 prose.
+        for (r0, r1) in [
+            ("See (https://github.com/org/repo/pull/348)", "is ready"),
+            ("See (https://github.com/org/repo/pull/348),", "The fix is live"),
+            ("See (https://github.com/org/repo/pull/348).", "it works"),
+        ] {
+            let mut epbuf = Buffer::empty(Rect::new(0, 0, r0.len() as u16, 2));
+            epbuf.set_string(0, 0, r0, Style::default());
+            epbuf.set_string(0, 1, r1, Style::default());
+            let ephits = detect_and_style_links(
+                &mut epbuf,
+                &[Rect::new(0, 0, r0.len() as u16, 2)],
+                vec![],
+            );
+            assert_eq!(ephits.len(), 1, "expected 1 hit for ({r0:?}, {r1:?})");
+            assert_eq!(ephits[0].url, "https://github.com/org/repo/pull/348", "failed for ({r0:?}, {r1:?})");
+        }
+
+        // 90-col split pane (78-col fixed-width wrap, 12 trailing spaces) must NOT hit a dead zone.
+        let ul_90_0 = "  https://workstation.example.ts.net:4475/files?path=%2Fhome%2Fuser%2Fproject%";
+        let ul_90_1 = "  2Frenders%2Foverview.png";
+        assert_eq!(ul_90_0.len(), 78);
+        let mut buf90 = Buffer::empty(Rect::new(0, 0, 90, 2));
+        buf90.set_string(0, 0, ul_90_0, ul_style);
+        buf90.set_string(0, 1, ul_90_1, ul_style);
+        let hits90 = detect_and_style_links(&mut buf90, &[Rect::new(0, 0, 90, 2)], vec![]);
+        assert_eq!(hits90.len(), 1);
+        assert_eq!(hits90[0].url, format!("{}{}", ul_90_0.trim(), ul_90_1.trim()));
+
+        // OSC 8 deferral + overlap guard on BOTH 62-col (trailing_spaces=3) and 186-col desktop
+        // wrap (cur_x=78 >= 70, exercising `at_desktop_wrap`!).
+        let ul_62 = "  https://github.com/example/webapp/pull/348000000000000000";
+        assert_eq!(ul_62.len(), 59);
+        let mut obuf62 = Buffer::empty(Rect::new(0, 0, 62, 2));
+        obuf62.set_string(0, 0, ul_62, ul_style);
+        obuf62.set_string(0, 1, "  View deployment logs", Style::default());
+        let ohits62 = detect_and_style_links(
+            &mut obuf62,
+            &[Rect::new(0, 0, 62, 2)],
+            vec![LinkHit { url: "https://ci.example.com/logs/1".into(), spans: vec![(1, 2, 22)] }],
+        );
+        assert_eq!(ohits62.len(), 2, "got ohits62: {ohits62:?}");
+        assert!(ohits62.iter().any(|h| h.url == ul_62.trim()));
+        assert!(ohits62.iter().any(|h| h.url == "https://ci.example.com/logs/1"));
+
+        let ul_186 = "  https://github.com/example/webapp/pull/3480000000000000000000000000000000000";
+        assert_eq!(ul_186.len(), 78);
+        let mut wbuf = Buffer::empty(Rect::new(0, 0, 186, 2));
+        wbuf.set_string(0, 0, ul_186, ul_style);
+        wbuf.set_string(0, 1, "  View deployment logs", Style::default());
+        let whits = detect_and_style_links(
+            &mut wbuf,
+            &[Rect::new(0, 0, 186, 2)],
+            vec![LinkHit { url: "https://ci.example.com/logs/2".into(), spans: vec![(1, 2, 22)] }],
+        );
+        assert_eq!(whits.len(), 2, "got whits: {whits:?}");
+        assert!(whits.iter().any(|h| h.url == ul_186.trim()));
+        assert!(whits.iter().any(|h| h.url == "https://ci.example.com/logs/2"));
+
+        // Adjacent mid-line OSC 8 span stops plain-text URL collection cleanly without dropping it.
+        let mut adj_buf = Buffer::empty(Rect::new(0, 0, 50, 1));
+        adj_buf.set_string(0, 0, "https://example.com/a/bCLICK", Style::default());
+        let adj_hits = detect_and_style_links(
+            &mut adj_buf,
+            &[Rect::new(0, 0, 50, 1)],
+            vec![LinkHit { url: "https://other.example.com".into(), spans: vec![(0, 23, 28)] }],
+        );
+        assert_eq!(adj_hits.len(), 2, "got adj_hits: {adj_hits:?}");
+        assert!(adj_hits.iter().any(|h| h.url == "https://example.com/a/b"));
+        assert!(adj_hits.iter().any(|h| h.url == "https://other.example.com"));
+
+        // Positive desktop fixed-width wrap tests (`pane_width=120 > 90`, `cur_x=77..=78 >= 70`):
+        // 3-row underlined wrap with 1-col hyphen-break variance, 2-row plain-text wrap, and
+        // 3-row plain-text wrap ALL join cleanly.
+        let dt_ul0 = "  https://workstation.example.ts.net:4475/files?path=%2Fhome%2Fuser%2Fproject";
+        let dt_ul1 = "  %2Frenders%2Freference%2F2026-12-08-draft-render-pass-final-highres-output-0";
+        let dt_ul2 = "  1.png";
+        let dt_pl2_0 = "  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fworkspace%2Fproject-alpha%";
+        let dt_pl2_1 = "  2Frenders%2Foverview.png";
+        let dt_pl2b_0 = "  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Frenders%2Fgulf_overview_pr";
+        let dt_pl2b_1 = "  eview.png";
+        let dt_pl2c_0 = "  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fscene%2Freport_final_01.ht";
+        let dt_pl2c_1 = "  ml  [HTTP 200]";
+        let dt_pl2d_0 = "  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fscene%2Freport_final_v1.";
+        let dt_pl2d_1 = "  html  [HTTP 200]";
+        let dt_pl2e_0 = "  Local preview: http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproj%2F.";
+        let dt_pl2e_1 = "  gitignore";
+        let dt_pl3_0 = "  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fworkspace%2Fproject-alpha%";
+        let dt_pl3_1 = "  2Frenders%2Freference%2F2026-12-08-draft-render-pass-final-highres-output-01";
+        let dt_pl3_2 = "  .png";
+        assert_eq!(dt_ul0.len(), 77);
+        assert_eq!(dt_ul1.len(), 78);
+        assert_eq!(dt_pl2_0.len(), 78);
+        assert_eq!(dt_pl2b_0.len(), 78);
+        assert_eq!(dt_pl2c_0.len(), 78);
+        assert_eq!(dt_pl2d_0.len(), 76);
+        assert_eq!(dt_pl2e_0.len(), 75);
+        assert_eq!(dt_pl3_0.len(), 78);
+        assert_eq!(dt_pl3_1.len(), 78);
+        let mut dtbuf = Buffer::empty(Rect::new(0, 0, 120, 22));
+        dtbuf.set_string(0, 0, dt_ul0, ul_style);
+        dtbuf.set_string(0, 1, dt_ul1, ul_style);
+        dtbuf.set_string(0, 2, dt_ul2, ul_style);
+        dtbuf.set_string(0, 4, dt_pl2_0, Style::default());
+        dtbuf.set_string(0, 5, dt_pl2_1, Style::default());
+        dtbuf.set_string(0, 7, dt_pl2b_0, Style::default());
+        dtbuf.set_string(0, 8, dt_pl2b_1, Style::default());
+        dtbuf.set_string(0, 10, dt_pl2c_0, Style::default());
+        dtbuf.set_string(0, 11, dt_pl2c_1, Style::default());
+        dtbuf.set_string(0, 13, dt_pl2d_0, Style::default());
+        dtbuf.set_string(0, 14, dt_pl2d_1, Style::default());
+        dtbuf.set_string(0, 16, dt_pl2e_0, Style::default());
+        dtbuf.set_string(0, 17, dt_pl2e_1, Style::default());
+        dtbuf.set_string(0, 19, dt_pl3_0, Style::default());
+        dtbuf.set_string(0, 20, dt_pl3_1, Style::default());
+        dtbuf.set_string(0, 21, dt_pl3_2, Style::default());
+        let dthits = detect_and_style_links(&mut dtbuf, &[Rect::new(0, 0, 120, 22)], vec![]);
+        assert_eq!(dthits.len(), 7, "got dthits: {dthits:?}");
+        assert_eq!(dthits[0].url, format!("{}{}{}", dt_ul0.trim(), dt_ul1.trim(), dt_ul2.trim()));
+        assert_eq!(dthits[1].url, format!("{}{}", dt_pl2_0.trim(), dt_pl2_1.trim()));
+        assert_eq!(dthits[2].url, format!("{}{}", dt_pl2b_0.trim(), dt_pl2b_1.trim()));
+        assert_eq!(dthits[3].url, format!("{}ml", dt_pl2c_0.trim()));
+        assert_eq!(dthits[4].url, format!("{}html", dt_pl2d_0.trim()));
+        assert_eq!(dthits[5].url, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fproj%2F.gitignore");
+        assert_eq!(
+            dthits[6].url,
+            format!("{}{}{}", dt_pl3_0.trim(), dt_pl3_1.trim(), dt_pl3_2.trim())
+        );
+
+        // Wide 180-col desktop negative guards: unwrapped URLs at col 74 or col 114 must NOT
+        // fuse onto a Row 1 local file path or trailing prose token.
+        for (r0, r1, expected) in [
+            (
+                "  https://github.com/example/webapp/blob/main/container/src/ui/layout_pane",
+                "  container/src/links.rs",
+                "https://github.com/example/webapp/blob/main/container/src/ui/layout_pane",
+            ),
+            (
+                "  Check the preview at https://github.com/example/webapp/pull/12345/commits/deadbeef1234567890abcdef1234567890ab",
+                "  follow-up.",
+                "https://github.com/example/webapp/pull/12345/commits/deadbeef1234567890abcdef1234567890ab",
+            ),
+            (
+                "  Check the preview at https://github.com/example/webapp/pull/12345/commits/deadbeef1234567890abcdef1234567890ab",
+                "  detect_and_style_links.",
+                "https://github.com/example/webapp/pull/12345/commits/deadbeef1234567890abcdef1234567890ab",
+            ),
+        ] {
+            let mut wide_neg = Buffer::empty(Rect::new(0, 0, 180, 2));
+            wide_neg.set_string(0, 0, r0, Style::default());
+            wide_neg.set_string(0, 1, r1, Style::default());
+            let wnhits = detect_and_style_links(&mut wide_neg, &[Rect::new(0, 0, 180, 2)], vec![]);
+            assert_eq!(wnhits.len(), 1, "unexpected hits on 180-col neg: {wnhits:?}");
+            assert_eq!(wnhits[0].url, expected, "180-col false merge for ({r0:?}, {r1:?})");
+            assert!(!wnhits[0].spans.iter().any(|&(y, _, _)| y == 1));
+        }
+
+        // Sidebar-offset pane (`px0 = 24, py0 = 3`): right-padded wrap works identically with offsets.
+        let mut off_buf = Buffer::empty(Rect::new(0, 0, 90, 8));
+        let off_pane = Rect::new(24, 3, 62, 3);
+        off_buf.set_string(24, 3, "  http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fpage.htm", Style::default());
+        off_buf.set_string(24, 4, "  l  [HTTP 200]", Style::default());
+        let off_hits = detect_and_style_links(&mut off_buf, &[off_pane], vec![]);
+        assert_eq!(off_hits.len(), 1, "offset pane hits: {off_hits:?}");
+        assert_eq!(off_hits[0].url, "http://127.0.0.1:4475/files?path=%2Fhome%2Fuser%2Fpage.html");
+        assert!(off_hits[0].contains(30, 3) && off_hits[0].contains(26, 4));
+
+        // UTF-8 safety: calling token_has_url_syntax on multi-byte UTF-8 never panics.
+        assert!(!token_has_url_syntax("—", false));
+        assert!(!token_has_url_syntax("café", false));
+
+        // Wrapped file path inside 62-col right-padded markdown (`gulf_overvi` + `ew.png`),
+        // plus heading (`## Next Steps`), `:42`, `#L42` / `:42` preservation, and overlap guards.
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_guard = TempDirGuard(
+            std::env::temp_dir().join(format!("desk-links-wrap-{}", std::process::id())),
+        );
+        let tmp = &tmp_guard.0;
+        let nested = tmp.join("renders/reference");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("gulf_overview_highres_preview_render_final.png"), b"png").unwrap();
+        std::fs::write(nested.join("overview.md"), b"# hi").unwrap();
+        std::fs::create_dir_all(tmp.join("docs")).unwrap();
+        std::fs::write(tmp.join("docs/README.md"), b"# docs").unwrap();
+        std::fs::write(tmp.join("README.md"), b"# root").unwrap();
+
+        let rel = "renders/reference/gulf_overview_highres_preview_render_final.png";
+        let split_at = 56;
+        let line0 = format!("  ({}", &rel[..split_at]);
+        let line1 = format!("  {})", &rel[split_at..]);
+        assert_eq!(line0.len(), 59);
+        let md_row = "  See the full report inside renders/reference/overview.md";
+        let md_colon = "  See the full report inside renders/reference/overview.md:";
+        let md_hash_l42 = "  Inspect the section in renders/reference/overview.md#L42";
+        let md_colon_42 = "  Check the reported bug in renders/reference/overview.md:42";
+        let docs_line = format!("  {} docs/", "x".repeat(51));
+        assert!(md_row.len() >= 58 && md_row.len() <= 59, "len={}", md_row.len());
+        assert_eq!(md_colon.len(), 59);
+        assert_eq!(md_hash_l42.len(), 58);
+        assert_eq!(md_colon_42.len(), 60);
+        assert_eq!(docs_line.len(), 59);
+
+        let mut fbuf = Buffer::empty(Rect::new(0, 0, 62, 14));
+        fbuf.set_string(0, 0, &line0, Style::default());
+        fbuf.set_string(0, 1, &line1, Style::default());
+        fbuf.set_string(0, 2, md_row, Style::default());
+        fbuf.set_string(0, 3, "  ## Next Steps", Style::default());
+        fbuf.set_string(0, 4, md_row, Style::default());
+        fbuf.set_string(0, 5, "  :42 is the port", Style::default());
+        fbuf.set_string(0, 6, md_colon, Style::default());
+        fbuf.set_string(0, 7, "  42 items were updated", Style::default());
+        fbuf.set_string(0, 8, md_hash_l42, Style::default());
+        fbuf.set_string(0, 9, "  looks wrong", Style::default());
+        fbuf.set_string(0, 10, md_colon_42, Style::default());
+        fbuf.set_string(0, 11, "  10 items failed", Style::default());
+        fbuf.set_string(0, 12, &docs_line, Style::default());
+        fbuf.set_string(0, 13, "  README.md", Style::default());
+
+        let fhits = detect_and_style_file_links(
+            &mut fbuf,
+            &[(Rect::new(0, 0, 62, 14), Some(tmp.to_string_lossy().to_string()))],
+            &[],
+            &[],
+        );
+        // 1) Wrapped PNG resolves on both rows.
+        let png_hit = fhits.iter().find(|h| h.url.ends_with("gulf_overview_highres_preview_render_final.png")).expect("wrapped png hit");
+        assert!(png_hit.contains(10, 0));
+        assert!(png_hit.contains(4, 1));
+        // 2) `overview.md` at col 58-60 does NOT bleed `##`, `:42`, trailing `:` + `42`, or
+        //    corrupt existing `#L42` / `:42` anchors into dropped anchors or `#L4210`.
+        let md_hits: Vec<&LinkHit> = fhits.iter().filter(|h| h.url.contains("overview.md")).collect();
+        assert_eq!(md_hits.len(), 5, "got md_hits: {md_hits:?}");
+        assert!(!md_hits[0].contains(2, 3));
+        assert!(!md_hits[1].contains(2, 5));
+        assert!(!md_hits[1].url.contains("#L42"), "bogus #L42 attached: {:?}", md_hits[1]);
+        assert!(!md_hits[2].contains(2, 7));
+        assert!(!md_hits[2].url.contains("#L42"), "bogus #L42 from trailing colon: {:?}", md_hits[2]);
+        assert!(md_hits[3].url.ends_with("overview.md#L42"), "lost #L42 anchor: {:?}", md_hits[3]);
+        assert!(!md_hits[3].contains(2, 9), "highlighted row 9 prose: {:?}", md_hits[3]);
+        assert!(md_hits[4].url.ends_with("overview.md#L42"), "corrupted :42 anchor: {:?}", md_hits[4]);
+        assert!(!md_hits[4].contains(2, 11), "highlighted row 11 prose: {:?}", md_hits[4]);
+        // 3) Wrapped `docs/README.md` resolves cleanly with NO duplicate root `README.md` hit on row 13.
+        let row13_hits: Vec<&LinkHit> = fhits.iter().filter(|h| h.contains(3, 13)).collect();
+        assert_eq!(row13_hits.len(), 1, "overlapping file hits on row 13: {row13_hits:?}");
+        assert!(row13_hits[0].url.ends_with("docs/README.md"), "expected docs/README.md, got {:?}", row13_hits[0]);
+
+        // 4) Desktop 90-col & 120-col right-padded wrapped file paths (wrapping at col 78 >= 70)
+        //    plus `path/file.` + `md: description` (both exact-edge and right-padded) join cleanly.
+        let dt_f0 = format!("  {} renders/reference/gulf_overview_highres_preview_", "x".repeat(27));
+        let dt_f1 = "  render_final.png";
+        assert_eq!(dt_f0.len(), 78);
+        for w in [90u16, 120u16] {
+            let mut dtfbuf = Buffer::empty(Rect::new(0, 0, w, 2));
+            dtfbuf.set_string(0, 0, &dt_f0, Style::default());
+            dtfbuf.set_string(0, 1, dt_f1, Style::default());
+            let dtfhits = detect_and_style_file_links(
+                &mut dtfbuf,
+                &[(Rect::new(0, 0, w, 2), Some(tmp.to_string_lossy().to_string()))],
+                &[],
+                &[],
+            );
+            assert_eq!(dtfhits.len(), 1, "expected 1 desktop wrapped file hit at w={w}: {dtfhits:?}");
+            assert!(dtfhits[0].url.ends_with("gulf_overview_highres_preview_render_final.png"));
+            assert!(dtfhits[0].contains(40, 0) && dtfhits[0].contains(4, 1));
+        }
+
+        let exact_md_desc = "See the file renders/reference/overview.";
+        let mut ex_fbuf = Buffer::empty(Rect::new(0, 0, exact_md_desc.len() as u16, 2));
+        ex_fbuf.set_string(0, 0, exact_md_desc, Style::default());
+        ex_fbuf.set_string(0, 1, "md: updated layout", Style::default());
+        let ex_fhits = detect_and_style_file_links(
+            &mut ex_fbuf,
+            &[(Rect::new(0, 0, exact_md_desc.len() as u16, 2), Some(tmp.to_string_lossy().to_string()))],
+            &[],
+            &[],
+        );
+        assert_eq!(ex_fhits.len(), 1, "exact-edge `overview.`+`md:` failed: {ex_fhits:?}");
+        assert!(ex_fhits[0].url.ends_with("renders/reference/overview.md"));
+
+        let pad_md_desc = "  Inspect the file located at renders/reference/overview.";
+        assert_eq!(pad_md_desc.len(), 57);
+        let mut pad_fbuf = Buffer::empty(Rect::new(0, 0, 62, 2));
+        pad_fbuf.set_string(0, 0, pad_md_desc, Style::default());
+        pad_fbuf.set_string(0, 1, "  md: updated layout", Style::default());
+        let pad_fhits = detect_and_style_file_links(
+            &mut pad_fbuf,
+            &[(Rect::new(0, 0, 62, 2), Some(tmp.to_string_lossy().to_string()))],
+            &[],
+            &[],
+        );
+        assert_eq!(pad_fhits.len(), 1, "right-padded `overview.`+`md:` failed: {pad_fhits:?}");
+        assert!(pad_fhits[0].url.ends_with("renders/reference/overview.md"));
+
+        // 5) Wide 180-col pane prose ending with short `docs/` at col 73 must NOT hijack root `README.md`.
+        let wide_prose = "  All architecture and deployment documentation lives inside folder docs/";
+        assert_eq!(wide_prose.len(), 73);
+        let mut wpbuf = Buffer::empty(Rect::new(0, 0, 180, 2));
+        wpbuf.set_string(0, 0, wide_prose, Style::default());
+        wpbuf.set_string(0, 1, "  README.md at the repository root has quickstart steps.", Style::default());
+        let wphits = detect_and_style_file_links(
+            &mut wpbuf,
+            &[(Rect::new(0, 0, 180, 2), Some(tmp.to_string_lossy().to_string()))],
+            &[],
+            &[],
+        );
+        assert_eq!(wphits.len(), 1, "expected only root README.md hit: {wphits:?}");
+        assert!(!wphits[0].url.ends_with("docs/README.md"), "hijacked root README.md: {:?}", wphits[0]);
+        assert!(wphits[0].url.ends_with("/README.md"));
+        assert!(!wphits[0].contains(68, 0));
+
+        // 6) Exact-edge wrapped `:line` and `#L` anchors stay intact (and prose after `#L42` stays clean).
+        for (r0, r1, expected_suffix, expect_row1) in [
+            ("Check renders/reference/overview.md", ":42 has the notes", "overview.md#L42", true),
+            ("Check renders/reference/overview.md:", "42 has the notes", "overview.md#L42", true),
+            ("Check renders/reference/overview.md:1", "42 has the notes", "overview.md#L142", true),
+            ("Check renders/reference/overview.md#L", "42 has the notes", "overview.md#L42", true),
+            ("Check renders/reference/overview.md#L1", "42 has the notes", "overview.md#L142", true),
+            ("Check renders/reference/overview.md#L42", "-L55 has the notes", "overview.md#L42-L55", true),
+            ("Check renders/reference/overview.md#L42", "looks wrong", "overview.md#L42", false),
+            ("Check renders/reference/overview.md:42", "## Next Steps", "overview.md#L42", false),
+            ("Check renders/reference/overview.md:42", "#123 is closed", "overview.md#L42", false),
+            ("Check renders/reference/overview.md:42", "#L99", "overview.md#L42", false),
+        ] {
+            let mut eabuf = Buffer::empty(Rect::new(0, 0, r0.len() as u16, 2));
+            eabuf.set_string(0, 0, r0, Style::default());
+            eabuf.set_string(0, 1, r1, Style::default());
+            let eahits = detect_and_style_file_links(
+                &mut eabuf,
+                &[(Rect::new(0, 0, r0.len() as u16, 2), Some(tmp.to_string_lossy().to_string()))],
+                &[],
+                &[],
+            );
+            assert_eq!(eahits.len(), 1, "exact-edge anchor failed for ({r0:?}, {r1:?}): {eahits:?}");
+            assert!(
+                eahits[0].url.ends_with(expected_suffix),
+                "expected suffix {expected_suffix:?} for ({r0:?}, {r1:?}), got {:?}",
+                eahits[0]
+            );
+            assert_eq!(
+                eahits[0].contains(0, 1),
+                expect_row1,
+                "row 1 highlight mismatch for ({r0:?}, {r1:?}): {:?}",
+                eahits[0]
+            );
+        }
     }
 
     #[test]
