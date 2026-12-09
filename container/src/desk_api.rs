@@ -460,26 +460,76 @@ fn claude_interrupt_footer_line(line: &str) -> bool {
         || stripped.starts_with("ctrl+c to interrupt ·")
 }
 
-fn opencode_screen_looks_busy(screen: &str) -> bool {
-    let tail: Vec<&str> = screen
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .rev()
-        .take(4)
-        .collect();
-    tail.into_iter().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        if !lower.contains("esc interrupt") {
-            return false;
+fn is_opencode_spinner_char(ch: char) -> bool {
+    matches!(ch, '⬝' | '▪' | '■' | '□' | '▫')
+}
+
+fn is_opencode_prompt_bottom(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.chars().filter(|&ch| ch == '▀').count() >= 8
+        && (trimmed.starts_with('╹') || trimmed.starts_with('▀'))
+}
+
+fn is_ellipsized_esc_interrupt(token: &str) -> bool {
+    const TARGET: &str = "esc interrupt";
+    for sep in ["...", "…"] {
+        if let Some((left, right)) = token.split_once(sep)
+            && left.len() >= 2
+            && right.len() >= 2
+            && left.len() + right.len() < TARGET.len()
+            && TARGET.starts_with(left)
+            && TARGET.ends_with(right)
+        {
+            return true;
         }
+    }
+    false
+}
+
+fn opencode_screen_looks_busy(screen: &str) -> bool {
+    let non_empty: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = &non_empty[non_empty.len().saturating_sub(4)..];
+    let border_idx = tail.iter().rposition(|line| is_opencode_prompt_bottom(line));
+    let below_border = border_idx.is_some();
+    let status_lines = match border_idx {
+        Some(idx) => &tail[idx + 1..],
+        None => tail,
+    };
+    status_lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
         let stripped = lower.trim_start();
-        stripped.starts_with("esc interrupt")
-            || lower.contains("ctrl+p commands")
-            || lower.contains("tab agents")
-            || line.chars().any(|ch| {
-                matches!(ch, '⬝' | '▪' | '■' | '□' | '▫')
-                    || ('\u{2800}'..='\u{28FF}').contains(&ch)
-            })
+        let spinner_run = stripped
+            .chars()
+            .take_while(|&ch| is_opencode_spinner_char(ch))
+            .count();
+        let after_spinner = stripped
+            .trim_start_matches(is_opencode_spinner_char)
+            .trim_start();
+        let has_any_spinner = spinner_run > 0
+            || line
+                .chars()
+                .any(|ch| is_opencode_spinner_char(ch) || ('\u{2800}'..='\u{28FF}').contains(&ch));
+        if lower.contains("esc interrupt")
+            && (after_spinner.starts_with("esc interrupt")
+                || lower.contains("ctrl+p commands")
+                || lower.contains("tab agents")
+                || has_any_spinner)
+        {
+            return true;
+        }
+        let mut words = after_spinner.split_whitespace();
+        let first_tok = words.next().unwrap_or("");
+        let two_toks = words
+            .next()
+            .map(|second| format!("{first_tok} {second}"))
+            .unwrap_or_default();
+        if (below_border || spinner_run >= 4)
+            && (is_ellipsized_esc_interrupt(first_tok)
+                || is_ellipsized_esc_interrupt(&two_toks))
+        {
+            return true;
+        }
+        below_border && spinner_run >= 4
     })
 }
 
@@ -1177,12 +1227,45 @@ mod tests {
         assert!(screen_looks_busy("local-gpu", busy_fullscreen_thinking));
         assert!(!screen_looks_busy("local-gpu", idle_done));
 
-        // OpenCode and custom `opencode_like` busy/idle status bar detection.
+        // OpenCode and custom `opencode_like` busy/idle status bar detection (including 62-col
+        // narrow panes where `esc interrupt` middle-ellipsizes to `es...upt` / `esc...upt`).
         let oc_busy = "  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt    53.5K (20%)  ctrl+p commands\n";
+        let oc_busy_no_spinner = "  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   esc interrupt    53.5K (20%)  ctrl+p commands\n";
+        let oc_busy_borderless = "   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt\n";
+        let oc_narrow_ellipsized = "  ┃  Build · Local Model · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   ⬝⬝⬝⬝■■es...upt  ↓ 1 shell · ◎ goal · 127.2K (49%) · $0.12\n";
+        let oc_narrow_all_dots = "  ┃  Build · Local Model · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   ⬝⬝⬝⬝⬝⬝esc...upt  ↓ 1 shell · ◎ goal · 45.1K (17%) · $0.12\n";
+        let oc_narrow_no_spinner = "  ┃  Build · Local Model · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   es...upt  ↓ 1 shell · ◎ goal · 45.1K (17%) · $0.12\n";
+        let oc_narrow_space_ellipsis = "  ┃  Build · Local Model · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   esc i...upt 45.1K (17%)\n";
+        let oc_narrow_space_ellipsis2 = "  ┃  Build · Local Model · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   esc ...upt ↓ 1 shell · 45.1K (17%)\n";
+        let oc_narrow_unicode_ellipsis = "  ┃  Build · Local Model · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   esc…upt  45.1K (17%)\n";
+        let oc_borderless_spinner_ellipsis = "   ⬝⬝⬝⬝■■es...upt  ↓ 1 shell\n";
+        let oc_ultra_narrow_spinner = "  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   ⬝⬝⬝⬝■■  ↓ 1 shell · 45.1K (17%)\n";
         let oc_idle = "  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n                            53.5K (20%)  ctrl+p commands\n";
-        let oc_prose = "  The status bar shows \"esc interrupt\" while working.\n  ┃\n  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n                            53.5K (20%)  ctrl+p commands\n";
+        let oc_narrow_idle = "  ┃  Build · Local Model · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n                         ◎ goal · 45.1K (17%) · $0.12\n";
+        let oc_idle_short_ellipsis = "  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   es...t  ◎ goal · 45.1K (17%)\n";
+        let oc_idle_short_ellipsis2 = "  ┃  Build · Local Model\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   e...pt  ◎ goal · 45.1K (17%)\n";
+        let oc_borderless_prose = "  The status bar shows \"esc interrupt\" while working.\n  Done with task.\n";
+        // Exact boundary: 4 non-empty lines below an earlier `╹▀▀▀▀` border must NOT use `below_border`.
+        let oc_stale_border_scrollback = "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  line 1\n  ■■■■□□□□ 50%\n  quoting \"esc interrupt\" in scrollback\n  line 4\n";
+        // Prose/draft inside the last 4 non-empty lines strictly above `╹▀▀▀▀` must stay idle.
+        let oc_prose = "  ┃  Quoting \"esc interrupt\" and ⬝⬝⬝⬝■■es...upt in draft\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n                            53.5K (20%)  ctrl+p commands\n";
         assert!(screen_looks_busy("opencode", oc_busy));
+        assert!(screen_looks_busy("opencode", oc_busy_no_spinner));
+        assert!(screen_looks_busy("opencode", oc_busy_borderless));
+        assert!(screen_looks_busy("opencode", oc_narrow_ellipsized));
+        assert!(screen_looks_busy("opencode", oc_narrow_all_dots));
+        assert!(screen_looks_busy("opencode", oc_narrow_no_spinner));
+        assert!(screen_looks_busy("opencode", oc_narrow_space_ellipsis));
+        assert!(screen_looks_busy("opencode", oc_narrow_space_ellipsis2));
+        assert!(screen_looks_busy("opencode", oc_narrow_unicode_ellipsis));
+        assert!(screen_looks_busy("opencode", oc_borderless_spinner_ellipsis));
+        assert!(screen_looks_busy("opencode", oc_ultra_narrow_spinner));
         assert!(!screen_looks_busy("opencode", oc_idle));
+        assert!(!screen_looks_busy("opencode", oc_narrow_idle));
+        assert!(!screen_looks_busy("opencode", oc_idle_short_ellipsis));
+        assert!(!screen_looks_busy("opencode", oc_idle_short_ellipsis2));
+        assert!(!screen_looks_busy("opencode", oc_borderless_prose));
+        assert!(!screen_looks_busy("opencode", oc_stale_border_scrollback));
         assert!(!screen_looks_busy("opencode", oc_prose));
 
         let mut oc_cfg = crate::config::UserConfig::default();
@@ -1195,7 +1278,9 @@ mod tests {
         );
         crate::config::apply_in_memory(oc_cfg);
         assert!(screen_looks_busy("local-oc", oc_busy));
+        assert!(screen_looks_busy("local-oc", oc_narrow_ellipsized));
         assert!(!screen_looks_busy("local-oc", oc_idle));
+        assert!(!screen_looks_busy("local-oc", oc_narrow_idle));
 
         // Gemini CLI, Pi, and declarative `busy_pattern` custom harness.
         assert!(screen_looks_busy("gemini", "⠋ Responding (esc to cancel, 14s)\n╭──────╮\n"));

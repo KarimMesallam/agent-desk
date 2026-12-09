@@ -966,23 +966,68 @@ def agy_waiting_state(entry: dict, session: dict) -> str | None:
 OPENCODE_SPINNER_CHARS = frozenset("⬝▪■□▫")
 
 
+def _is_opencode_prompt_bottom(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.count("▀") >= 8 and stripped.startswith(("╹", "▀"))
+
+
+def _is_ellipsized_esc_interrupt(token: str) -> bool:
+    target = "esc interrupt"
+    for sep in ("...", "…"):
+        if sep in token:
+            left, right = token.split(sep, 1)
+            if (
+                len(left) >= 2
+                and len(right) >= 2
+                and len(left) + len(right) < len(target)
+                and target.startswith(left)
+                and target.endswith(right)
+            ):
+                return True
+    return False
+
+
 def _opencode_busy_on_screen(screen: str) -> bool:
-    """True when OpenCode's bottom status bar shows an active turn (`esc interrupt`)."""
-    tail = [line for line in screen.splitlines() if line.strip()][-4:]
-    for line in tail:
+    """True when OpenCode's bottom status bar shows an active turn (`esc interrupt`,
+    narrow middle-ellipsized `es...upt` / `esc...upt`, or active knight-rider spinner
+    on the status line immediately below OpenCode's `╹▀▀▀▀` prompt border)."""
+    non_empty = [line for line in screen.splitlines() if line.strip()]
+    tail = non_empty[-4:]
+    border_idx = None
+    for i, line in enumerate(tail):
+        if _is_opencode_prompt_bottom(line):
+            border_idx = i
+    below_border = border_idx is not None
+    status_lines = tail[border_idx + 1 :] if below_border else tail
+    for line in status_lines:
         lower = line.lower()
-        if "esc interrupt" not in lower:
-            continue
         stripped = lower.lstrip()
-        if (
-            stripped.startswith("esc interrupt")
+        spinner_run = 0
+        for ch in stripped:
+            if ch in OPENCODE_SPINNER_CHARS:
+                spinner_run += 1
+            else:
+                break
+        after_spinner = stripped[spinner_run:].lstrip()
+        has_any_spinner = spinner_run > 0 or any(
+            ch in OPENCODE_SPINNER_CHARS or "\u2800" <= ch <= "\u28ff" for ch in line
+        )
+        if "esc interrupt" in lower and (
+            after_spinner.startswith("esc interrupt")
             or "ctrl+p commands" in lower
             or "tab agents" in lower
-            or any(
-                ch in OPENCODE_SPINNER_CHARS or "\u2800" <= ch <= "\u28ff"
-                for ch in line
-            )
+            or has_any_spinner
         ):
+            return True
+        words = after_spinner.split(None, 2)
+        first_tok = words[0] if words else ""
+        two_toks = f"{words[0]} {words[1]}" if len(words) >= 2 else ""
+        if (below_border or spinner_run >= 4) and (
+            _is_ellipsized_esc_interrupt(first_tok)
+            or _is_ellipsized_esc_interrupt(two_toks)
+        ):
+            return True
+        if below_border and spinner_run >= 4:
             return True
     return False
 

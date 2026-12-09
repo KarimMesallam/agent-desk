@@ -32,7 +32,7 @@ use crossterm::event::{
     self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::actions::{ActionCmd, ActionOutcome, OpenTarget, spawn_action_worker};
 use crate::desk_api::{
@@ -104,6 +104,14 @@ struct Workers {
 }
 
 fn main() -> io::Result<()> {
+    if let Err(err) = run() {
+        terminal_guard::log_crash("io_error", &err.to_string());
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run() -> io::Result<()> {
     let opts = parse_args();
     if opts.show_version {
         println!("desk-ui {}", env!("CARGO_PKG_VERSION"));
@@ -150,6 +158,7 @@ fn main() -> io::Result<()> {
     let term_flag = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&term_flag));
     let _ = signal_hook::flag::register(SIGINT, Arc::clone(&term_flag));
+    let _ = signal_hook::flag::register(SIGHUP, Arc::clone(&term_flag));
 
     let _wake_guard = WakeSocketGuard(wake_socket_path());
     let (sync_tx, sync_rx) = bounded::<SyncEvent>(256);
@@ -290,24 +299,37 @@ fn main() -> io::Result<()> {
         };
         match oper.index() {
             idx if idx == i_idx => {
-                if let Ok(ev) = oper.recv(&input_rx) {
-                    handle_input(ev, &mut state, &mut pty_pool, &workers, last_areas.as_ref());
-                    while let Ok(more) = input_rx.try_recv() {
-                        handle_input(more, &mut state, &mut pty_pool, &workers, last_areas.as_ref());
-                    }
-                    if let Some(vol) = state.pending_sound_volume.take() {
-                        sound.set_volume(vol);
-                    }
-                    if let Some(bell) = state.pending_bell.take() {
-                        if state.pending_bell_force {
-                            state.pending_bell_force = false;
-                            sound.play_test(bell);
-                        } else {
-                            sound.play(bell);
+                match oper.recv(&input_rx) {
+                    Ok(ev) => {
+                        handle_input(ev, &mut state, &mut pty_pool, &workers, last_areas.as_ref());
+                        while let Ok(more) = input_rx.try_recv() {
+                            handle_input(
+                                more,
+                                &mut state,
+                                &mut pty_pool,
+                                &workers,
+                                last_areas.as_ref(),
+                            );
                         }
+                        if let Some(vol) = state.pending_sound_volume.take() {
+                            sound.set_volume(vol);
+                        }
+                        if let Some(bell) = state.pending_bell.take() {
+                            if state.pending_bell_force {
+                                state.pending_bell_force = false;
+                                sound.play_test(bell);
+                            } else {
+                                sound.play(bell);
+                            }
+                        }
+                        dirty = true;
+                        urgent_redraw = true;
                     }
-                    dirty = true;
-                    urgent_redraw = true;
+                    Err(_) => {
+                        // Input reader exited (stdin EOF / disconnected PTY); exit cleanly instead
+                        // of busy-spinning on a disconnected channel.
+                        state.should_quit = true;
+                    }
                 }
             }
             idx if idx == p_idx => {

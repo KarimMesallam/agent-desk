@@ -82,6 +82,32 @@ pub fn restore_terminal() {
     let _ = stdout.flush();
 }
 
+/// Append a timestamped panic / fatal I/O diagnostic line to `<desk_home>/ui-crash.log`
+/// (best-effort; never panics or blocks teardown).
+pub fn log_crash(kind: &str, detail: &str) {
+    #[cfg(not(test))]
+    {
+        use std::fs::OpenOptions;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let path = crate::desk_api::desk_home().join("ui-crash.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let clean = detail.replace('\n', " | ");
+            let _ = writeln!(f, "[ts={ts}] pid={} {kind}: {clean}", std::process::id());
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (kind, detail);
+    }
+}
+
 fn install_panic_hook() {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::SeqCst) {
@@ -90,6 +116,7 @@ fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
+        log_crash("panic", &format!("{info}"));
         prev(info);
     }));
 }

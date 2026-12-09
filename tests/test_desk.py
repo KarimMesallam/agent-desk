@@ -2391,22 +2391,33 @@ class ContainerIntegration(unittest.TestCase):
 
     def test_no_args_and_wall_dispatch_to_desk_ui(self):
         with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
             fake_bin = Path(tmp) / "desk-ui"
             fake_bin.write_text("#!/bin/sh\nexit 0\n")
             fake_bin.chmod(0o755)
             with (
-                mock.patch.dict(os.environ, {"DESK_UI_BIN": str(fake_bin)}),
+                mock.patch.dict(
+                    os.environ,
+                    {"DESK_HOME": str(state), "DESK_UI_BIN": str(fake_bin)},
+                ),
+                mock.patch.object(desk.os, "kill") as kill_mock,
                 mock.patch.object(os, "execvp") as execvp,
             ):
                 desk.main([])
+                kill_mock.assert_not_called()
                 execvp.assert_called_once_with(
                     str(fake_bin), [str(fake_bin), "--mode", "focus"]
                 )
             with (
-                mock.patch.dict(os.environ, {"DESK_UI_BIN": str(fake_bin)}),
+                mock.patch.dict(
+                    os.environ,
+                    {"DESK_HOME": str(state), "DESK_UI_BIN": str(fake_bin)},
+                ),
+                mock.patch.object(desk.os, "kill") as kill_mock,
                 mock.patch.object(os, "execvp") as execvp,
             ):
                 desk.main(["wall", "--popup", "--client", "/dev/pts/1"])
+                kill_mock.assert_not_called()
                 execvp.assert_called_once_with(
                     str(fake_bin),
                     [
@@ -2420,13 +2431,20 @@ class ContainerIntegration(unittest.TestCase):
                 )
 
     def test_missing_desk_ui_binary_refuses_cleanly(self):
-        err = io.StringIO()
-        with (
-            mock.patch.dict(os.environ, {"DESK_UI_BIN": "/nonexistent/desk-ui"}),
-            contextlib.redirect_stderr(err),
-        ):
-            self.assertEqual(desk.main(["ui"]), 1)
-        self.assertIn("not built yet", err.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "DESK_HOME": str(Path(tmp) / "state"),
+                        "DESK_UI_BIN": "/nonexistent/desk-ui",
+                    },
+                ),
+                contextlib.redirect_stderr(err),
+            ):
+                self.assertEqual(desk.main(["ui"]), 1)
+            self.assertIn("not built yet", err.getvalue())
 
     def test_project_mkdir_creates_missing_folder_and_refuses_without_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4219,17 +4237,87 @@ class ContainerIntegration(unittest.TestCase):
                     "  ╹" + "▀" * 40 + "\n"
                     "   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt      53.5K (20%)  ctrl+p commands\n"
                 )
+                oc_busy_no_spinner = (
+                    "  ┃  Build · Local Model\n"
+                    "  ╹" + "▀" * 40 + "\n"
+                    "   esc interrupt      53.5K (20%)  ctrl+p commands\n"
+                )
+                oc_busy_borderless = "   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt\n"
                 oc_idle = (
                     "  ┃  Build · Local Model\n"
                     "  ╹" + "▀" * 40 + "\n"
                     "                              53.5K (20%)  ctrl+p commands\n"
                 )
+                # Prose/draft inside the last 4 non-empty lines strictly above `╹▀▀▀▀` must stay idle.
                 oc_prose_quote = (
-                    "  Updated matcher so \"esc interrupt\" in a diff does not mark idle panes busy.\n"
-                    "  ┃\n"
-                    "  ┃  Build · Local Model\n"
+                    "  ┃  Quoting \"esc interrupt\" and ⬝⬝⬝⬝■■es...upt in draft\n"
                     "  ╹" + "▀" * 40 + "\n"
                     "                              53.5K (20%)  ctrl+p commands\n"
+                )
+                oc_narrow_ellipsized = (
+                    "  ┃  Build · Local Model · high\n"
+                    "  ╹" + "▀" * 57 + "\n"
+                    "   ⬝⬝⬝⬝■■es...upt  ↓ 1 shell · ◎ goal · 127.2K (49%) · $0.12\n"
+                )
+                oc_narrow_all_dots = (
+                    "  ┃  Build · Local Model · high\n"
+                    "  ╹" + "▀" * 57 + "\n"
+                    "   ⬝⬝⬝⬝⬝⬝esc...upt  ↓ 1 shell · ◎ goal · 45.1K (17%) · $0.12\n"
+                )
+                oc_narrow_no_spinner = (
+                    "  ┃  Build · Local Model · high\n"
+                    "  ╹" + "▀" * 57 + "\n"
+                    "   es...upt  ↓ 1 shell · ◎ goal · 45.1K (17%) · $0.12\n"
+                )
+                oc_narrow_space_ellipsis = (
+                    "  ┃  Build · Local Model · high\n"
+                    "  ╹" + "▀" * 57 + "\n"
+                    "   esc i...upt 45.1K (17%)\n"
+                )
+                oc_narrow_space_ellipsis2 = (
+                    "  ┃  Build · Local Model · high\n"
+                    "  ╹" + "▀" * 57 + "\n"
+                    "   esc ...upt ↓ 1 shell · 45.1K (17%)\n"
+                )
+                oc_narrow_unicode_ellipsis = (
+                    "  ┃  Build · Local Model · high\n"
+                    "  ╹" + "▀" * 57 + "\n"
+                    "   esc…upt  45.1K (17%)\n"
+                )
+                oc_borderless_spinner_ellipsis = (
+                    "   ⬝⬝⬝⬝■■es...upt  ↓ 1 shell\n"
+                )
+                oc_ultra_narrow_spinner = (
+                    "  ┃  Build · Local Model\n"
+                    "  ╹" + "▀" * 38 + "\n"
+                    "   ⬝⬝⬝⬝■■  ↓ 1 shell · 45.1K (17%)\n"
+                )
+                oc_narrow_idle = (
+                    "  ┃  Build · Local Model · high\n"
+                    "  ╹" + "▀" * 57 + "\n"
+                    "                         ◎ goal · 45.1K (17%) · $0.12\n"
+                )
+                oc_idle_short_ellipsis = (
+                    "  ┃  Build · Local Model\n"
+                    "  ╹" + "▀" * 40 + "\n"
+                    "   es...t  ◎ goal · 45.1K (17%)\n"
+                )
+                oc_idle_short_ellipsis2 = (
+                    "  ┃  Build · Local Model\n"
+                    "  ╹" + "▀" * 40 + "\n"
+                    "   e...pt  ◎ goal · 45.1K (17%)\n"
+                )
+                oc_borderless_prose = (
+                    "  The status bar shows \"esc interrupt\" while working.\n"
+                    "  Done with task.\n"
+                )
+                # Exact boundary: 4 non-empty lines below an earlier `╹▀▀▀▀` border must NOT use `below_border`.
+                oc_stale_border_scrollback = (
+                    "  ╹" + "▀" * 40 + "\n"
+                    "  line 1\n"
+                    "  ■■■■□□□□ 50%\n"
+                    "  quoting \"esc interrupt\" in scrollback\n"
+                    "  line 4\n"
                 )
                 entry_oc = {
                     "id": "webapp/oc",
@@ -4238,18 +4326,36 @@ class ContainerIntegration(unittest.TestCase):
                     "dir": str(proj),
                     "history": [desk.segment("local-oc", None)],
                 }
-                self.assertEqual(
-                    desk.state_of(entry_oc, {"webapp/oc": {"attached": True, "pane": "%40", "command": "opencode", "screen": oc_busy}}, {}),
-                    ("busy", "yes"),
-                )
-                self.assertEqual(
-                    desk.state_of(entry_oc, {"webapp/oc": {"attached": True, "pane": "%40", "command": "opencode", "screen": oc_idle}}, {}),
-                    ("idle", "yes"),
-                )
-                self.assertEqual(
-                    desk.state_of(entry_oc, {"webapp/oc": {"attached": True, "pane": "%40", "command": "opencode", "screen": oc_prose_quote}}, {}),
-                    ("idle", "yes"),
-                )
+                for screen in (
+                    oc_busy,
+                    oc_busy_no_spinner,
+                    oc_busy_borderless,
+                    oc_narrow_ellipsized,
+                    oc_narrow_all_dots,
+                    oc_narrow_no_spinner,
+                    oc_narrow_space_ellipsis,
+                    oc_narrow_space_ellipsis2,
+                    oc_narrow_unicode_ellipsis,
+                    oc_borderless_spinner_ellipsis,
+                    oc_ultra_narrow_spinner,
+                ):
+                    self.assertEqual(
+                        desk.state_of(entry_oc, {"webapp/oc": {"attached": True, "pane": "%40", "command": "opencode", "screen": screen}}, {}),
+                        ("busy", "yes"),
+                    )
+                for screen in (
+                    oc_idle,
+                    oc_narrow_idle,
+                    oc_idle_short_ellipsis,
+                    oc_idle_short_ellipsis2,
+                    oc_borderless_prose,
+                    oc_stale_border_scrollback,
+                    oc_prose_quote,
+                ):
+                    self.assertEqual(
+                        desk.state_of(entry_oc, {"webapp/oc": {"attached": True, "pane": "%40", "command": "opencode", "screen": screen}}, {}),
+                        ("idle", "yes"),
+                    )
 
                 # Per-process OpenCode CLI config hides tabs + sidebar inside Desk while respecting explicit user overrides.
                 self.assertEqual(
