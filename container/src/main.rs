@@ -8608,7 +8608,7 @@ mod tests {
         );
         assert!(st.fleet.has_queued_directive(&target_id));
 
-        // Rail shows subtle ✉ badge and Inspector Overview renders the 2-line preview with `x cancel`.
+        // Rail shows subtle ✉ badge and Inspector Overview renders the 2-line preview with `X cancel`.
         let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
         term.draw(|f| {
             let chunks = ratatui::layout::Layout::horizontal([

@@ -2230,6 +2230,85 @@ class ContainerIntegration(unittest.TestCase):
                     Path.home() / ".local" / "state" / "desk" / "peer-state",
                 )
 
+    def test_cmd_reply_outside_tab_cwd_isolation_standalone_dry_run_and_http_err(self):
+        import argparse
+        import io
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            desk_home = Path(tmp) / "desk"
+            desk_home.mkdir()
+            reg = {
+                "proj/alpha": {
+                    "id": "proj/alpha",
+                    "dir": tmp,
+                    "agent": "claude",
+                    "runner": "tmux",
+                    "history": [{"agent": "claude", "conversation": "desk-conv-1111"}],
+                },
+                "proj/beta": {
+                    "id": "proj/beta",
+                    "dir": tmp,
+                    "agent": "agy",
+                    "runner": "tmux",
+                    "history": [{"agent": "agy", "conversation": "agy-conv-2222"}],
+                },
+            }
+            (desk_home / "streams.json").write_text(json.dumps(reg))
+
+            # 1) Outside Claude tab sharing cwd with a single Desk stream must resolve to its tab UUID,
+            #    NOT silently misroute to the co-located Desk stream via cwd!
+            single_reg = {"proj/alpha": reg["proj/alpha"]}
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("DESK_STREAM", "TMUX", "TMUX_PANE")
+            }
+            clean_env["DESK_HOME"] = str(desk_home)
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(desk, "_own_claude_pid", return_value=4242),
+                mock.patch.object(
+                    desk,
+                    "claude_agents",
+                    return_value={"tab-uuid-9999": {"sessionId": "tab-uuid-9999", "pid": 4242}},
+                ),
+                mock.patch.object(desk, "is_alive", return_value=True),
+                mock.patch.object(Path, "cwd", return_value=Path(tmp)),
+            ):
+                self.assertEqual(desk._detect_reply_sender(single_reg, None), "tab-uuid-9999")
+
+            # 2) Standalone `desk reply --dry-run` checks agent_exited as well as session existence.
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(desk_home)}, clear=False):
+                os.environ.pop("DESK_URL", None)
+                desk.write_peer_state(
+                    "proj/beta", {"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": 100}
+                )
+                with (
+                    mock.patch.object(desk, "open_sessions", return_value={"proj/alpha": {"pane_cmd": "bash"}}),
+                    mock.patch.object(desk, "session_name", return_value="proj/alpha"),
+                    mock.patch.object(desk, "agent_exited", return_value=True),
+                ):
+                    with self.assertRaises(desk.Refused) as ctx:
+                        desk.cmd_reply(argparse.Namespace(stream="proj/beta", dry_run=True, text=["hi"]))
+                    self.assertIn("agent has exited", str(ctx.exception))
+
+            # 3) HTTP error with valid JSON lacking `"error"` falls back to `"HTTP 502"` (never `"None"`).
+            err = urllib.error.HTTPError(
+                "http://127.0.0.1:4475/api/cockpit/directive",
+                502,
+                "Bad Gateway",
+                {},
+                io.BytesIO(b'{"status":"bad"}'),
+            )
+            with (
+                mock.patch.dict(os.environ, {"DESK_URL": "http://127.0.0.1:4475"}),
+                mock.patch("urllib.request.urlopen", side_effect=err),
+            ):
+                with self.assertRaises(desk.Refused) as ctx:
+                    desk._post_cockpit_directive("hi", "proj/alpha")
+                self.assertEqual(str(ctx.exception), "Desk refused: HTTP 502")
+
     def test_capture_screens_parses_batched_panes(self):
         def fake_tmux(*args, check=True):
             sentinel = args[2].replace("%%", "%")[: -len("%1")]

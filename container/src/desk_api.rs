@@ -990,7 +990,11 @@ pub fn post_answer(req_id: &str, answers: &HashMap<String, String>) -> Result<()
 }
 
 pub fn post_cancel_directive(id: &str) -> Result<(), String> {
-    let url = format!("{}/api/cockpit/directives/{id}/cancel", desk_url());
+    post_cancel_directive_at(&desk_url(), id)
+}
+
+fn post_cancel_directive_at(base_url: &str, id: &str) -> Result<(), String> {
+    let url = format!("{base_url}/api/cockpit/directives/{id}/cancel");
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .timeout_global(Some(Duration::from_secs(10)))
@@ -1235,5 +1239,96 @@ mod tests {
         assert!(screen_looks_busy("my-agent", "status: esc to stop\n"));
         assert!(!screen_looks_busy("my-agent", "idle prompt>\n"));
         crate::config::apply_in_memory(crate::config::UserConfig::default());
+    }
+
+    #[test]
+    fn dispatch_sse_directives_changed_parses_queued_and_null_strings() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let data = r#"{
+            "open": 1,
+            "queued": [{
+                "id": "del-42",
+                "directive_id": null,
+                "stream_id": "proj/beta",
+                "from": "proj/alpha",
+                "read_only": true,
+                "hop": 1,
+                "summary": null,
+                "text": "Check schema"
+            }]
+        }"#;
+        assert!(dispatch_sse("directives_changed", data, &tx));
+        match rx.try_recv().expect("expected DirectivesChanged event") {
+            SyncEvent::DirectivesChanged { open, queued } => {
+                assert_eq!(open, 1);
+                let items = queued.expect("queued list should deserialize");
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, "del-42");
+                assert_eq!(items[0].directive_id, "");
+                assert_eq!(items[0].stream_id, "proj/beta");
+                assert_eq!(items[0].from.as_deref(), Some("proj/alpha"));
+                assert!(items[0].read_only);
+                assert_eq!(items[0].hop, Some(1));
+                assert_eq!(items[0].summary, "");
+                assert_eq!(items[0].text, "Check schema");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Legacy payload omitting `queued` still emits `queued: None`.
+        assert!(dispatch_sse("directives_changed", r#"{"open": 0}"#, &tx));
+        match rx.try_recv().expect("expected legacy DirectivesChanged event") {
+            SyncEvent::DirectivesChanged { open, queued } => {
+                assert_eq!(open, 0);
+                assert!(queued.is_none());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn post_cancel_directive_handles_ok_and_error_responses() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if i == 0 {
+                    assert!(req.starts_with("POST /api/cockpit/directives/del-7/cancel "));
+                    let body = r#"{"ok":true}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                } else {
+                    assert!(req.starts_with("POST /api/cockpit/directives/del-missing/cancel "));
+                    let body = r#"{"error":"already delivered"}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        assert_eq!(post_cancel_directive_at(&base, "del-7"), Ok(()));
+        assert_eq!(
+            post_cancel_directive_at(&base, "del-missing"),
+            Err("already delivered".to_string())
+        );
+        handle.join().unwrap();
     }
 }

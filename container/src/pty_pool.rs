@@ -485,6 +485,9 @@ impl PtyPool {
         let mut armed_backoff = false;
         if let Some(existing) = self.views.get(session_name) {
             if existing.is_alive() {
+                if existing.created_at.elapsed() >= Duration::from_millis(500) {
+                    self.attach_backoff.remove(session_name);
+                }
                 existing.touch();
                 existing.resize(cols, rows);
                 return Ok(Arc::clone(existing));
@@ -500,6 +503,8 @@ impl PtyPool {
                     return Err(format!("tmux session '{session_name}' is not running"));
                 }
                 armed_backoff = true;
+            } else {
+                self.attach_backoff.remove(session_name);
             }
         }
 

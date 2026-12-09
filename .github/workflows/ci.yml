@@ -53,4 +53,4 @@ jobs:
       - name: Lint Python scripts
         run: ruff check bin/desk bin/desk-mcp bin/desk-stop bin/desk-ask bin/desk-agy-hook skills/desk/scripts/handoff
       - name: Run pytest
-        run: pytest -q tests/test_desk.py tests/test_desk_mcp.py tests/test_desk_stop.py tests/test_desk_ask.py tests/test_desk_agy_hook.py
+        run: pytest -q tests/test_desk.py tests/test_desk_mcp.py tests/test_desk_stop.py tests/test_desk_ask.py tests/test_desk_agy_hook.py tests/test_peer_handoff.py

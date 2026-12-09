@@ -102,17 +102,42 @@ def rows() -> list[dict]:
     return json.loads(done.stdout or "[]")
 
 
+def _proc_comm_and_ppid(pid: int) -> tuple[str, int] | None:
+    if Path("/proc").is_dir():
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            return comm, int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    done = subprocess.run(
+        ["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    line = done.stdout.strip()
+    if not line:
+        return None
+    parts = line.split(None, 1)
+    if len(parts) < 2:
+        return None
+    try:
+        return Path(parts[1]).name, int(parts[0])
+    except ValueError:
+        return None
+
+
 def own_pid() -> int | None:
     """The Claude process this script runs under, found by walking up the process tree."""
     pid = os.getppid()
     while pid > 1:
-        try:
-            if Path(f"/proc/{pid}/comm").read_text().strip() == "claude":
-                return pid
-            stat = Path(f"/proc/{pid}/stat").read_text()
-        except OSError:
+        info = _proc_comm_and_ppid(pid)
+        if not info:
             return None
-        pid = int(stat.rsplit(")", 1)[1].split()[1])
+        comm, ppid = info
+        if comm == "claude":
+            return pid
+        if ppid <= 1 or ppid == pid:
+            return None
+        pid = ppid
     return None
 
 
@@ -212,6 +237,17 @@ def rpc(script: Path, expression: str) -> str:
     return done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
 
 
+def cockpit_url() -> str | None:
+    """Base URL of the local Desk Phoenix cockpit API, or None when isolated/disabled."""
+    url_base = os.environ.get("DESK_URL")
+    if url_base is None:
+        if os.environ.get("DESK_HOME"):
+            return None
+        return "http://127.0.0.1:4475"
+    url_base = url_base.strip().rstrip("/")
+    return url_base or None
+
+
 def post_cockpit_directive(
     text: str,
     target_id: str,
@@ -222,12 +258,7 @@ def post_cockpit_directive(
     dry_run: bool,
 ) -> bool:
     """Deliver via Phoenix local HTTP cockpit API when reachable. Returns True if handled."""
-    url_base = os.environ.get("DESK_URL")
-    if url_base is None:
-        if os.environ.get("DESK_HOME"):
-            return False
-        url_base = "http://127.0.0.1:4475"
-    url_base = url_base.strip().rstrip("/")
+    url_base = cockpit_url()
     if not url_base:
         return False
 
@@ -268,7 +299,8 @@ def post_cockpit_directive(
             raise Refused(f"Desk refused: HTTP {resp.status}")
     except urllib.error.HTTPError as exc:
         try:
-            err = json.loads(exc.read().decode("utf-8")).get("error")
+            data = json.loads(exc.read().decode("utf-8"))
+            err = (data.get("error") if isinstance(data, dict) else None) or f"HTTP {exc.code}"
         except Exception:  # noqa: BLE001
             err = f"HTTP {exc.code}"
         raise Refused(f"Desk refused: {err}") from exc
@@ -300,23 +332,79 @@ def cmd_send(args: argparse.Namespace) -> None:
     is_peer = bool(sender) and not args.force_human
 
     # Guardrail 1: Peer directives never force-interrupt (--now) without explicit human override.
-    if want_reply and args.now and not args.force_human:
+    if is_peer and args.now:
         raise Refused(
-            "peer --reply/--ask directives wait for the next pause (omit --now, or pass --force-human if explicitly requested)"
+            "peer directives wait for the next pause (omit --now, or pass --force-human if explicitly requested)"
         )
 
-    # Guardrail 2: Enforce max hop depth = 2 (prevent agent-to-agent ping-pong loops).
+    # Guardrail 2: Enforce max hop depth = 2 (prevent agent-to-agent chaining or ping-pong loops).
     if sender and not args.force_human:
+        now_s = time.time()
         my_state = read_peer_state(sender)
-        raw_last_hop = my_state.get("last_reply_hop", my_state.get("hop"))
-        raw_last_ts = my_state.get("last_reply_ts", my_state.get("ts"))
-        my_hop = raw_last_hop if isinstance(raw_last_hop, int) and not isinstance(raw_last_hop, bool) else 0
-        my_ts = raw_last_ts if isinstance(raw_last_ts, int) and not isinstance(raw_last_ts, bool) else 0
-        if my_hop >= PEER_MAX_HOP and (time.time() - my_ts) <= PEER_PINGPONG_TTL:
-            peer_from = my_state.get("last_reply_from") or my_state.get("from") or "a peer"
+        raw_reply_hop = my_state.get("last_reply_hop")
+        raw_reply_ts = my_state.get("last_reply_ts")
+        reply_hop = (
+            raw_reply_hop
+            if isinstance(raw_reply_hop, int) and not isinstance(raw_reply_hop, bool)
+            else 0
+        )
+        reply_ts = (
+            raw_reply_ts
+            if isinstance(raw_reply_ts, int) and not isinstance(raw_reply_ts, bool)
+            else 0
+        )
+        if reply_hop >= PEER_MAX_HOP and (now_s - reply_ts) <= PEER_PINGPONG_TTL:
+            peer_from = my_state.get("last_reply_from") or "a peer"
             raise Refused(
-                f"hop limit reached ({my_hop}/{PEER_MAX_HOP}): {peer_from} just replied to {sender}; "
+                f"hop limit reached ({reply_hop}/{PEER_MAX_HOP}): {peer_from} just replied to {sender}; "
                 "report to the user instead of chaining another peer send (or pass --force-human if explicitly asked)"
+            )
+
+        raw_in_hop = my_state.get("hop")
+        raw_in_ts = my_state.get("ts")
+        in_hop = (
+            raw_in_hop
+            if isinstance(raw_in_hop, int) and not isinstance(raw_in_hop, bool)
+            else 0
+        )
+        in_ts = (
+            raw_in_ts
+            if isinstance(raw_in_ts, int) and not isinstance(raw_in_ts, bool)
+            else 0
+        )
+        raw_pending = my_state.get("reply_to")
+        pending_from = raw_pending.strip() if isinstance(raw_pending, str) else ""
+        if pending_from and in_hop >= 1 and (now_s - in_ts) <= PEER_PINGPONG_TTL:
+            if row["id"] == pending_from:
+                raise Refused(
+                    f"hop limit ({in_hop}/{PEER_MAX_HOP}): {sender} has a pending peer request from {pending_from}; "
+                    "use `desk reply` instead of chaining `handoff send` (or pass --force-human if explicitly asked)"
+                )
+            raise Refused(
+                f"hop limit ({in_hop}/{PEER_MAX_HOP}): {sender} is already handling a peer request from {pending_from}; "
+                "finish and answer via `desk reply` instead of chaining another peer send (or pass --force-human if explicitly asked)"
+            )
+        if in_hop >= PEER_MAX_HOP and (now_s - in_ts) <= PEER_PINGPONG_TTL:
+            peer_from = my_state.get("from") or "a peer"
+            raise Refused(
+                f"hop limit reached ({in_hop}/{PEER_MAX_HOP}): {peer_from} sent a hop-capped directive to {sender}; "
+                "report to the user instead of chaining another peer send (or pass --force-human if explicitly asked)"
+            )
+
+        raw_replied_at = my_state.get("replied_at")
+        replied_at = (
+            raw_replied_at
+            if isinstance(raw_replied_at, int) and not isinstance(raw_replied_at, bool)
+            else 0
+        )
+        if (
+            replied_at
+            and (now_s - replied_at) <= PEER_PINGPONG_TTL
+            and my_state.get("from") == row["id"]
+        ):
+            raise Refused(
+                f"hop limit reached ({PEER_MAX_HOP}/{PEER_MAX_HOP}): {sender} just replied to {row['id']}; "
+                "report to the user instead of starting another round-trip (or pass --force-human if explicitly asked)"
             )
 
     if want_reply and not sender:
@@ -324,16 +412,17 @@ def cmd_send(args: argparse.Namespace) -> None:
             "--reply/--ask requires knowing the sending stream (run inside a Desk stream or set DESK_STREAM)"
         )
 
+    reply_cmd = "desk reply" if row.get("in_desk") else f"desk reply --stream {row['id']}"
     final_text = text
     if ask_mode:
         header = (
             f'(From {sender} · hop 1/{PEER_MAX_HOP} · READ-ONLY QUESTION — do not edit files; '
-            f'answer via: desk reply "<answer>")'
+            f'answer via: {reply_cmd} "<answer>")'
         )
         final_text = f"{header}\n{text}"
     elif want_reply:
         header = (
-            f'(From {sender} · hop 1/{PEER_MAX_HOP} · reply via: desk reply "<summary>")'
+            f'(From {sender} · hop 1/{PEER_MAX_HOP} · reply via: {reply_cmd} "<summary>")'
         )
         final_text = f"{header}\n{text}"
     elif sender and not text.startswith("(From "):
@@ -342,7 +431,7 @@ def cmd_send(args: argparse.Namespace) -> None:
     label = row["id"] if row.get("in_desk") else title_of(row.get("transcript")) or row.get("name") or row["id"][:8]
     mode = "now" if args.now else "next_pause"
 
-    handled = post_cockpit_directive(
+    via_desk = post_cockpit_directive(
         final_text,
         row["id"],
         label,
@@ -350,33 +439,41 @@ def cmd_send(args: argparse.Namespace) -> None:
         peer=is_peer,
         dry_run=args.dry_run,
     )
-    if not handled:
-        rel = release()
+    if not via_desk:
+        rel = release() if cockpit_url() is not None else None
         if rel is not None:
             encoded = base64.b64encode(final_text.encode()).decode()
             act = (
-                "IO.puts(if Enum.any?(Desk.Directives.reachable(), &(&1.id == id)), do: \"ok\", else: \"error: not running in Desk's view\")"
+                'IO.puts(if Enum.any?(Desk.Directives.reachable(), &(&1.id == id)), do: "ok", else: "error: not running in Desk\'s view")'
                 if args.dry_run
-                else "case Desk.Directives.send(text, [id], :%s, label) do {:ok, _} -> IO.puts(\"ok\"); {:error, why} -> IO.puts(\"error: \" <> why) end" % mode
+                else f'case Desk.Directives.send(text, [id], :{mode}, label) do {{:ok, _}} -> IO.puts("ok"); {{:error, why}} -> IO.puts("error: " <> why) end'
             )
-            said = rpc(
-                rel,
-                f'Desk.Streams.refresh(); id = {json.dumps(row["id"])}; label = Base.decode64!("{base64.b64encode(label.encode()).decode()}"); '
-                f'text = Base.decode64!("{encoded}"); {act}',
-            )
-            if said != "ok":
-                raise Refused(f"Desk refused: {said.removeprefix('error: ')}")
-        elif row.get("in_desk"):
-            if not args.dry_run:
-                cmd = [str(desk_cli()), "send", row["id"]]
-                if args.now:
-                    cmd.append("--interrupt")
-                cmd.append(final_text)
-                done = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                if done.returncode != 0:
-                    raise Refused((done.stderr or done.stdout).strip() or "desk send failed")
-        else:
-            raise Refused("Desk server is not running; standalone mode can only send to Desk streams")
+            try:
+                said = rpc(
+                    rel,
+                    f'Desk.Streams.refresh(); id = {json.dumps(row["id"])}; label = Base.decode64!("{base64.b64encode(label.encode()).decode()}"); '
+                    f'text = Base.decode64!("{encoded}"); {act}',
+                )
+            except Refused:
+                if not row.get("in_desk"):
+                    raise
+            else:
+                if said != "ok":
+                    raise Refused(f"Desk refused: {said.removeprefix('error: ')}")
+                via_desk = True
+
+        if not via_desk:
+            if row.get("in_desk"):
+                if not args.dry_run:
+                    cmd = [str(desk_cli()), "send", row["id"]]
+                    if args.now:
+                        cmd.append("--interrupt")
+                    cmd.append(final_text)
+                    done = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                    if done.returncode != 0:
+                        raise Refused((done.stderr or done.stdout).strip() or "desk send failed")
+            else:
+                raise Refused("Desk server is not running; standalone mode can only send to Desk streams")
 
     if want_reply and not args.dry_run:
         update_peer_state(
@@ -391,10 +488,16 @@ def cmd_send(args: argparse.Namespace) -> None:
             },
         )
 
-    when = "now" if args.now else "at its next pause"
-    verb = "would be queued" if args.dry_run else "queued"
     suffix = " (read-only ask, reply requested)" if ask_mode else (" (reply requested)" if want_reply else "")
-    print(f"{verb} for {target_of(row)}{suffix} ({len(final_text)} chars), delivered {when}; Desk shows it on /directive")
+    if via_desk:
+        when = "now" if args.now else "at its next pause"
+        verb = "would be queued" if args.dry_run else "queued"
+        print(
+            f"{verb} for {target_of(row)}{suffix} ({len(final_text)} chars), delivered {when}; Desk shows it on /directive"
+        )
+    else:
+        verb = "would be sent" if args.dry_run else "sent"
+        print(f"{verb} to {target_of(row)}{suffix} ({len(final_text)} chars) via standalone desk send")
 
 
 def cmd_reply(args: argparse.Namespace) -> None:
@@ -403,7 +506,9 @@ def cmd_reply(args: argparse.Namespace) -> None:
         cmd += ["--stream", args.stream]
     if args.dry_run:
         cmd.append("--dry-run")
-    cmd += args.text
+    if args.text:
+        cmd.append("--")
+        cmd += args.text
     done = subprocess.run(cmd, check=False)
     if done.returncode != 0:
         raise SystemExit(done.returncode)

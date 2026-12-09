@@ -243,7 +243,7 @@ pub struct HeldRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct QueuedDirective {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub directive_id: String,
     pub stream_id: String,
     #[serde(default)]
@@ -252,9 +252,9 @@ pub struct QueuedDirective {
     pub read_only: bool,
     #[serde(default)]
     pub hop: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub text: String,
     #[serde(default)]
     pub inserted_at: Option<String>,

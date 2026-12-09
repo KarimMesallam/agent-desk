@@ -4341,6 +4341,44 @@ def _peer_state_lock():
             lock_file.close()
 
 
+def _cockpit_url() -> str | None:
+    """Base URL of the local Desk Phoenix cockpit API, or None when isolated/disabled."""
+    url_base = os.environ.get("DESK_URL")
+    if url_base is None:
+        if os.environ.get("DESK_HOME"):
+            return None
+        return "http://127.0.0.1:4475"
+    url_base = url_base.strip().rstrip("/")
+    return url_base or None
+
+
+def _check_cockpit_reachable(target_id: str) -> bool:
+    """Verify `target_id` is running in Phoenix's view. Returns True if verified, False if server unreachable."""
+    url_base = _cockpit_url()
+    if not url_base:
+        return False
+    req = urllib.request.Request(f"{url_base}/api/cockpit/snapshot", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            snap = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            data = json.loads(exc.read().decode("utf-8"))
+            err = (data.get("error") if isinstance(data, dict) else None) or f"HTTP {exc.code}"
+        except Exception:  # noqa: BLE001
+            err = f"HTTP {exc.code}"
+        raise Refused(f"Desk refused: {err}") from exc
+    except (OSError, ValueError, TimeoutError):
+        return False
+    reachable = any(
+        s.get("id") == target_id and s.get("state_label") in ("Needs you", "Working", "Idle")
+        for s in snap.get("streams") or []
+    )
+    if not reachable:
+        raise Refused(f"Desk refused: {target_id} is not running in Desk's view")
+    return True
+
+
 def _post_cockpit_directive(
     text: str,
     target_id: str,
@@ -4352,12 +4390,7 @@ def _post_cockpit_directive(
     """POST a directive to Phoenix's cockpit API. Returns True if delivered, False if server is
     unreachable/unconfigured (so caller may use standalone fallback). Raises Refused on HTTP error
     or read timeout (avoiding duplicate delivery if Phoenix already accepted the POST)."""
-    url_base = os.environ.get("DESK_URL")
-    if url_base is None:
-        if os.environ.get("DESK_HOME"):
-            return False
-        url_base = "http://127.0.0.1:4475"
-    url_base = url_base.strip().rstrip("/")
+    url_base = _cockpit_url()
     if not url_base:
         return False
     payload = json.dumps(
@@ -4383,7 +4416,8 @@ def _post_cockpit_directive(
             raise Refused(f"Desk refused: HTTP {resp.status}")
     except urllib.error.HTTPError as exc:
         try:
-            err = json.loads(exc.read().decode("utf-8")).get("error")
+            data = json.loads(exc.read().decode("utf-8"))
+            err = (data.get("error") if isinstance(data, dict) else None) or f"HTTP {exc.code}"
         except Exception:  # noqa: BLE001
             err = f"HTTP {exc.code}"
         raise Refused(f"Desk refused: {err}") from exc
@@ -4401,23 +4435,113 @@ def _post_cockpit_directive(
         return False
 
 
+def _proc_comm_and_ppid(pid: int) -> tuple[str, int] | None:
+    if Path("/proc").is_dir():
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            return comm, int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    done = subprocess.run(
+        ["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    line = done.stdout.strip()
+    if not line:
+        return None
+    parts = line.split(None, 1)
+    if len(parts) < 2:
+        return None
+    try:
+        return Path(parts[1]).name, int(parts[0])
+    except ValueError:
+        return None
+
+
+def _own_claude_pid() -> int | None:
+    """The ancestor Claude process this command runs under, if any (Linux & macOS)."""
+    pid = os.getppid()
+    while pid > 1:
+        info = _proc_comm_and_ppid(pid)
+        if not info:
+            return None
+        comm, ppid = info
+        if comm == "claude":
+            return pid
+        if ppid <= 1 or ppid == pid:
+            return None
+        pid = ppid
+    return None
+
+
+def _detect_reply_sender(registry: dict, stream_arg: str | None) -> str:
+    """Resolve the sending Desk stream or outside Claude tab id for `desk reply`."""
+    if stream_arg:
+        try:
+            return lookup(registry, stream_arg)["id"]
+        except Refused:
+            if peer_state_path(stream_arg).is_file():
+                return stream_arg
+            raise
+
+    env_stream = (os.environ.get("DESK_STREAM") or "").strip()
+    if env_stream and (env_stream in registry or peer_state_path(env_stream).is_file()):
+        return env_stream
+
+    pane = os.environ.get("TMUX_PANE", "").strip()
+    if pane:
+        out = subprocess.run(
+            [
+                "tmux",
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{session_name}\t#{session_group}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        sess, _, group = out.partition("\t")
+        if sess.startswith(VIEW_PREFIX) and group:
+            sess = group
+        if sess:
+            for key, entry in registry.items():
+                if session_name(entry, {sess: {}}) == sess:
+                    return key
+
+    # If invoked inside an outside Claude tab (no DESK_STREAM/TMUX_PANE match), identify it by
+    # PID via `claude_agents()` rather than falling back to `cwd` (which could misroute to a
+    # co-located Desk stream).
+    claude_pid = _own_claude_pid()
+    if claude_pid is not None:
+        for sid, seen in claude_agents().items():
+            if seen.get("pid") == claude_pid and is_alive(seen):
+                for key, entry in registry.items():
+                    if entry.get("history") and claude_session(entry) == sid:
+                        return key
+                return sid
+        raise Refused(
+            'could not detect current stream or tab: pass `desk reply --stream <project/stream|tab-id> "..."`'
+        )
+
+    detected = detect_current_stream(
+        registry, hint='desk reply --stream <project/stream> "..."'
+    )
+    if detected:
+        return detected
+    if env_stream:
+        return env_stream
+    raise Refused(
+        'could not detect current stream: pass `desk reply --stream <project/stream> "..."`'
+    )
+
+
 def cmd_reply(args: argparse.Namespace) -> None:
     """Reply back to the peer stream that sent the latest `--reply` / `--ask` directive (hop 2/2)."""
     registry = read_json(registry_file())
-    if args.stream:
-        entry = lookup(registry, args.stream)
-        sender = entry["id"]
-    else:
-        try:
-            sender = detect_current_stream(registry) or (os.environ.get("DESK_STREAM") or "").strip()
-        except Refused as exc:
-            raise Refused(
-                f"{exc} — pass `desk reply --stream <project/stream> \"...\"`"
-            ) from exc
-        if not sender:
-            raise Refused(
-                "could not detect current stream: pass `desk reply --stream <project/stream> \"...\"`"
-            )
+    sender = _detect_reply_sender(registry, args.stream)
 
     text = " ".join(args.text).strip() if args.text else ""
     if not text and not sys.stdin.isatty():
@@ -4464,17 +4588,25 @@ def cmd_reply(args: argparse.Namespace) -> None:
         next_hop = max(hop + 1, PEER_MAX_HOP)
         body = f"(Reply from {sender} · hop {next_hop}/{PEER_MAX_HOP} — do not auto-reply)\n{text}"
 
-        # Validate target exists before dry-run or sending.
+        # Validate target exists before dry-run or sending. Outside Claude tabs are allowed when
+        # Phoenix's cockpit API is configured/enabled.
         target_entry = lookup(registry, reply_to) if reply_to in registry else None
-        if target_entry is None and not os.environ.get("DESK_URL"):
+        if target_entry is None and _cockpit_url() is None:
             raise Refused(f"reply target {reply_to!r} is not registered in Desk")
 
         if args.dry_run:
-            if target_entry is not None and not os.environ.get("DESK_URL"):
+            verified_http = _check_cockpit_reachable(reply_to)
+            if not verified_http:
+                if target_entry is None:
+                    raise Refused(
+                        f"reply target {reply_to!r} is not registered in Desk and Desk server is unreachable"
+                    )
                 sessions = open_sessions()
                 sname = session_name(target_entry, sessions)
                 if sname not in sessions:
                     raise Refused(f"{reply_to} is not open: cannot deliver reply")
+                if runner_of(target_entry) == "tmux" and agent_exited(sessions[sname]):
+                    raise Refused(f"{reply_to}'s agent has exited: cannot deliver reply")
             print(f"would reply to {reply_to} (hop {next_hop}/{PEER_MAX_HOP}, {len(text)} chars)")
             return
 
@@ -4957,7 +5089,9 @@ def shell_request_path(stream: str) -> Path:
     return shell_requests_dir() / (stream.replace("/", "%2F") + ".json")
 
 
-def detect_current_stream(registry: dict) -> str | None:
+def detect_current_stream(
+    registry: dict, hint: str = "desk shell <project/stream>"
+) -> str | None:
     """Resolve the current Desk stream from DESK_STREAM, TMUX_PANE session name, or exact cwd match."""
     env_stream = os.environ.get("DESK_STREAM", "").strip()
     if env_stream and env_stream in registry:
@@ -4996,7 +5130,7 @@ def detect_current_stream(registry: dict) -> str | None:
         return matches[0]
     if len(matches) > 1:
         raise Refused(
-            f"multiple streams share {cwd} ({', '.join(sorted(matches))}): pass `desk shell <project/stream>`"
+            f"multiple streams share {cwd} ({', '.join(sorted(matches))}): pass `{hint}`"
         )
     return None
 
@@ -5460,15 +5594,21 @@ def _probe_live_gemini(now: datetime.datetime) -> list[dict]:
     agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
     if not Path(agy_bin).is_file():
         return []
+    # Never trigger an interactive OAuth browser login during background usage probing.
+    if not (Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file():
+        return []
     probe_dir = Path("/tmp/desk-usage-probe")
     probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_env = os.environ | {"BROWSER": "/bin/false", "NO_BROWSER": "1"}
     try:
         done = subprocess.run(
             [agy_bin, "-p", "/usage", "--output-format", "text"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=12,
             cwd=str(probe_dir),
+            env=probe_env,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):

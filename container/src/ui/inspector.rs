@@ -214,7 +214,7 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
             }
         }
 
-        // Compact 2-line Queued Directive preview (veto with `x` before it delivers at next pause).
+        // Compact 2-line Queued Directive preview (veto with `X` before it delivers at next pause).
         if let Some(q) = state.fleet.queued_directive_for_stream(&s.id).cloned() {
             let mut tags: Vec<String> = Vec::new();
             if let Some(from) = &q.from {
