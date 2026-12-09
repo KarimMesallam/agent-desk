@@ -244,7 +244,7 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 .collect::<String>();
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                format!("✉ QUEUED{meta} — x cancel"),
+                format!("✉ QUEUED{meta} — X cancel"),
                 Style::default()
                     .fg(theme::BLUE)
                     .add_modifier(Modifier::BOLD),

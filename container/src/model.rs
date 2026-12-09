@@ -251,7 +251,7 @@ pub struct QueuedDirective {
     #[serde(default)]
     pub read_only: bool,
     #[serde(default)]
-    pub hop: Option<u8>,
+    pub hop: Option<u32>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]

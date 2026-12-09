@@ -560,14 +560,21 @@ impl PtyPool {
         self.attach_backoff.remove(session_name);
     }
 
+    /// Clear any rapid-exit attach backoff for `session_name` (e.g. once tmux confirms a fresh
+    /// session/pane is live).
+    pub fn clear_backoff(&mut self, session_name: &str) {
+        self.attach_backoff.remove(session_name);
+    }
+
     /// Drop any cached grouped view whose predicate returns `false` (e.g. parked/stopped/removed
-    /// externally or recreated with a new tmux pane ID).
+    /// externally or recreated with a new tmux pane ID), and prune expired backoff entries.
     pub fn retain_views<F>(&mut self, mut keep: F)
     where
         F: FnMut(&str) -> bool,
     {
         self.views.retain(|sess, _| keep(sess));
-        self.attach_backoff.retain(|sess, _| !keep(sess));
+        let now = Instant::now();
+        self.attach_backoff.retain(|_, until| now < *until);
     }
 
     /// Earliest pending DEC 2026 sync-update timeout deadline across all live PTYs.
@@ -633,6 +640,7 @@ impl PtyPool {
     pub fn clear_all(&mut self) {
         self.views.clear();
         self.shells.clear();
+        self.attach_backoff.clear();
     }
 }
 
@@ -1007,6 +1015,48 @@ mod tests {
         assert!(recreate_ok);
         assert!(pty2_alive, "re-attach recreated victim failed: {:?}", pty2.err());
         assert_eq!(reattached_group, "t/victim");
+    }
+
+    #[test]
+    fn rapid_exit_backoff_blocks_respawn_across_retain_views_until_clear_backoff() {
+        let sock = format!("desk-backoff-test-{}", std::process::id());
+        let _ = tmux(&sock, &["kill-server"]);
+        let _ = tmux(&sock, &["new-session", "-d", "-s", "t/real", "sleep 30"]);
+
+        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let mut pool = PtyPool::new(4, Some(sock.clone()), tx);
+
+        // First attach to missing session spawns tmux which exits immediately (<500ms).
+        let p1 = pool.get_or_attach("t/missing", 80, 24, &[]).expect("spawn 1");
+        let dl1 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl1 && p1.is_alive() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!p1.is_alive());
+
+        // Second rapid attach is allowed once and arms the 1.5s backoff window.
+        let p2 = pool.get_or_attach("t/missing", 80, 24, &[]).expect("spawn 2");
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl2 && p2.is_alive() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!p2.is_alive());
+
+        // Unrelated sync (`retain_views` keeping "t/missing") must NOT erase the active backoff.
+        pool.retain_views(|s| s == "t/missing");
+        let blocked = pool.get_or_attach("t/missing", 80, 24, &[]);
+
+        // Explicitly clearing backoff (once tmux confirms the session is live) lifts the block.
+        let _ = tmux(&sock, &["new-session", "-d", "-s", "t/missing", "sleep 30"]);
+        pool.clear_backoff("t/missing");
+        let recovered = pool.get_or_attach("t/missing", 80, 24, &[]);
+        let recovered_ok = recovered.is_ok();
+
+        pool.clear_all();
+        let _ = tmux(&sock, &["kill-server"]);
+
+        assert!(blocked.is_err(), "consecutive rapid exit must be throttled by attach_backoff");
+        assert!(recovered_ok, "clear_backoff must allow immediate re-attach once session exists");
     }
 
     #[test]

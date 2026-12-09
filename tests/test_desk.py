@@ -2132,17 +2132,30 @@ class ContainerIntegration(unittest.TestCase):
 
     def test_kill_session_tree_kills_target_then_detaches_and_kills_grouped_views(self):
         calls = []
+        list_count = 0
 
         def fake_tmux(*args, check=True):
+            nonlocal list_count
             calls.append(args)
             if args[:1] == ("list-sessions",):
-                stdout = (
-                    "webapp/renamed\twebapp/old\n"
-                    "_desk_v_99_1\twebapp/old\n"
-                    "_desk_v_99_2\twebapp/renamed\n"
-                    "_desk_v_99_3\tother/stream\n"
-                    "other/stream\tother/stream"
-                )
+                list_count += 1
+                if list_count == 1:
+                    stdout = (
+                        "webapp/renamed\twebapp/old\n"
+                        "_desk_v_99_1\twebapp/old\n"
+                        "_desk_v_99_2\twebapp/renamed\n"
+                        "_desk_v_99_3\tother/stream\n"
+                        "other/stream\tother/stream"
+                    )
+                else:
+                    # Simulate a view `_desk_v_99_4` attached in the race window before kill-session.
+                    stdout = (
+                        "_desk_v_99_1\twebapp/old\n"
+                        "_desk_v_99_2\twebapp/renamed\n"
+                        "_desk_v_99_4\twebapp/old\n"
+                        "_desk_v_99_3\tother/stream\n"
+                        "other/stream\tother/stream"
+                    )
                 return subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
             return subprocess.CompletedProcess([], 0, stdout="", stderr="")
 
@@ -2158,8 +2171,64 @@ class ContainerIntegration(unittest.TestCase):
                 ("kill-session", "-t", "=_desk_v_99_1"),
                 ("detach-client", "-s", "=_desk_v_99_2"),
                 ("kill-session", "-t", "=_desk_v_99_2"),
+                ("detach-client", "-s", "=_desk_v_99_4"),
+                ("kill-session", "-t", "=_desk_v_99_4"),
             ],
         )
+
+    def test_cmd_reply_enforces_hop_limit_preserves_recipient_pending_and_rejects_corrupt_state(self):
+        import argparse
+        with tempfile.TemporaryDirectory() as tmp:
+            desk_home = Path(tmp) / "desk"
+            desk_home.mkdir()
+            reg = {
+                "proj/alpha": {"id": "proj/alpha", "dir": tmp, "agent": "claude", "runner": "tmux"},
+                "proj/beta": {"id": "proj/beta", "dir": tmp, "agent": "agy", "runner": "tmux"},
+                "proj/gamma": {"id": "proj/gamma", "dir": tmp, "agent": "claude", "runner": "tmux"},
+            }
+            (desk_home / "streams.json").write_text(json.dumps(reg))
+
+            posted = []
+
+            def fake_post(text, target_id, *, mode="next_pause", peer=True, notice=False):
+                posted.append((target_id, mode, peer, notice, text))
+                return True
+
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(desk_home), "DESK_URL": "http://127.0.0.1:4475"}):
+                # Seed alpha with an unrelated pending request from gamma AND beta with a pending request from alpha.
+                desk.write_peer_state("proj/alpha", {"from": "proj/gamma", "reply_to": "proj/gamma", "hop": 1, "ts": 100})
+                desk.write_peer_state("proj/beta", {"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": 100})
+
+                ns = argparse.Namespace(stream="proj/beta", dry_run=False, text=["done"])
+                with mock.patch.object(desk, "_post_cockpit_directive", side_effect=fake_post):
+                    desk.cmd_reply(ns)
+
+                self.assertEqual(len(posted), 1)
+                self.assertEqual(posted[0][:4], ("proj/alpha", "next_pause", True, True))
+                self.assertIn("(Reply from proj/beta · hop 2/2", posted[0][4])
+
+                # Recipient alpha keeps its unrelated pending reply_to=proj/gamma alongside hop=2 guard.
+                alpha_state = desk.read_peer_state("proj/alpha")
+                self.assertEqual(alpha_state["reply_to"], "proj/gamma")
+                self.assertEqual(alpha_state["last_reply_from"], "proj/beta")
+                self.assertEqual(alpha_state["last_reply_hop"], 2)
+
+                # Double-reply from beta is refused.
+                with self.assertRaises(desk.Refused):
+                    desk.cmd_reply(ns)
+
+                # Corrupt peer-state fields raise Refused instead of crashing.
+                desk.write_peer_state("proj/gamma", {"reply_to": "proj/alpha", "hop": "bad"})
+                with self.assertRaises(desk.Refused):
+                    desk.cmd_reply(argparse.Namespace(stream="proj/gamma", dry_run=False, text=["hi"]))
+
+                # Peer state default home (DESK_HOME unset) matches handoff's desk_home().
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DESK_HOME", None)
+                self.assertEqual(
+                    desk.peer_state_dir(),
+                    Path.home() / ".local" / "state" / "desk" / "peer-state",
+                )
 
     def test_capture_screens_parses_batched_panes(self):
         def fake_tmux(*args, check=True):

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""handoff: see desk's streams in one line each, and send a directive to one of them.
+"""handoff: see desk's streams in one line each, and give one of them a directive through Desk.
 
   handoff list                         every stream and live Claude tab: target, state, age, folder, title
-  handoff send <target> [--now] [--dry-run] < brief.txt
-                                       queue or send stdin as a directive for that stream or tab
+  handoff send <target> [--reply] [--ask] [--now] [--dry-run] < brief.txt
+                                       queue the text on stdin as a Desk directive for that stream or tab
+  handoff reply "<message>"            reply back to the peer stream that requested --reply/--ask (hop 2/2)
 
 A target is a stream id (project/stream), a stream name when only one project has it, or the start of a
 tab's session id. When the Desk server is present, directives are queued and delivered at the agent's next
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import json
 import os
 import re
@@ -21,13 +23,61 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 HOME = str(Path.home())
+PEER_MAX_HOP = 2
+PEER_PINGPONG_TTL = 120
 
 
 class Refused(Exception):
     """The request cannot be done; the message says why and what to do instead."""
+
+
+def desk_home() -> Path:
+    """Match `bin/desk` `home()` exactly: $DESK_HOME or ~/.local/state/desk."""
+    env_home = (os.environ.get("DESK_HOME") or "").strip()
+    return Path(env_home).expanduser() if env_home else Path.home() / ".local" / "state" / "desk"
+
+
+def peer_state_dir() -> Path:
+    return desk_home() / "peer-state"
+
+
+def peer_state_path(stream_id: str) -> Path:
+    return peer_state_dir() / f"{stream_id.replace('/', '%2F')}.json"
+
+
+def read_peer_state(stream_id: str) -> dict:
+    path = peer_state_path(stream_id)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_peer_state(stream_id: str, updates: dict) -> None:
+    d = peer_state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    lock_file = (d / ".lock").open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        current = read_peer_state(stream_id)
+        current.update(updates)
+        path = peer_state_path(stream_id)
+        tmp = path.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
 
 
 def desk_cli() -> Path:
@@ -38,7 +88,7 @@ def desk_cli() -> Path:
 
 
 def release() -> Path | None:
-    """Optional Desk Phoenix release script, next to the desk command's repository."""
+    """The running Desk's release script, next to the desk command's repository, or None in standalone mode."""
     script = desk_cli().parent.parent / "app" / "_build" / "prod" / "rel" / "desk" / "bin" / "desk"
     return script if script.exists() else None
 
@@ -52,59 +102,42 @@ def rows() -> list[dict]:
     return json.loads(done.stdout or "[]")
 
 
-def _proc_comm_and_ppid(pid: int) -> tuple[str, int] | None:
-    if Path("/proc").is_dir():
-        try:
-            comm = Path(f"/proc/{pid}/comm").read_text().strip()
-            stat = Path(f"/proc/{pid}/stat").read_text()
-            return comm, int(stat.rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
-            return None
-    done = subprocess.run(
-        ["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, check=False
-    )
-    line = done.stdout.strip()
-    if not line:
-        return None
-    parts = line.split(None, 1)
-    if len(parts) < 2:
-        return None
-    try:
-        return Path(parts[1]).name, int(parts[0])
-    except ValueError:
-        return None
-
-
 def own_pid() -> int | None:
     """The Claude process this script runs under, found by walking up the process tree."""
     pid = os.getppid()
     while pid > 1:
-        info = _proc_comm_and_ppid(pid)
-        if not info:
+        try:
+            if Path(f"/proc/{pid}/comm").read_text().strip() == "claude":
+                return pid
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
             return None
-        comm, ppid = info
-        if comm == "claude":
-            return pid
-        if ppid <= 1 or ppid == pid:
-            return None
-        pid = ppid
+        pid = int(stat.rsplit(")", 1)[1].split()[1])
     return None
 
 
 def own_ids(listed: list[dict]) -> set[str]:
-    """The rows that are this session: its Claude process, or the desk stream whose tmux session it runs in
-    (which is how a codex, agy or opencode stream knows itself)."""
+    """The rows that are this session: $DESK_STREAM, its Claude process, or its tmux session/group."""
+    mine: set[str] = set()
+    env_stream = (os.environ.get("DESK_STREAM") or "").strip()
+    if env_stream:
+        mine |= {row["id"] for row in listed if row["id"] == env_stream}
     pid = own_pid()
-    mine = {row["id"] for row in listed if pid and row.get("pid") == pid}
+    if pid:
+        mine |= {row["id"] for row in listed if row.get("pid") == pid}
     pane = os.environ.get("TMUX_PANE")
-    if pane:
-        session = subprocess.run(
-            ["tmux", "display-message", "-p", "-t", pane, "#S"], capture_output=True, text=True, check=False
+    if pane and not mine:
+        out = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pane, "#{session_group}\t#S"],
+            capture_output=True,
+            text=True,
+            check=False,
         ).stdout.strip()
+        names = {part for part in out.split("\t") if part}
         mine |= {
             row["id"]
             for row in listed
-            if row.get("in_desk") and row["id"].replace(".", "_").replace(":", "_") == session
+            if row.get("in_desk") and row["id"].replace(".", "_").replace(":", "_") in names
         }
     return mine
 
@@ -142,7 +175,9 @@ def target_of(row: dict) -> str:
 def resolve(wanted: str, listed: list[dict]) -> dict:
     exact = [row for row in listed if row["id"] == wanted]
     named = [row for row in listed if row.get("in_desk") and row["id"].endswith("/" + wanted)]
-    started = [row for row in listed if not row.get("in_desk") and len(wanted) >= 6 and row["id"].startswith(wanted)]
+    started = [
+        row for row in listed if not row.get("in_desk") and len(wanted) >= 6 and row["id"].startswith(wanted)
+    ]
     matches = exact or named or started
     if len(matches) == 1:
         return matches[0]
@@ -177,66 +212,220 @@ def rpc(script: Path, expression: str) -> str:
     return done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
 
 
+def post_cockpit_directive(
+    text: str,
+    target_id: str,
+    label: str,
+    *,
+    mode: str,
+    peer: bool,
+    dry_run: bool,
+) -> bool:
+    """Deliver via Phoenix local HTTP cockpit API when reachable. Returns True if handled."""
+    url_base = os.environ.get("DESK_URL")
+    if url_base is None:
+        if os.environ.get("DESK_HOME"):
+            return False
+        url_base = "http://127.0.0.1:4475"
+    url_base = url_base.strip().rstrip("/")
+    if not url_base:
+        return False
+
+    if dry_run:
+        req = urllib.request.Request(f"{url_base}/api/cockpit/snapshot", method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                snap = json.loads(resp.read().decode("utf-8"))
+        except (OSError, ValueError, TimeoutError):
+            return False
+        reachable = any(
+            s.get("id") == target_id and s.get("state_label") in ("Needs you", "Working", "Idle")
+            for s in snap.get("streams") or []
+        )
+        if not reachable:
+            raise Refused("Desk refused: not running in Desk's view")
+        return True
+
+    payload = json.dumps(
+        {
+            "text": text,
+            "streams": [target_id],
+            "mode": mode,
+            "to": label,
+            "peer": peer,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{url_base}/api/cockpit/directive",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if 200 <= resp.status < 300:
+                return True
+            raise Refused(f"Desk refused: HTTP {resp.status}")
+    except urllib.error.HTTPError as exc:
+        try:
+            err = json.loads(exc.read().decode("utf-8")).get("error")
+        except Exception:  # noqa: BLE001
+            err = f"HTTP {exc.code}"
+        raise Refused(f"Desk refused: {err}") from exc
+    except TimeoutError as exc:
+        raise Refused("Desk server timed out after receiving the directive") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise Refused("Desk server timed out after receiving the directive") from exc
+        return False
+    except OSError:
+        return False
+
+
 def cmd_send(args: argparse.Namespace) -> None:
     text = sys.stdin.read().strip()
     if not text:
         raise Refused("write the directive on stdin")
     listed = rows()
+    mine = own_ids(listed)
+    sender = next(iter(sorted(mine)), None)
     row = resolve(args.target, listed)
-    if row["id"] in own_ids(listed):
+    if row["id"] in mine:
         raise Refused("that target is this session: do the work here")
     if row.get("state") in ("parked", "down", "agent exited"):
         raise Refused(f"{row['id']} is {row['state']}: desk restore {row['id']}, then send again")
 
-    rel = release()
-    if rel is not None:
-        label = row["id"] if row.get("in_desk") else title_of(row.get("transcript")) or row.get("name") or row["id"][:8]
-        mode = "now" if args.now else "next_pause"
-        encoded = base64.b64encode(text.encode()).decode()
-        act = (
-            'IO.puts(if Enum.any?(Desk.Directives.reachable(), &(&1.id == id)), do: "ok", else: "error: not running in Desk\'s view")'
-            if args.dry_run
-            else f'case Desk.Directives.send(text, [id], :{mode}, label) do {{:ok, _}} -> IO.puts("ok"); {{:error, why}} -> IO.puts("error: " <> why) end'
-        )
-        said = rpc(
-            rel,
-            f'Desk.Streams.refresh(); id = {json.dumps(row["id"])}; label = Base.decode64!("{base64.b64encode(label.encode()).decode()}"); '
-            f'text = Base.decode64!("{encoded}"); {act}',
-        )
-        if said != "ok":
-            raise Refused(f"Desk refused: {said.removeprefix('error: ')}")
-        when = "now" if args.now else "at its next pause"
-        verb = "would be queued" if args.dry_run else "queued"
-        print(f"{verb} for {target_of(row)} ({len(text)} chars), delivered {when}")
-        return
+    ask_mode = bool(args.ask)
+    want_reply = bool(args.reply or ask_mode)
+    is_peer = bool(sender) and not args.force_human
 
-    # Standalone fallback (no Phoenix server): deliver directly via `desk send`.
-    if not row.get("in_desk"):
+    # Guardrail 1: Peer directives never force-interrupt (--now) without explicit human override.
+    if want_reply and args.now and not args.force_human:
         raise Refused(
-            f"{target_of(row)} is an outside tab (standalone mode requires moving it into Desk first: desk move {target_of(row)} <project>)"
+            "peer --reply/--ask directives wait for the next pause (omit --now, or pass --force-human if explicitly requested)"
         )
+
+    # Guardrail 2: Enforce max hop depth = 2 (prevent agent-to-agent ping-pong loops).
+    if sender and not args.force_human:
+        my_state = read_peer_state(sender)
+        raw_last_hop = my_state.get("last_reply_hop", my_state.get("hop"))
+        raw_last_ts = my_state.get("last_reply_ts", my_state.get("ts"))
+        my_hop = raw_last_hop if isinstance(raw_last_hop, int) and not isinstance(raw_last_hop, bool) else 0
+        my_ts = raw_last_ts if isinstance(raw_last_ts, int) and not isinstance(raw_last_ts, bool) else 0
+        if my_hop >= PEER_MAX_HOP and (time.time() - my_ts) <= PEER_PINGPONG_TTL:
+            peer_from = my_state.get("last_reply_from") or my_state.get("from") or "a peer"
+            raise Refused(
+                f"hop limit reached ({my_hop}/{PEER_MAX_HOP}): {peer_from} just replied to {sender}; "
+                "report to the user instead of chaining another peer send (or pass --force-human if explicitly asked)"
+            )
+
+    if want_reply and not sender:
+        raise Refused(
+            "--reply/--ask requires knowing the sending stream (run inside a Desk stream or set DESK_STREAM)"
+        )
+
+    final_text = text
+    if ask_mode:
+        header = (
+            f'(From {sender} · hop 1/{PEER_MAX_HOP} · READ-ONLY QUESTION — do not edit files; '
+            f'answer via: desk reply "<answer>")'
+        )
+        final_text = f"{header}\n{text}"
+    elif want_reply:
+        header = (
+            f'(From {sender} · hop 1/{PEER_MAX_HOP} · reply via: desk reply "<summary>")'
+        )
+        final_text = f"{header}\n{text}"
+    elif sender and not text.startswith("(From "):
+        final_text = f"(From {sender}.)\n{text}"
+
+    label = row["id"] if row.get("in_desk") else title_of(row.get("transcript")) or row.get("name") or row["id"][:8]
+    mode = "now" if args.now else "next_pause"
+
+    handled = post_cockpit_directive(
+        final_text,
+        row["id"],
+        label,
+        mode=mode,
+        peer=is_peer,
+        dry_run=args.dry_run,
+    )
+    if not handled:
+        rel = release()
+        if rel is not None:
+            encoded = base64.b64encode(final_text.encode()).decode()
+            act = (
+                "IO.puts(if Enum.any?(Desk.Directives.reachable(), &(&1.id == id)), do: \"ok\", else: \"error: not running in Desk's view\")"
+                if args.dry_run
+                else "case Desk.Directives.send(text, [id], :%s, label) do {:ok, _} -> IO.puts(\"ok\"); {:error, why} -> IO.puts(\"error: \" <> why) end" % mode
+            )
+            said = rpc(
+                rel,
+                f'Desk.Streams.refresh(); id = {json.dumps(row["id"])}; label = Base.decode64!("{base64.b64encode(label.encode()).decode()}"); '
+                f'text = Base.decode64!("{encoded}"); {act}',
+            )
+            if said != "ok":
+                raise Refused(f"Desk refused: {said.removeprefix('error: ')}")
+        elif row.get("in_desk"):
+            if not args.dry_run:
+                cmd = [str(desk_cli()), "send", row["id"]]
+                if args.now:
+                    cmd.append("--interrupt")
+                cmd.append(final_text)
+                done = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if done.returncode != 0:
+                    raise Refused((done.stderr or done.stdout).strip() or "desk send failed")
+        else:
+            raise Refused("Desk server is not running; standalone mode can only send to Desk streams")
+
+    if want_reply and not args.dry_run:
+        update_peer_state(
+            row["id"],
+            {
+                "from": sender,
+                "to": row["id"],
+                "reply_to": sender,
+                "mode": "ask" if ask_mode else "edit",
+                "hop": 1,
+                "ts": int(time.time()),
+            },
+        )
+
+    when = "now" if args.now else "at its next pause"
+    verb = "would be queued" if args.dry_run else "queued"
+    suffix = " (read-only ask, reply requested)" if ask_mode else (" (reply requested)" if want_reply else "")
+    print(f"{verb} for {target_of(row)}{suffix} ({len(final_text)} chars), delivered {when}; Desk shows it on /directive")
+
+
+def cmd_reply(args: argparse.Namespace) -> None:
+    cmd = [str(desk_cli()), "reply"]
+    if args.stream:
+        cmd += ["--stream", args.stream]
     if args.dry_run:
-        print(f"would send to {row['id']} ({len(text)} chars) via `desk send`")
-        return
-    argv = [str(desk_cli()), "send", row["id"]]
-    if args.now:
-        argv.append("--interrupt")
-    argv.append(text)
-    done = subprocess.run(argv, capture_output=True, text=True, check=False)
+        cmd.append("--dry-run")
+    cmd += args.text
+    done = subprocess.run(cmd, check=False)
     if done.returncode != 0:
-        raise Refused((done.stderr or done.stdout).strip() or "desk send failed")
-    print(f"sent to {row['id']} ({len(text)} chars) via `desk send`")
+        raise SystemExit(done.returncode)
 
 
 def main(argv: list[str]) -> int:
     top = argparse.ArgumentParser(prog="handoff", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = top.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="every stream and live Claude tab, one line each").set_defaults(run=cmd_list)
-    send = sub.add_parser("send", help="queue or send stdin as a directive for a stream or tab")
+    send = sub.add_parser("send", help="queue stdin as a Desk directive for a stream or tab")
     send.add_argument("target")
+    send.add_argument("--reply", action="store_true", help="request a reply back via `desk reply` (hop 1/2)")
+    send.add_argument("--ask", action="store_true", help="read-only Q&A (implies --reply; tells target not to edit files)")
     send.add_argument("--now", action="store_true", help="interrupt a desk stream's turn and type it in at once")
-    send.add_argument("--dry-run", action="store_true", help="check the target, send nothing")
+    send.add_argument("--force-human", action="store_true", help="explicit human override for hop limit or --now")
+    send.add_argument("--dry-run", action="store_true", help="check the target and Desk, queue nothing")
     send.set_defaults(run=cmd_send)
+    rep = sub.add_parser("reply", help="reply back to the peer stream that sent the latest --reply/--ask directive")
+    rep.add_argument("--stream", "-s", default=None, help="current stream id override")
+    rep.add_argument("--dry-run", action="store_true", help="validate reply target and hop limit without sending")
+    rep.add_argument("text", nargs="*")
+    rep.set_defaults(run=cmd_reply)
     args = top.parse_args(argv)
     try:
         args.run(args)

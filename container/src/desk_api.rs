@@ -875,9 +875,7 @@ fn enrich_tmux_names(snap: &mut CockpitSnapshot, tmux: &TmuxClient) {
             && let Some(fact) = sessions.get(sess)
         {
             s.pane_in_mode = fact.pane_in_mode;
-            if s.pane.is_none() {
-                s.pane = Some(fact.pane_id.clone());
-            }
+            s.pane = Some(fact.pane_id.clone());
         }
     }
 }

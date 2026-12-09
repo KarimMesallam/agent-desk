@@ -1685,31 +1685,35 @@ def claude_agents() -> dict[str, dict]:
     return {row["sessionId"]: row for row in rows if row.get("sessionId")}
 
 
-def _grouped_views_for(target: str) -> list[str]:
-    """Return every ephemeral `_desk_v_*` view grouped with `target` (or orphaned under its name)."""
+def _grouped_views_for(
+    target: str, extra_groups: set[str] | None = None
+) -> tuple[list[str], set[str]]:
+    """Return `(view_names, target_groups)` for ephemeral `_desk_v_*` views grouped with `target`."""
     listed = tmux(
         "list-sessions",
         "-F",
         "#{session_name}\t#{session_group}",
         check=False,
     )
+    target_groups = set(extra_groups or ()) | {target}
     if listed.returncode != 0:
-        return []
+        return [], target_groups
     rows = [
         line.split("\t", 1)
         for line in listed.stdout.splitlines()
         if "\t" in line
     ]
-    target_groups = {target}
     for name, group in rows:
         if name == target and group:
             target_groups.add(group)
-    return [name for name, group in rows if name.startswith(VIEW_PREFIX) and group in target_groups]
+    views = [name for name, group in rows if name.startswith(VIEW_PREFIX) and group in target_groups]
+    return views, target_groups
 
 
 def kill_grouped_views(target: str, views: list[str] | None = None) -> None:
     """Detach and kill every ephemeral `_desk_v_*` view grouped with `target`."""
-    for name in _grouped_views_for(target) if views is None else views:
+    to_kill = _grouped_views_for(target)[0] if views is None else views
+    for name in to_kill:
         # Detach explicitly first: when tmux has `detach-on-destroy off` globally,
         # `kill-session` alone silently migrates the Desk TUI client onto another session.
         tmux("detach-client", "-s", "=" + name, check=False)
@@ -1718,12 +1722,13 @@ def kill_grouped_views(target: str, views: list[str] | None = None) -> None:
 
 def kill_session_tree(target: str) -> None:
     """Kill a tmux session along with any `_desk_v_*` grouped views sharing its window.
-    Captures matching `_desk_v_*` names up front, kills `target` first so `desk-ui` cannot
-    race to re-attach a fresh view onto `target`, then detaches and kills each grouped view
-    so the shared window and agent process exit cleanly."""
-    views = _grouped_views_for(target)
+    Captures target groups up front, kills `target` first so `desk-ui` cannot race to attach a
+    new view, then re-scans `list-sessions` against those groups and detaches+kills the union."""
+    pre_views, target_groups = _grouped_views_for(target)
     tmux("kill-session", "-t", "=" + target, check=False)
-    kill_grouped_views(target, views=views)
+    post_views, _ = _grouped_views_for(target, extra_groups=target_groups)
+    all_views = list(dict.fromkeys(pre_views + post_views))
+    kill_grouped_views(target, views=all_views)
 
 
 def start(
@@ -4291,7 +4296,6 @@ def type_into(pane: str, text: str, interrupt: bool) -> None:
 
 
 PEER_MAX_HOP = 2
-PEER_PINGPONG_TTL = 120
 
 
 def peer_state_dir() -> Path:
@@ -4322,6 +4326,21 @@ def write_peer_state(stream_id: str, payload: dict) -> None:
     os.replace(tmp, path)
 
 
+@contextlib.contextmanager
+def _peer_state_lock():
+    d = peer_state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    lock_file = (d / ".lock").open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+
 def _post_cockpit_directive(
     text: str,
     target_id: str,
@@ -4329,15 +4348,18 @@ def _post_cockpit_directive(
     mode: str = "next_pause",
     peer: bool = True,
     notice: bool = False,
-) -> tuple[bool, str | None]:
+) -> bool:
+    """POST a directive to Phoenix's cockpit API. Returns True if delivered, False if server is
+    unreachable/unconfigured (so caller may use standalone fallback). Raises Refused on HTTP error
+    or read timeout (avoiding duplicate delivery if Phoenix already accepted the POST)."""
     url_base = os.environ.get("DESK_URL")
     if url_base is None:
         if os.environ.get("DESK_HOME"):
-            return False, None
+            return False
         url_base = "http://127.0.0.1:4475"
     url_base = url_base.strip().rstrip("/")
     if not url_base:
-        return False, None
+        return False
     payload = json.dumps(
         {
             "text": text,
@@ -4355,18 +4377,28 @@ def _post_cockpit_directive(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            if resp.status == 200:
-                return True, None
-            return False, f"HTTP {resp.status}"
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if 200 <= resp.status < 300:
+                return True
+            raise Refused(f"Desk refused: HTTP {resp.status}")
     except urllib.error.HTTPError as exc:
         try:
             err = json.loads(exc.read().decode("utf-8")).get("error")
         except Exception:  # noqa: BLE001
             err = f"HTTP {exc.code}"
         raise Refused(f"Desk refused: {err}") from exc
-    except (OSError, TimeoutError):
-        return False, None
+    except TimeoutError as exc:
+        raise Refused(
+            "Desk server timed out after receiving the reply (not retrying via tmux to avoid duplicates)"
+        ) from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise Refused(
+                "Desk server timed out after receiving the reply (not retrying via tmux to avoid duplicates)"
+            ) from exc
+        return False
+    except OSError:
+        return False
 
 
 def cmd_reply(args: argparse.Namespace) -> None:
@@ -4376,7 +4408,12 @@ def cmd_reply(args: argparse.Namespace) -> None:
         entry = lookup(registry, args.stream)
         sender = entry["id"]
     else:
-        sender = detect_current_stream(registry) or (os.environ.get("DESK_STREAM") or "").strip()
+        try:
+            sender = detect_current_stream(registry) or (os.environ.get("DESK_STREAM") or "").strip()
+        except Refused as exc:
+            raise Refused(
+                f"{exc} — pass `desk reply --stream <project/stream> \"...\"`"
+            ) from exc
         if not sender:
             raise Refused(
                 "could not detect current stream: pass `desk reply --stream <project/stream> \"...\"`"
@@ -4388,56 +4425,87 @@ def cmd_reply(args: argparse.Namespace) -> None:
     if not text:
         raise Refused("write a reply message as an argument or on stdin")
 
-    state = read_peer_state(sender)
-    hop = int(state.get("hop") or 0)
-    reply_to = (state.get("reply_to") or "").strip()
-    if hop >= PEER_MAX_HOP:
-        raise Refused(
-            f"hop limit reached ({hop}/{PEER_MAX_HOP}): a peer reply cannot auto-reply; report to the user instead"
+    with _peer_state_lock():
+        state = read_peer_state(sender)
+        raw_hop = state.get("hop")
+        raw_reply_to = state.get("reply_to")
+        if raw_reply_to is not None and not isinstance(raw_reply_to, str):
+            raise Refused(f"corrupt peer-state for {sender}: invalid reply_to")
+        reply_to = (raw_reply_to or "").strip()
+
+        if raw_hop is None:
+            hop = 1 if reply_to else 0
+        elif isinstance(raw_hop, int) and not isinstance(raw_hop, bool):
+            hop = raw_hop
+        else:
+            raise Refused(f"corrupt peer-state for {sender}: invalid hop")
+
+        last_reply_hop = state.get("last_reply_hop")
+        if (
+            hop >= PEER_MAX_HOP
+            or (
+                not reply_to
+                and isinstance(last_reply_hop, int)
+                and not isinstance(last_reply_hop, bool)
+                and last_reply_hop >= PEER_MAX_HOP
+            )
+        ):
+            raise Refused(
+                f"hop limit reached ({PEER_MAX_HOP}/{PEER_MAX_HOP}): a peer reply cannot auto-reply; report to the user instead"
+            )
+        if not reply_to:
+            raise Refused(
+                f"{sender} has no pending peer request to reply to (or it was already answered)"
+            )
+        if reply_to == sender:
+            raise Refused("cannot reply to this same stream")
+
+        # Always stamp at least hop 2/2 on a reply so a missing/0 hop cannot grant extra hops.
+        next_hop = max(hop + 1, PEER_MAX_HOP)
+        body = f"(Reply from {sender} · hop {next_hop}/{PEER_MAX_HOP} — do not auto-reply)\n{text}"
+
+        # Validate target exists before dry-run or sending.
+        target_entry = lookup(registry, reply_to) if reply_to in registry else None
+        if target_entry is None and not os.environ.get("DESK_URL"):
+            raise Refused(f"reply target {reply_to!r} is not registered in Desk")
+
+        if args.dry_run:
+            if target_entry is not None and not os.environ.get("DESK_URL"):
+                sessions = open_sessions()
+                sname = session_name(target_entry, sessions)
+                if sname not in sessions:
+                    raise Refused(f"{reply_to} is not open: cannot deliver reply")
+            print(f"would reply to {reply_to} (hop {next_hop}/{PEER_MAX_HOP}, {len(text)} chars)")
+            return
+
+        delivered_http = _post_cockpit_directive(
+            body, reply_to, mode="next_pause", peer=True, notice=True
         )
-    if not reply_to:
-        raise Refused(
-            f"{sender} has no pending peer request to reply to (or it was already answered)"
-        )
-    if reply_to == sender:
-        raise Refused("cannot reply to this same stream")
+        if not delivered_http:
+            if target_entry is None:
+                target_entry = lookup(registry, reply_to)
+            sessions = open_sessions()
+            sname = session_name(target_entry, sessions)
+            if sname not in sessions:
+                raise Refused(f"{reply_to} is not open: cannot deliver reply")
+            if runner_of(target_entry) == "tmux" and agent_exited(sessions[sname]):
+                raise Refused(f"{reply_to}'s agent has exited: cannot deliver reply")
+            type_into(agent_pane(target_entry["id"]), body, interrupt=False)
 
-    next_hop = hop + 1
-    body = f"(Reply from {sender} · hop {next_hop}/{PEER_MAX_HOP} — do not auto-reply)\n{text}"
+        now_ts = int(time.time())
+        # Consume sender's pending reply_to so double-replies are blocked.
+        state["reply_to"] = None
+        state["replied_at"] = now_ts
+        write_peer_state(sender, state)
 
-    if args.dry_run:
-        print(f"would reply to {reply_to} (hop {next_hop}/{PEER_MAX_HOP}, {len(text)} chars)")
-        return
+        # Stamp hop=2 ping-pong guard on recipient WITHOUT clobbering an unrelated pending reply_to
+        # from a third stream.
+        recip_state = read_peer_state(reply_to)
+        recip_state["last_reply_from"] = sender
+        recip_state["last_reply_hop"] = next_hop
+        recip_state["last_reply_ts"] = now_ts
+        write_peer_state(reply_to, recip_state)
 
-    delivered_http, _ = _post_cockpit_directive(
-        body, reply_to, mode="next_pause", peer=True, notice=True
-    )
-    if not delivered_http:
-        sessions = open_sessions()
-        target_entry = lookup(registry, reply_to)
-        sname = session_name(target_entry, sessions)
-        if sname not in sessions:
-            raise Refused(f"{reply_to} is not open: cannot deliver reply")
-        if runner_of(target_entry) == "tmux" and agent_exited(sessions[sname]):
-            raise Refused(f"{reply_to}'s agent has exited: cannot deliver reply")
-        type_into(agent_pane(target_entry["id"]), body, interrupt=False)
-
-    now_ts = int(time.time())
-    # Consume sender's pending reply_to so double-replies are blocked.
-    state["reply_to"] = None
-    state["replied_at"] = now_ts
-    write_peer_state(sender, state)
-    # Stamp hop=2 guard on recipient so it cannot auto-reply or ping-pong back.
-    write_peer_state(
-        reply_to,
-        {
-            "from": sender,
-            "to": reply_to,
-            "reply_to": None,
-            "hop": next_hop,
-            "ts": now_ts,
-        },
-    )
     print(f"replied to {reply_to} (hop {next_hop}/{PEER_MAX_HOP}, {len(text)} chars)")
 
 

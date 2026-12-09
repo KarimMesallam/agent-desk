@@ -534,7 +534,9 @@ fn apply_action_outcome(
         state.fleet.apply_usage(usage);
     }
     let prev_panes = snapshot_stream_panes(state);
-    let (snap, _) = read_local_snapshot(tmux);
+    let (snap, local_sessions) = read_local_snapshot(tmux);
+    let live_tmux_set: std::collections::HashSet<String> =
+        local_sessions.keys().cloned().collect();
     let snap_projects_empty = snap.projects.is_empty();
     if !state.fleet.desk_connected {
         state.fleet.apply_snapshot(snap);
@@ -574,7 +576,7 @@ fn apply_action_outcome(
         }
         state.fleet.sync_numbers_for_project_order();
     }
-    evict_stale_pty_views(pty_pool, state, &prev_panes, None);
+    evict_stale_pty_views(pty_pool, state, &prev_panes, Some(&live_tmux_set));
     if let Some((id, target)) = outcome.open_stream {
         let should_focus = if outcome.only_focus_if_still_active {
             state.modal.is_none()
@@ -765,27 +767,32 @@ fn evict_stale_pty_views(
     prev_panes: &HashMap<String, String>,
     live_tmux_sessions: Option<&std::collections::HashSet<String>>,
 ) {
-    let keep_sessions: std::collections::HashSet<String> = state
-        .fleet
-        .streams
-        .values()
-        .filter(|s| s.is_open_live())
-        .filter_map(|s| {
-            let sess = s.session_target()?;
-            if let Some(live_tmux) = live_tmux_sessions
-                && !live_tmux.contains(&sess)
-            {
-                return None;
+    let mut keep_sessions: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut confirmed_live: Vec<String> = Vec::new();
+    for s in state.fleet.streams.values().filter(|s| s.is_open_live()) {
+        let Some(sess) = s.session_target() else {
+            continue;
+        };
+        if let Some(live_tmux) = live_tmux_sessions {
+            if !live_tmux.contains(&sess) {
+                continue;
             }
-            if let (Some(prev), Some(cur)) = (prev_panes.get(&sess), s.pane.as_ref())
-                && prev != cur
-            {
-                return None;
-            }
-            Some(sess)
-        })
-        .collect();
+            confirmed_live.push(sess.clone());
+        }
+        if let (Some(prev), Some(cur)) = (prev_panes.get(&sess), s.pane.as_ref())
+            && prev != cur
+        {
+            // Session was recreated with a new pane ID: drop stale view AND clear any attach backoff
+            // so the next render attaches cleanly to the new session.
+            confirmed_live.push(sess);
+            continue;
+        }
+        keep_sessions.insert(sess);
+    }
     pty_pool.retain_views(|sess| keep_sessions.contains(sess));
+    for sess in confirmed_live {
+        pty_pool.clear_backoff(&sess);
+    }
 }
 
 fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<BellKind> {
@@ -3257,27 +3264,30 @@ fn handle_inspector_key(
             }
         }
         KeyCode::Char('x') if state.inspector_tab == InspectorTab::Overview => {
-            if let Some(stream_id) = state.active_stream_id().map(str::to_string) {
-                if let Some(req) = state.fleet.request_for_stream(&stream_id).cloned() {
-                    state.fleet.requests.remove(&req.id);
-                    state.toast = Some(Toast::working(format!(
-                        "Dismissing question for {stream_id}…"
-                    )));
-                    let _ = workers.action_tx.try_send(ActionCmd::DismissRequest {
-                        req_id: req.id,
-                        stream_id,
-                    });
-                } else if let Some(q) = state.fleet.queued_directive_for_stream(&stream_id).cloned()
-                {
-                    state.fleet.queued_directives.retain(|item| item.id != q.id);
-                    state.toast = Some(Toast::working(format!(
-                        "Cancelling queued directive for {stream_id}…"
-                    )));
-                    let _ = workers.action_tx.try_send(ActionCmd::CancelDirective {
-                        id: q.id,
-                        stream_id,
-                    });
-                }
+            if let Some(stream_id) = state.active_stream_id().map(str::to_string)
+                && let Some(req) = state.fleet.request_for_stream(&stream_id).cloned()
+            {
+                state.fleet.requests.remove(&req.id);
+                state.toast = Some(Toast::working(format!(
+                    "Dismissing question for {stream_id}…"
+                )));
+                let _ = workers.action_tx.try_send(ActionCmd::DismissRequest {
+                    req_id: req.id,
+                    stream_id,
+                });
+            }
+        }
+        KeyCode::Char('X') if state.inspector_tab == InspectorTab::Overview => {
+            if let Some(stream_id) = state.active_stream_id().map(str::to_string)
+                && let Some(q) = state.fleet.queued_directive_for_stream(&stream_id).cloned()
+            {
+                state.toast = Some(Toast::working(format!(
+                    "Cancelling queued directive for {stream_id}…"
+                )));
+                let _ = workers.action_tx.try_send(ActionCmd::CancelDirective {
+                    id: q.id,
+                    stream_id,
+                });
             }
         }
         _ => {}
@@ -8620,22 +8630,23 @@ mod tests {
         }
         assert!(screen.contains("✉ "), "expected Rail ✉ badge in:\n{screen}");
         assert!(
-            screen.contains("✉ QUEUED (from proj/sender · ask · hop 1/2) — x cancel"),
+            screen.contains("✉ QUEUED (from proj/sender · ask · hop 1/2) — X cancel"),
             "expected queued preview header in:\n{screen}"
         );
         assert!(screen.contains("Exact response schema?"));
 
-        // Focusing Inspector Overview and pressing `x` cancels the queued directive.
+        // Focusing Inspector Overview and pressing `X` (Shift+x) dispatches CancelDirective
+        // without colliding with `x` (dismiss Held Question) or losing the badge before Phoenix confirms.
         st.focus = FocusTarget::Inspector;
         st.inspector_tab = InspectorTab::Overview;
         handle_key(
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
             &mut st,
             &mut pool,
             &workers,
             None,
         );
-        assert!(!st.fleet.has_queued_directive(&target_id));
+        assert!(st.fleet.has_queued_directive(&target_id));
         match a_rx.try_recv().expect("CancelDirective dispatched") {
             ActionCmd::CancelDirective { id, stream_id } => {
                 assert_eq!(id, "del-123");
@@ -8643,6 +8654,16 @@ mod tests {
             }
             other => panic!("expected CancelDirective, got {other:?}"),
         }
+        // Once Phoenix broadcasts updated empty queue, the badge clears.
+        apply_sync(
+            SyncEvent::DirectivesChanged {
+                open: 0,
+                queued: Some(vec![]),
+            },
+            &mut st,
+            &workers,
+        );
+        assert!(!st.fleet.has_queued_directive(&target_id));
     }
 
     #[test]
