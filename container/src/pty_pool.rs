@@ -90,6 +90,7 @@ pub struct LivePty {
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     alive: Arc<AtomicBool>,
     size: Mutex<(u16, u16)>,
+    created_at: Instant,
     last_used: Mutex<Instant>,
     sync_deadline: Arc<Mutex<Option<Instant>>>,
 }
@@ -333,6 +334,7 @@ impl LivePty {
             child: Mutex::new(child),
             alive,
             size: Mutex::new((cols, rows)),
+            created_at: Instant::now(),
             last_used: Mutex::new(Instant::now()),
             sync_deadline,
         })
@@ -450,6 +452,9 @@ impl Drop for LivePty {
 pub struct PtyPool {
     views: HashMap<String, Arc<LivePty>>,
     shells: HashMap<String, (Option<String>, Arc<LivePty>)>,
+    /// Cooldown for sessions whose grouped tmux view exited immediately (<500ms, e.g. target was
+    /// just parked externally), preventing a 60Hz `tmux` respawn storm until the next sync tick.
+    attach_backoff: HashMap<String, Instant>,
     capacity: usize,
     tmux_socket: Option<String>,
     notify: Sender<PtyNotice>,
@@ -460,6 +465,7 @@ impl PtyPool {
         Self {
             views: HashMap::new(),
             shells: HashMap::new(),
+            attach_backoff: HashMap::new(),
             capacity: capacity.max(2),
             tmux_socket,
             notify,
@@ -475,13 +481,35 @@ impl PtyPool {
         rows: u16,
         pinned: &[String],
     ) -> Result<Arc<LivePty>, String> {
+        let now = Instant::now();
+        let mut armed_backoff = false;
         if let Some(existing) = self.views.get(session_name) {
             if existing.is_alive() {
                 existing.touch();
                 existing.resize(cols, rows);
                 return Ok(Arc::clone(existing));
             }
+            let exited_immediately = existing.created_at.elapsed() < Duration::from_millis(500);
             self.views.remove(session_name);
+            if exited_immediately {
+                // First rapid exit may be a legitimate park + immediate recreate; only back off
+                // after a consecutive rapid exit (<1.5s) to prevent a 60Hz respawn storm.
+                if let Some(&prev) = self.attach_backoff.get(session_name)
+                    && now < prev
+                {
+                    return Err(format!("tmux session '{session_name}' is not running"));
+                }
+                armed_backoff = true;
+            }
+        }
+
+        if !armed_backoff
+            && let Some(&until) = self.attach_backoff.get(session_name)
+        {
+            if now < until {
+                return Err(format!("tmux session '{session_name}' is not running"));
+            }
+            self.attach_backoff.remove(session_name);
         }
 
         // Evict oldest unpinned view if pool is full.
@@ -508,6 +536,10 @@ impl PtyPool {
             rows,
             self.notify.clone(),
         )?);
+        if armed_backoff {
+            self.attach_backoff
+                .insert(session_name.to_string(), now + Duration::from_millis(1500));
+        }
         self.views.insert(session_name.to_string(), Arc::clone(&live));
         Ok(live)
     }
@@ -525,6 +557,7 @@ impl PtyPool {
 
     pub fn detach(&mut self, session_name: &str) {
         self.views.remove(session_name);
+        self.attach_backoff.remove(session_name);
     }
 
     /// Drop any cached grouped view whose predicate returns `false` (e.g. parked/stopped/removed
@@ -534,6 +567,7 @@ impl PtyPool {
         F: FnMut(&str) -> bool,
     {
         self.views.retain(|sess, _| keep(sess));
+        self.attach_backoff.retain(|sess, _| !keep(sess));
     }
 
     /// Earliest pending DEC 2026 sync-update timeout deadline across all live PTYs.
@@ -930,44 +964,49 @@ mod tests {
         while Instant::now() < exit_deadline && pty.is_alive() {
             thread::sleep(Duration::from_millis(50));
         }
+        let pty_alive_after_kill = pty.is_alive();
         let clients = String::from_utf8_lossy(
             &tmux(&sock, &["list-clients", "-F", "#{session_name}"]).stdout,
         )
         .trim()
         .to_string();
 
+        // Recreate t/victim and verify get_or_attach binds to the new t/victim (not t/other).
+        let recreate_ok =
+            tmux(&sock, &["new-session", "-d", "-s", "t/victim", "sleep 30"]).status.success();
+        let pty2 = pool.get_or_attach("t/victim", 80, 24, &["t/victim".to_string()]);
+        let re_deadline = Instant::now() + Duration::from_secs(3);
+        let mut reattached_group = String::new();
+        if pty2.is_ok() {
+            while Instant::now() < re_deadline {
+                reattached_group = String::from_utf8_lossy(
+                    &tmux(&sock, &["list-clients", "-F", "#{session_group}"]).stdout,
+                )
+                .trim()
+                .to_string();
+                if reattached_group == "t/victim" {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let pty2_alive = pty2.as_ref().is_ok_and(|p| p.is_alive());
+
+        // Tear down isolated tmux server BEFORE asserting so a failure never leaks sleep processes.
+        pool.clear_all();
+        let _ = tmux(&sock, &["kill-server"]);
+
         assert!(
-            !pty.is_alive(),
+            !pty_alive_after_kill,
             "view PTY stayed alive after park instead of detaching (clients: {clients:?})"
         );
         assert!(
             clients.is_empty(),
             "tmux migrated the Desk view client onto another session: {clients:?}"
         );
-
-        // Recreate t/victim and verify get_or_attach binds to the new t/victim (not t/other).
-        assert!(tmux(&sock, &["new-session", "-d", "-s", "t/victim", "sleep 30"]).status.success());
-        let pty2 = pool
-            .get_or_attach("t/victim", 80, 24, &["t/victim".to_string()])
-            .expect("re-attach recreated victim");
-        let re_deadline = Instant::now() + Duration::from_secs(3);
-        let mut reattached_group = String::new();
-        while Instant::now() < re_deadline {
-            reattached_group = String::from_utf8_lossy(
-                &tmux(&sock, &["list-clients", "-F", "#{session_group}"]).stdout,
-            )
-            .trim()
-            .to_string();
-            if reattached_group == "t/victim" {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert!(pty2.is_alive());
+        assert!(recreate_ok);
+        assert!(pty2_alive, "re-attach recreated victim failed: {:?}", pty2.err());
         assert_eq!(reattached_group, "t/victim");
-
-        pool.clear_all();
-        let _ = tmux(&sock, &["kill-server"]);
     }
 
     #[test]

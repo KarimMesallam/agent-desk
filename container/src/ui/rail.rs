@@ -399,6 +399,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         ));
                         right_w += 2;
                     }
+                    if state.fleet.has_queued_directive(id) {
+                        right_spans.push(Span::styled(
+                            "✉ ",
+                            Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+                        ));
+                        right_w += 2;
+                    }
                     if s.is_open_live() && state.draft_streams.contains(id) {
                         right_spans.push(Span::styled("✎ ", Style::default().fg(DRAFT_FG)));
                         right_w += 2;

@@ -11,8 +11,8 @@ use serde::Deserialize;
 
 use crate::actions::desk_bin;
 use crate::model::{
-    AlarmState, CockpitSnapshot, HeldRequest, ProjectInfo, ShellRequest, StreamInfo, UsageState,
-    derive_state_label,
+    AlarmState, CockpitSnapshot, HeldRequest, ProjectInfo, QueuedDirective, ShellRequest,
+    StreamInfo, UsageState, derive_state_label,
 };
 use crate::tmux::{TmuxClient, TmuxSessionFact, tmux_name};
 
@@ -29,7 +29,10 @@ pub enum SyncEvent {
     RequestChanged(HeldRequest),
     UsageChanged(UsageState),
     AlarmChanged(AlarmState),
-    DirectivesChanged(usize),
+    DirectivesChanged {
+        open: usize,
+        queued: Option<Vec<QueuedDirective>>,
+    },
     TmuxSessions(HashMap<String, TmuxSessionFact>),
     DeskConnected(bool),
     UpdateAvailable(Option<String>),
@@ -868,8 +871,13 @@ fn enrich_tmux_names(snap: &mut CockpitSnapshot, tmux: &TmuxClient) {
         } else if s.in_desk {
             s.tmux_session = Some(tmux_name(&s.id));
         }
-        if let Some(ref sess) = s.tmux_session {
-            s.pane_in_mode = sessions.get(sess).is_some_and(|f| f.pane_in_mode);
+        if let Some(ref sess) = s.tmux_session
+            && let Some(fact) = sessions.get(sess)
+        {
+            s.pane_in_mode = fact.pane_in_mode;
+            if s.pane.is_none() {
+                s.pane = Some(fact.pane_id.clone());
+            }
         }
     }
 }
@@ -941,8 +949,13 @@ fn dispatch_sse(event: &str, data: &str, tx: &Sender<SyncEvent>) -> bool {
             .map(SyncEvent::AlarmChanged),
         "directives_changed" => serde_json::from_str::<serde_json::Value>(data)
             .ok()
-            .and_then(|v| v.get("open")?.as_u64())
-            .map(|n| SyncEvent::DirectivesChanged(n as usize)),
+            .and_then(|v| {
+                let open = v.get("open")?.as_u64()? as usize;
+                let queued = v
+                    .get("queued")
+                    .and_then(|q| serde_json::from_value::<Vec<QueuedDirective>>(q.clone()).ok());
+                Some(SyncEvent::DirectivesChanged { open, queued })
+            }),
         _ => None,
     };
     if let Some(e) = ev {
@@ -964,6 +977,32 @@ pub fn post_answer(req_id: &str, answers: &HashMap<String, String>) -> Result<()
         .post(&url)
         .header("content-type", "application/json")
         .send(payload.to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    if status < 300 {
+        Ok(())
+    } else {
+        let msg = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Err(msg)
+    }
+}
+
+pub fn post_cancel_directive(id: &str) -> Result<(), String> {
+    let url = format!("{}/api/cockpit/directives/{id}/cancel", desk_url());
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .build(),
+    );
+    let mut resp = agent
+        .post(&url)
+        .header("content-type", "application/json")
+        .send(b"{}")
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     let body = resp.body_mut().read_to_string().unwrap_or_default();

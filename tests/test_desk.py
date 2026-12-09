@@ -2130,7 +2130,7 @@ class ContainerIntegration(unittest.TestCase):
         self.assertTrue(sessions["alpha/solo"]["attached"])
         self.assertEqual(sessions["alpha/solo"]["touched_at"], 2600)
 
-    def test_kill_session_tree_kills_grouped_views_before_target(self):
+    def test_kill_session_tree_kills_target_then_detaches_and_kills_grouped_views(self):
         calls = []
 
         def fake_tmux(*args, check=True):
@@ -2149,10 +2149,16 @@ class ContainerIntegration(unittest.TestCase):
         with mock.patch.object(desk, "tmux", side_effect=fake_tmux):
             desk.kill_session_tree("webapp/renamed")
 
-        killed = [args[2] for args in calls if args[:2] == ("kill-session", "-t")]
+        ops = [args for args in calls if args[:1] in (("kill-session",), ("detach-client",))]
         self.assertEqual(
-            killed,
-            ["=_desk_v_99_1", "=_desk_v_99_2", "=webapp/renamed"],
+            ops,
+            [
+                ("kill-session", "-t", "=webapp/renamed"),
+                ("detach-client", "-s", "=_desk_v_99_1"),
+                ("kill-session", "-t", "=_desk_v_99_1"),
+                ("detach-client", "-s", "=_desk_v_99_2"),
+                ("kill-session", "-t", "=_desk_v_99_2"),
+            ],
         )
 
     def test_capture_screens_parses_batched_panes(self):

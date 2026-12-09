@@ -241,6 +241,26 @@ pub struct HeldRequest {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct QueuedDirective {
+    pub id: String,
+    #[serde(default)]
+    pub directive_id: String,
+    pub stream_id: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub hop: Option<u8>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub inserted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ShellRequest {
     #[serde(default)]
     pub id: String,
@@ -386,6 +406,8 @@ pub struct CockpitSnapshot {
     pub alarm: AlarmState,
     #[serde(default)]
     pub directives_open: usize,
+    #[serde(default)]
+    pub queued_directives: Vec<QueuedDirective>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -418,6 +440,7 @@ pub struct Fleet {
     pub usage: UsageState,
     pub alarm: AlarmState,
     pub directives_open: usize,
+    pub queued_directives: Vec<QueuedDirective>,
     pub desk_connected: bool,
     /// Optional newer release version reported by cached 24h `desk update --check`.
     pub update_available: Option<String>,
@@ -489,6 +512,7 @@ impl Fleet {
         }
         self.alarm = snap.alarm;
         self.directives_open = snap.directives_open;
+        self.queued_directives = snap.queued_directives;
     }
 
     pub fn apply_usage(&mut self, mut next: UsageState) {
@@ -638,6 +662,16 @@ impl Fleet {
                     .cmp(b.inserted_at.as_deref().unwrap_or(""))
                     .then_with(|| a.id.cmp(&b.id))
             })
+    }
+
+    pub fn queued_directive_for_stream(&self, stream_id: &str) -> Option<&QueuedDirective> {
+        self.queued_directives
+            .iter()
+            .find(|q| q.stream_id == stream_id)
+    }
+
+    pub fn has_queued_directive(&self, stream_id: &str) -> bool {
+        self.queued_directive_for_stream(stream_id).is_some()
     }
 
     pub fn next_urgent(&self, except_id: Option<&str>) -> Option<String> {
@@ -847,6 +881,13 @@ fn preserve_local_fields(
     }
     if next.worktree.is_none() {
         next.worktree = prev.worktree.clone();
+    }
+    if next.is_open_live() {
+        if next.pane.is_none() {
+            next.pane = prev.pane.clone();
+        }
+    } else {
+        next.pane = None;
     }
     if !next.pane_in_mode && prev.pane_in_mode && next.is_open_live() {
         next.pane_in_mode = true;

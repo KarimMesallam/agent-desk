@@ -214,6 +214,47 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
             }
         }
 
+        // Compact 2-line Queued Directive preview (veto with `x` before it delivers at next pause).
+        if let Some(q) = state.fleet.queued_directive_for_stream(&s.id).cloned() {
+            let mut tags: Vec<String> = Vec::new();
+            if let Some(from) = &q.from {
+                tags.push(format!("from {from}"));
+            }
+            if q.read_only {
+                tags.push("ask".into());
+            }
+            if let Some(hop) = q.hop {
+                tags.push(format!("hop {hop}/2"));
+            }
+            let meta = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", tags.join(" · "))
+            };
+            let preview_line = q
+                .text
+                .lines()
+                .find(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && !t.starts_with("(From ") && !t.starts_with("(Reply from ")
+                })
+                .unwrap_or(&q.summary)
+                .chars()
+                .take(72)
+                .collect::<String>();
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("✉ QUEUED{meta} — x cancel"),
+                Style::default()
+                    .fg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  {preview_line}"),
+                Style::default().fg(theme::TEXT),
+            )));
+        }
+
         // Recent transcript steps from Desk
         if !s.recent.is_empty() {
             lines.push(Line::from(""));

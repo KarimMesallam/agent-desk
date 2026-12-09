@@ -1685,8 +1685,8 @@ def claude_agents() -> dict[str, dict]:
     return {row["sessionId"]: row for row in rows if row.get("sessionId")}
 
 
-def kill_grouped_views(target: str) -> None:
-    """Kill every ephemeral `_desk_v_*` view grouped with `target` (or orphaned under its name)."""
+def _grouped_views_for(target: str) -> list[str]:
+    """Return every ephemeral `_desk_v_*` view grouped with `target` (or orphaned under its name)."""
     listed = tmux(
         "list-sessions",
         "-F",
@@ -1694,7 +1694,7 @@ def kill_grouped_views(target: str) -> None:
         check=False,
     )
     if listed.returncode != 0:
-        return
+        return []
     rows = [
         line.split("\t", 1)
         for line in listed.stdout.splitlines()
@@ -1704,20 +1704,26 @@ def kill_grouped_views(target: str) -> None:
     for name, group in rows:
         if name == target and group:
             target_groups.add(group)
-    for name, group in rows:
-        if name.startswith(VIEW_PREFIX) and group in target_groups:
-            # Detach explicitly first: when tmux has `detach-on-destroy off` globally,
-            # `kill-session` alone silently migrates the Desk TUI client onto another session.
-            tmux("detach-client", "-s", "=" + name, check=False)
-            tmux("kill-session", "-t", "=" + name, check=False)
+    return [name for name, group in rows if name.startswith(VIEW_PREFIX) and group in target_groups]
+
+
+def kill_grouped_views(target: str, views: list[str] | None = None) -> None:
+    """Detach and kill every ephemeral `_desk_v_*` view grouped with `target`."""
+    for name in _grouped_views_for(target) if views is None else views:
+        # Detach explicitly first: when tmux has `detach-on-destroy off` globally,
+        # `kill-session` alone silently migrates the Desk TUI client onto another session.
+        tmux("detach-client", "-s", "=" + name, check=False)
+        tmux("kill-session", "-t", "=" + name, check=False)
 
 
 def kill_session_tree(target: str) -> None:
     """Kill a tmux session along with any `_desk_v_*` grouped views sharing its window.
-    Without killing grouped views first, `tmux kill-session -t =<target>` leaves the shared
-    window and agent process alive inside `_desk_v_*`, causing duplicate agents on restore."""
-    kill_grouped_views(target)
+    Captures matching `_desk_v_*` names up front, kills `target` first so `desk-ui` cannot
+    race to re-attach a fresh view onto `target`, then detaches and kills each grouped view
+    so the shared window and agent process exit cleanly."""
+    views = _grouped_views_for(target)
     tmux("kill-session", "-t", "=" + target, check=False)
+    kill_grouped_views(target, views=views)
 
 
 def start(
@@ -4282,6 +4288,157 @@ def type_into(pane: str, text: str, interrupt: bool) -> None:
     tmux("set-buffer", "-b", "desk-send", "--", text)
     tmux("paste-buffer", "-p", "-d", "-b", "desk-send", "-t", pane)
     tmux("send-keys", "-t", pane, "Enter")
+
+
+PEER_MAX_HOP = 2
+PEER_PINGPONG_TTL = 120
+
+
+def peer_state_dir() -> Path:
+    return home() / "peer-state"
+
+
+def peer_state_path(stream_id: str) -> Path:
+    return peer_state_dir() / f"{stream_id.replace('/', '%2F')}.json"
+
+
+def read_peer_state(stream_id: str) -> dict:
+    path = peer_state_path(stream_id)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_peer_state(stream_id: str, payload: dict) -> None:
+    d = peer_state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    path = peer_state_path(stream_id)
+    tmp = path.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _post_cockpit_directive(
+    text: str,
+    target_id: str,
+    *,
+    mode: str = "next_pause",
+    peer: bool = True,
+    notice: bool = False,
+) -> tuple[bool, str | None]:
+    url_base = os.environ.get("DESK_URL")
+    if url_base is None:
+        if os.environ.get("DESK_HOME"):
+            return False, None
+        url_base = "http://127.0.0.1:4475"
+    url_base = url_base.strip().rstrip("/")
+    if not url_base:
+        return False, None
+    payload = json.dumps(
+        {
+            "text": text,
+            "streams": [target_id],
+            "mode": mode,
+            "to": target_id,
+            "peer": peer,
+            "notice": notice,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{url_base}/api/cockpit/directive",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status == 200:
+                return True, None
+            return False, f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        try:
+            err = json.loads(exc.read().decode("utf-8")).get("error")
+        except Exception:  # noqa: BLE001
+            err = f"HTTP {exc.code}"
+        raise Refused(f"Desk refused: {err}") from exc
+    except (OSError, TimeoutError):
+        return False, None
+
+
+def cmd_reply(args: argparse.Namespace) -> None:
+    """Reply back to the peer stream that sent the latest `--reply` / `--ask` directive (hop 2/2)."""
+    registry = read_json(registry_file())
+    if args.stream:
+        entry = lookup(registry, args.stream)
+        sender = entry["id"]
+    else:
+        sender = detect_current_stream(registry) or (os.environ.get("DESK_STREAM") or "").strip()
+        if not sender:
+            raise Refused(
+                "could not detect current stream: pass `desk reply --stream <project/stream> \"...\"`"
+            )
+
+    text = " ".join(args.text).strip() if args.text else ""
+    if not text and not sys.stdin.isatty():
+        text = sys.stdin.read().strip()
+    if not text:
+        raise Refused("write a reply message as an argument or on stdin")
+
+    state = read_peer_state(sender)
+    hop = int(state.get("hop") or 0)
+    reply_to = (state.get("reply_to") or "").strip()
+    if hop >= PEER_MAX_HOP:
+        raise Refused(
+            f"hop limit reached ({hop}/{PEER_MAX_HOP}): a peer reply cannot auto-reply; report to the user instead"
+        )
+    if not reply_to:
+        raise Refused(
+            f"{sender} has no pending peer request to reply to (or it was already answered)"
+        )
+    if reply_to == sender:
+        raise Refused("cannot reply to this same stream")
+
+    next_hop = hop + 1
+    body = f"(Reply from {sender} · hop {next_hop}/{PEER_MAX_HOP} — do not auto-reply)\n{text}"
+
+    if args.dry_run:
+        print(f"would reply to {reply_to} (hop {next_hop}/{PEER_MAX_HOP}, {len(text)} chars)")
+        return
+
+    delivered_http, _ = _post_cockpit_directive(
+        body, reply_to, mode="next_pause", peer=True, notice=True
+    )
+    if not delivered_http:
+        sessions = open_sessions()
+        target_entry = lookup(registry, reply_to)
+        sname = session_name(target_entry, sessions)
+        if sname not in sessions:
+            raise Refused(f"{reply_to} is not open: cannot deliver reply")
+        if runner_of(target_entry) == "tmux" and agent_exited(sessions[sname]):
+            raise Refused(f"{reply_to}'s agent has exited: cannot deliver reply")
+        type_into(agent_pane(target_entry["id"]), body, interrupt=False)
+
+    now_ts = int(time.time())
+    # Consume sender's pending reply_to so double-replies are blocked.
+    state["reply_to"] = None
+    state["replied_at"] = now_ts
+    write_peer_state(sender, state)
+    # Stamp hop=2 guard on recipient so it cannot auto-reply or ping-pong back.
+    write_peer_state(
+        reply_to,
+        {
+            "from": sender,
+            "to": reply_to,
+            "reply_to": None,
+            "hop": next_hop,
+            "ts": now_ts,
+        },
+    )
+    print(f"replied to {reply_to} (hop {next_hop}/{PEER_MAX_HOP}, {len(text)} chars)")
 
 
 def cmd_send(args: argparse.Namespace) -> None:
@@ -7056,6 +7213,20 @@ def parser() -> argparse.ArgumentParser:
         "--interrupt", action="store_true", help="stop the agent's current turn first"
     )
     p.set_defaults(run=cmd_send)
+
+    p = sub.add_parser(
+        "reply",
+        help="reply to the peer stream that sent the latest --reply/--ask directive (enforces hop <= 2)",
+    )
+    p.add_argument(
+        "--stream",
+        "-s",
+        default=None,
+        help="current stream id (auto-detected from $DESK_STREAM / tmux / cwd)",
+    )
+    p.add_argument("--dry-run", action="store_true", help="validate reply target and hop limit without sending")
+    p.add_argument("text", nargs="*")
+    p.set_defaults(run=cmd_reply)
 
     p = sub.add_parser(
         "paste",

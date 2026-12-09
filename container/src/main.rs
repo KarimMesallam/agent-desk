@@ -328,34 +328,19 @@ fn main() -> io::Result<()> {
             }
             idx if idx == s_idx => {
                 if let Ok(ev) = oper.recv(&sync_rx) {
-                    let prev_panes: std::collections::HashMap<String, String> = state
-                        .fleet
-                        .streams
-                        .values()
-                        .filter_map(|s| Some((s.session_target()?, s.pane.clone()?)))
-                        .collect();
+                    let prev_panes = snapshot_stream_panes(&state);
+                    let mut live_tmux: Option<std::collections::HashSet<String>> = None;
+                    if let SyncEvent::TmuxSessions(ref map) = ev {
+                        live_tmux = Some(map.keys().cloned().collect());
+                    }
                     let mut bell = apply_sync(ev, &mut state, &workers);
                     while let Ok(more) = sync_rx.try_recv() {
+                        if let SyncEvent::TmuxSessions(ref map) = more {
+                            live_tmux = Some(map.keys().cloned().collect());
+                        }
                         bell = BellKind::merge(bell, apply_sync(more, &mut state, &workers));
                     }
-                    // Evict any cached PTY view whose stream was parked/stopped/removed externally
-                    // or whose underlying tmux pane ID changed (recreated with the same name).
-                    let live_sessions: std::collections::HashSet<String> = state
-                        .fleet
-                        .streams
-                        .values()
-                        .filter(|s| s.is_open_live())
-                        .filter_map(|s| {
-                            let sess = s.session_target()?;
-                            if let (Some(prev), Some(cur)) = (prev_panes.get(&sess), s.pane.as_ref())
-                                && prev != cur
-                            {
-                                return None;
-                            }
-                            Some(sess)
-                        })
-                        .collect();
-                    pty_pool.retain_views(|sess| live_sessions.contains(sess));
+                    evict_stale_pty_views(&mut pty_pool, &state, &prev_panes, live_tmux.as_ref());
                     if let Some(kind) = bell {
                         sound.play(kind);
                     }
@@ -548,6 +533,7 @@ fn apply_action_outcome(
     if let Some(usage) = outcome.usage {
         state.fleet.apply_usage(usage);
     }
+    let prev_panes = snapshot_stream_panes(state);
     let (snap, _) = read_local_snapshot(tmux);
     let snap_projects_empty = snap.projects.is_empty();
     if !state.fleet.desk_connected {
@@ -588,6 +574,7 @@ fn apply_action_outcome(
         }
         state.fleet.sync_numbers_for_project_order();
     }
+    evict_stale_pty_views(pty_pool, state, &prev_panes, None);
     if let Some((id, target)) = outcome.open_stream {
         let should_focus = if outcome.only_focus_if_still_active {
             state.modal.is_none()
@@ -760,6 +747,47 @@ fn stream_transition_bell(prev: &StreamInfo, next: &StreamInfo) -> Option<BellKi
     }
 }
 
+fn snapshot_stream_panes(state: &AppState) -> HashMap<String, String> {
+    state
+        .fleet
+        .streams
+        .values()
+        .filter_map(|s| Some((s.session_target()?, s.pane.clone()?)))
+        .collect()
+}
+
+/// Evict any cached grouped PTY view whose stream became non-live externally, whose underlying
+/// tmux pane ID changed (parked and recreated with the same name), or whose tmux session is
+/// absent from a fresh `TmuxSessions` scan.
+fn evict_stale_pty_views(
+    pty_pool: &mut PtyPool,
+    state: &AppState,
+    prev_panes: &HashMap<String, String>,
+    live_tmux_sessions: Option<&std::collections::HashSet<String>>,
+) {
+    let keep_sessions: std::collections::HashSet<String> = state
+        .fleet
+        .streams
+        .values()
+        .filter(|s| s.is_open_live())
+        .filter_map(|s| {
+            let sess = s.session_target()?;
+            if let Some(live_tmux) = live_tmux_sessions
+                && !live_tmux.contains(&sess)
+            {
+                return None;
+            }
+            if let (Some(prev), Some(cur)) = (prev_panes.get(&sess), s.pane.as_ref())
+                && prev != cur
+            {
+                return None;
+            }
+            Some(sess)
+        })
+        .collect();
+    pty_pool.retain_views(|sess| keep_sessions.contains(sess));
+}
+
 fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<BellKind> {
     let hovered_rail_row = if state.focus == FocusTarget::Rail {
         state.rail_row_at(state.rail_cursor)
@@ -888,7 +916,12 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
         }
         SyncEvent::UsageChanged(u) => state.fleet.apply_usage(u),
         SyncEvent::AlarmChanged(a) => state.fleet.alarm = a,
-        SyncEvent::DirectivesChanged(n) => state.fleet.directives_open = n,
+        SyncEvent::DirectivesChanged { open, queued } => {
+            state.fleet.directives_open = open;
+            if let Some(q) = queued {
+                state.fleet.queued_directives = q;
+            }
+        }
         SyncEvent::DeskConnected(ok) => state.fleet.desk_connected = ok,
         SyncEvent::UpdateAvailable(ver) => state.fleet.update_available = ver,
         SyncEvent::TmuxSessions(sessions) => {
@@ -3224,17 +3257,27 @@ fn handle_inspector_key(
             }
         }
         KeyCode::Char('x') if state.inspector_tab == InspectorTab::Overview => {
-            if let Some(stream_id) = state.active_stream_id().map(str::to_string)
-                && let Some(req) = state.fleet.request_for_stream(&stream_id).cloned()
-            {
-                state.fleet.requests.remove(&req.id);
-                state.toast = Some(Toast::working(format!(
-                    "Dismissing question for {stream_id}…"
-                )));
-                let _ = workers.action_tx.try_send(ActionCmd::DismissRequest {
-                    req_id: req.id,
-                    stream_id,
-                });
+            if let Some(stream_id) = state.active_stream_id().map(str::to_string) {
+                if let Some(req) = state.fleet.request_for_stream(&stream_id).cloned() {
+                    state.fleet.requests.remove(&req.id);
+                    state.toast = Some(Toast::working(format!(
+                        "Dismissing question for {stream_id}…"
+                    )));
+                    let _ = workers.action_tx.try_send(ActionCmd::DismissRequest {
+                        req_id: req.id,
+                        stream_id,
+                    });
+                } else if let Some(q) = state.fleet.queued_directive_for_stream(&stream_id).cloned()
+                {
+                    state.fleet.queued_directives.retain(|item| item.id != q.id);
+                    state.toast = Some(Toast::working(format!(
+                        "Cancelling queued directive for {stream_id}…"
+                    )));
+                    let _ = workers.action_tx.try_send(ActionCmd::CancelDirective {
+                        id: q.id,
+                        stream_id,
+                    });
+                }
             }
         }
         _ => {}
@@ -8522,5 +8565,145 @@ mod tests {
         config::set_test_config_path(None);
         config::apply_in_memory(config::UserConfig::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_directive_renders_rail_badge_inspector_preview_and_x_cancels() {
+        let mut st = sample_state();
+        let (a_tx, a_rx) = bounded(4);
+        let (g_tx, _g_rx) = bounded(4);
+        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        let target_id = st.active_stream_id().unwrap().to_string();
+        let q = crate::model::QueuedDirective {
+            id: "del-123".into(),
+            directive_id: "dir-456".into(),
+            stream_id: target_id.clone(),
+            from: Some("proj/sender".into()),
+            read_only: true,
+            hop: Some(1),
+            summary: "Exact response schema?".into(),
+            text: "(From proj/sender · hop 1/2 · READ-ONLY QUESTION)\nExact response schema?".into(),
+            inserted_at: None,
+        };
+        apply_sync(
+            SyncEvent::DirectivesChanged {
+                open: 1,
+                queued: Some(vec![q]),
+            },
+            &mut st,
+            &workers,
+        );
+        assert!(st.fleet.has_queued_directive(&target_id));
+
+        // Rail shows subtle ✉ badge and Inspector Overview renders the 2-line preview with `x cancel`.
+        let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        term.draw(|f| {
+            let chunks = ratatui::layout::Layout::horizontal([
+                ratatui::layout::Constraint::Length(34),
+                ratatui::layout::Constraint::Fill(1),
+            ])
+            .split(f.area());
+            ui::rail::render(f, chunks[0], &mut st);
+            ui::inspector::render(f, chunks[1], &mut st);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..36 {
+            for x in 0..140 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("✉ "), "expected Rail ✉ badge in:\n{screen}");
+        assert!(
+            screen.contains("✉ QUEUED (from proj/sender · ask · hop 1/2) — x cancel"),
+            "expected queued preview header in:\n{screen}"
+        );
+        assert!(screen.contains("Exact response schema?"));
+
+        // Focusing Inspector Overview and pressing `x` cancels the queued directive.
+        st.focus = FocusTarget::Inspector;
+        st.inspector_tab = InspectorTab::Overview;
+        handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(!st.fleet.has_queued_directive(&target_id));
+        match a_rx.try_recv().expect("CancelDirective dispatched") {
+            ActionCmd::CancelDirective { id, stream_id } => {
+                assert_eq!(id, "del-123");
+                assert_eq!(stream_id, target_id);
+            }
+            other => panic!("expected CancelDirective, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn phoenix_stream_changed_preserves_pane_and_evict_stale_views_handles_pane_change_and_missing_tmux() {
+        let mut st = sample_state();
+        let (a_tx, _a_rx) = bounded(4);
+        let (g_tx, _g_rx) = bounded(4);
+        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let stream_id = st.active_stream_id().unwrap().to_string();
+        let sess_name = st.fleet.streams[&stream_id].session_target().unwrap();
+
+        // Set initial pane %10 on the active live stream.
+        st.fleet.streams.get_mut(&stream_id).unwrap().pane = Some("%10".into());
+
+        // Phoenix SSE StreamChanged arrives with `pane: None` — `preserve_local_fields` must keep `%10`.
+        let mut sse_update = st.fleet.streams[&stream_id].clone();
+        sse_update.pane = None;
+        sse_update.doing = Some("working".into());
+        apply_sync(SyncEvent::StreamChanged(sse_update), &mut st, &workers);
+        assert_eq!(st.fleet.streams[&stream_id].pane.as_deref(), Some("%10"));
+
+        // Now test real eviction against a live isolated tmux view when pane changes (%10 -> %25)
+        // and when TmuxSessions no longer contains the session.
+        let sock = format!("desk-evict-test-{}", std::process::id());
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &sock, "kill-server"])
+            .output();
+        let created = std::process::Command::new("tmux")
+            .args(["-L", &sock, "new-session", "-d", "-s", &sess_name, "sleep 30"])
+            .output()
+            .unwrap();
+        assert!(created.status.success());
+
+        let (p_tx, _p_rx) = bounded(16);
+        let mut pool = PtyPool::new(4, Some(sock.clone()), p_tx);
+        let _ = pool
+            .get_or_attach(&sess_name, 80, 24, std::slice::from_ref(&sess_name))
+            .expect("attach test view");
+        assert!(pool.get_existing(&sess_name).is_some());
+
+        // 1) Pane ID changes from %10 -> %25: evict_stale_pty_views must drop the stale cached view.
+        let prev_panes = snapshot_stream_panes(&st);
+        st.fleet.streams.get_mut(&stream_id).unwrap().pane = Some("%25".into());
+        evict_stale_pty_views(&mut pool, &st, &prev_panes, None);
+        let kept_after_pane_change = pool.get_existing(&sess_name).is_some();
+
+        // 2) Re-attach, then TmuxSessions arrives without `sess_name`: must evict immediately.
+        let _ = pool
+            .get_or_attach(&sess_name, 80, 24, std::slice::from_ref(&sess_name))
+            .expect("re-attach test view");
+        let prev_panes2 = snapshot_stream_panes(&st);
+        let empty_tmux = std::collections::HashSet::new();
+        evict_stale_pty_views(&mut pool, &st, &prev_panes2, Some(&empty_tmux));
+        let kept_after_tmux_gone = pool.get_existing(&sess_name).is_some();
+
+        pool.clear_all();
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &sock, "kill-server"])
+            .output();
+
+        assert!(!kept_after_pane_change, "stale view must be evicted when pane ID changes");
+        assert!(!kept_after_tmux_gone, "stale view must be evicted when session vanishes from TmuxSessions");
     }
 }

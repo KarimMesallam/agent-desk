@@ -82,6 +82,10 @@ pub enum ActionCmd {
         req_id: String,
         stream_id: String,
     },
+    CancelDirective {
+        id: String,
+        stream_id: String,
+    },
     SendDirective {
         text: String,
         streams: Vec<String>,
@@ -543,6 +547,12 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
             Ok(()) => ok_outcome(format!("Dismissed question for {stream_id}")),
             Err(e) => err_outcome(format!("Dismiss failed: {e}")),
         },
+        ActionCmd::CancelDirective { id, stream_id } => {
+            match desk_api::post_cancel_directive(&id) {
+                Ok(()) => ok_outcome(format!("Cancelled queued directive for {stream_id}")),
+                Err(e) => err_outcome(format!("Cancel directive failed: {e}")),
+            }
+        }
         ActionCmd::SendDirective {
             text,
             streams,
