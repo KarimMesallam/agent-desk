@@ -29,6 +29,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -4485,7 +4486,7 @@ def _detect_reply_sender(registry: dict, stream_arg: str | None) -> str:
             raise
 
     env_stream = (os.environ.get("DESK_STREAM") or "").strip()
-    if env_stream and (env_stream in registry or peer_state_path(env_stream).is_file()):
+    if env_stream and env_stream in registry:
         return env_stream
 
     pane = os.environ.get("TMUX_PANE", "").strip()
@@ -4510,6 +4511,9 @@ def _detect_reply_sender(registry: dict, stream_arg: str | None) -> str:
             for key, entry in registry.items():
                 if session_name(entry, {sess: {}}) == sess:
                     return key
+
+    if env_stream and peer_state_path(env_stream).is_file():
+        return env_stream
 
     # If invoked inside an outside Claude tab (no DESK_STREAM/TMUX_PANE match), identify it by
     # PID via `claude_agents()` rather than falling back to `cwd` (which could misroute to a
@@ -5590,16 +5594,35 @@ def _parse_agy_usage_output(out: str, now: datetime.datetime) -> list[dict]:
     return windows
 
 
+def _nobrowser_probe_env(probe_dir: Path) -> dict[str, str]:
+    """Environment for background CLI probes that prevents spawning an OAuth browser window."""
+    stub_dir = probe_dir / "nobrowser"
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("xdg-open", "wslview", "open", "sensible-browser", "x-www-browser"):
+        stub = stub_dir / name
+        if not stub.exists():
+            stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            stub.chmod(0o755)
+    false_bin = shutil.which("false") or "/usr/bin/false"
+    cur_path = os.environ.get("PATH", "")
+    return os.environ | {
+        "PATH": f"{stub_dir}:{cur_path}" if cur_path else str(stub_dir),
+        "BROWSER": false_bin,
+        "NO_BROWSER": "1",
+    }
+
+
 def _probe_live_gemini(now: datetime.datetime) -> list[dict]:
     agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
     if not Path(agy_bin).is_file():
         return []
-    # Never trigger an interactive OAuth browser login during background usage probing.
-    if not (Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file():
+    # Skip uninitialized homes (e.g. isolated test/demo HOME) without breaking macOS Keychain,
+    # Linux Secret Service, JETSKI_OAUTH_TOKEN, or DESK_AGY_HOME setups.
+    if not os.environ.get("JETSKI_OAUTH_TOKEN") and not agy_home().is_dir():
         return []
-    probe_dir = Path("/tmp/desk-usage-probe")
+    probe_dir = Path(tempfile.gettempdir()) / f"desk-usage-probe-{os.getuid()}"
     probe_dir.mkdir(parents=True, exist_ok=True)
-    probe_env = os.environ | {"BROWSER": "/bin/false", "NO_BROWSER": "1"}
+    probe_env = _nobrowser_probe_env(probe_dir)
     try:
         done = subprocess.run(
             [agy_bin, "-p", "/usage", "--output-format", "text"],

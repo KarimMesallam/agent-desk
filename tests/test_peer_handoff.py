@@ -328,7 +328,7 @@ def test_handoff_reply_alias_and_dry_run(closed_env):
 
 
 def test_hop_chaining_blocked_for_same_peer_third_peer_and_post_reply(closed_env):
-    env_base, server, _desk_home = closed_env
+    env_base, server, desk_home = closed_env
     env_alpha = env_base | {"DESK_STREAM": "proj/alpha"}
     env_beta = env_base | {"DESK_STREAM": "proj/beta"}
 
@@ -351,14 +351,29 @@ def test_hop_chaining_blocked_for_same_peer_third_peer_and_post_reply(closed_env
     assert "already handling a peer request" in chain_third.stderr
     assert len(server.received) == 1
 
-    # beta replies via `desk reply`, then CANNOT immediately start a new ask back to alpha.
+    # beta replies via `desk reply`, then CANNOT immediately chain to alpha OR gamma.
     rep = _run_desk(["reply", "Checked: {id, total_cents}"], env_beta)
     assert rep.returncode == 0, rep.stderr
     assert len(server.received) == 2
 
-    post_reply = _run_handoff(["send", "proj/alpha", "--ask"], env_beta, "One more question")
-    assert post_reply.returncode != 0
-    assert "just replied" in post_reply.stderr
+    post_reply_same = _run_handoff(["send", "proj/alpha", "--ask"], env_beta, "One more question")
+    assert post_reply_same.returncode != 0
+    assert "just replied" in post_reply_same.stderr
+    post_reply_third = _run_handoff(["send", "proj/gamma", "--ask"], env_beta, "Chain to gamma")
+    assert post_reply_third.returncode != 0
+    assert "just replied" in post_reply_third.stderr
+    assert len(server.received) == 2
+
+    # Pending unanswered reply_to blocks chaining even past the 120s cooldown (matches desk reply).
+    stale_ts = 1_700_000_000
+    (desk_home / "peer-state" / "proj%2Fgamma.json").write_text(
+        json.dumps({"from": "proj/alpha", "reply_to": "proj/alpha", "hop": 1, "ts": stale_ts}),
+        encoding="utf-8",
+    )
+    env_gamma = env_base | {"DESK_STREAM": "proj/gamma"}
+    stale_chain = _run_handoff(["send", "proj/beta", "--ask"], env_gamma, "Long task >2m chaining")
+    assert stale_chain.returncode != 0
+    assert "already handling a peer request" in stale_chain.stderr
     assert len(server.received) == 2
 
 
@@ -454,6 +469,13 @@ exit 1
     assert "sent to proj/beta" in real.stdout
     assert "standalone desk send" in real.stdout
     assert "proj/beta" in sent_log.read_text(encoding="utf-8")
+
+    # Outside a Desk stream (`sender=None`), leading `-` text passes `--` so argparse won't choke.
+    env_outside = {k: v for k, v in env.items() if k != "DESK_STREAM"}
+    dash_send = _run_handoff(["send", "proj/beta"], env_outside, "- fix failing test")
+    assert dash_send.returncode == 0, dash_send.stderr
+    log_text = sent_log.read_text(encoding="utf-8")
+    assert "-- - fix failing test" in log_text
 
 
 def test_outside_claude_tab_roundtrip_and_dry_run_snapshot_validation(closed_env):

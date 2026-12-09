@@ -2309,6 +2309,60 @@ class ContainerIntegration(unittest.TestCase):
                     desk._post_cockpit_directive("hi", "proj/alpha")
                 self.assertEqual(str(ctx.exception), "Desk refused: HTTP 502")
 
+            # 4) Live-renamed stream: stale DESK_STREAM with leftover peer-state file must NOT
+            #    shadow TMUX_PANE's renamed stream id.
+            desk.write_peer_state("proj/old", {"from": "proj/beta", "reply_to": "proj/beta", "hop": 1})
+            renamed_reg = {
+                "proj/new": {
+                    "id": "proj/new",
+                    "dir": tmp,
+                    "agent": "claude",
+                    "runner": "tmux",
+                    "history": [{"agent": "claude"}],
+                }
+            }
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"DESK_HOME": str(desk_home), "DESK_STREAM": "proj/old", "TMUX_PANE": "%9"},
+                    clear=False,
+                ),
+                mock.patch.object(
+                    desk.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout="proj/new\t\n", stderr=""),
+                ),
+                mock.patch.object(desk, "session_name", return_value="proj/new"),
+            ):
+                self.assertEqual(desk._detect_reply_sender(renamed_reg, None), "proj/new")
+
+            # 5) _probe_live_gemini works without a token file (macOS Keychain / Secret Service)
+            #    as long as agy_home() exists, prepends nobrowser stubs, and skips uninitialized homes.
+            now = desk.datetime.datetime(2026, 12, 9, 12, 0, tzinfo=desk.datetime.timezone.utc)
+            fake_agy = Path(tmp) / "agy"
+            fake_agy.write_text("#!/bin/sh\nexit 0\n")
+            fake_agy.chmod(0o755)
+            agy_dir = Path(tmp) / "agy-home"
+            with (
+                mock.patch.dict(os.environ, {"DESK_AGY_HOME": str(agy_dir)}, clear=False),
+                mock.patch.object(desk.shutil, "which", side_effect=lambda n: str(fake_agy) if n == "agy" else "/usr/bin/false"),
+                mock.patch.object(desk.subprocess, "run") as run_mock,
+            ):
+                os.environ.pop("JETSKI_OAUTH_TOKEN", None)
+                self.assertEqual(desk._probe_live_gemini(now), [])
+                run_mock.assert_not_called()
+
+                agy_dir.mkdir()
+                run_mock.return_value = subprocess.CompletedProcess(
+                    [], 0, stdout="Gemini\t5-hour Remaining\t80%\t2h 0m\n", stderr=""
+                )
+                windows = desk._probe_live_gemini(now)
+                self.assertEqual(len(windows), 1)
+                self.assertEqual(windows[0]["used"], 20)
+                env_passed = run_mock.call_args.kwargs["env"]
+                self.assertEqual(env_passed["NO_BROWSER"], "1")
+                self.assertTrue(env_passed["PATH"].split(":")[0].endswith("/nobrowser"))
+
     def test_capture_screens_parses_batched_panes(self):
         def fake_tmux(*args, check=True):
             sentinel = args[2].replace("%%", "%")[: -len("%1")]

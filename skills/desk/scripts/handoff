@@ -229,9 +229,17 @@ def cmd_list(_: argparse.Namespace) -> None:
 
 def rpc(script: Path, expression: str) -> str:
     env = os.environ | {"ELIXIR_ERL_OPTIONS": "+fnu", "LANG": "C.UTF-8"}
-    done = subprocess.run(
-        [str(script), "rpc", expression], capture_output=True, text=True, check=False, timeout=60, env=env
-    )
+    try:
+        done = subprocess.run(
+            [str(script), "rpc", expression],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise Refused("Desk did not answer (timed out)") from exc
     if done.returncode != 0:
         raise Refused(f"Desk did not answer: {(done.stderr or done.stdout).strip()[-300:]}")
     return done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
@@ -267,6 +275,13 @@ def post_cockpit_directive(
         try:
             with urllib.request.urlopen(req, timeout=5) as resp:
                 snap = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                data = json.loads(exc.read().decode("utf-8"))
+                err = (data.get("error") if isinstance(data, dict) else None) or f"HTTP {exc.code}"
+            except Exception:  # noqa: BLE001
+                err = f"HTTP {exc.code}"
+            raise Refused(f"Desk refused: {err}") from exc
         except (OSError, ValueError, TimeoutError):
             return False
         reachable = any(
@@ -374,7 +389,9 @@ def cmd_send(args: argparse.Namespace) -> None:
         )
         raw_pending = my_state.get("reply_to")
         pending_from = raw_pending.strip() if isinstance(raw_pending, str) else ""
-        if pending_from and in_hop >= 1 and (now_s - in_ts) <= PEER_PINGPONG_TTL:
+        # While an incoming peer request is still unanswered (matching `desk reply`, which has no TTL),
+        # refuse chaining another `handoff send` regardless of elapsed time.
+        if pending_from and in_hop >= 1:
             if row["id"] == pending_from:
                 raise Refused(
                     f"hop limit ({in_hop}/{PEER_MAX_HOP}): {sender} has a pending peer request from {pending_from}; "
@@ -397,14 +414,11 @@ def cmd_send(args: argparse.Namespace) -> None:
             if isinstance(raw_replied_at, int) and not isinstance(raw_replied_at, bool)
             else 0
         )
-        if (
-            replied_at
-            and (now_s - replied_at) <= PEER_PINGPONG_TTL
-            and my_state.get("from") == row["id"]
-        ):
+        if replied_at and (now_s - replied_at) <= PEER_PINGPONG_TTL:
+            peer_to = my_state.get("from") or "a peer"
             raise Refused(
-                f"hop limit reached ({PEER_MAX_HOP}/{PEER_MAX_HOP}): {sender} just replied to {row['id']}; "
-                "report to the user instead of starting another round-trip (or pass --force-human if explicitly asked)"
+                f"hop limit reached ({PEER_MAX_HOP}/{PEER_MAX_HOP}): {sender} just replied to {peer_to}; "
+                "report to the user instead of chaining another peer send (or pass --force-human if explicitly asked)"
             )
 
     if want_reply and not sender:
@@ -440,7 +454,13 @@ def cmd_send(args: argparse.Namespace) -> None:
         dry_run=args.dry_run,
     )
     if not via_desk:
-        rel = release() if cockpit_url() is not None else None
+        # Only fall back to local Phoenix release RPC in the default un-isolated environment;
+        # never bypass an explicit DESK_URL or DESK_HOME isolation boundary.
+        rel = (
+            release()
+            if (os.environ.get("DESK_URL") is None and not os.environ.get("DESK_HOME"))
+            else None
+        )
         if rel is not None:
             encoded = base64.b64encode(final_text.encode()).decode()
             act = (
@@ -468,7 +488,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                     cmd = [str(desk_cli()), "send", row["id"]]
                     if args.now:
                         cmd.append("--interrupt")
-                    cmd.append(final_text)
+                    cmd += ["--", final_text]
                     done = subprocess.run(cmd, capture_output=True, text=True, check=False)
                     if done.returncode != 0:
                         raise Refused((done.stderr or done.stdout).strip() or "desk send failed")
