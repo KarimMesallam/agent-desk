@@ -1706,6 +1706,9 @@ def kill_grouped_views(target: str) -> None:
             target_groups.add(group)
     for name, group in rows:
         if name.startswith(VIEW_PREFIX) and group in target_groups:
+            # Detach explicitly first: when tmux has `detach-on-destroy off` globally,
+            # `kill-session` alone silently migrates the Desk TUI client onto another session.
+            tmux("detach-client", "-s", "=" + name, check=False)
             tmux("kill-session", "-t", "=" + name, check=False)
 
 

@@ -328,10 +328,34 @@ fn main() -> io::Result<()> {
             }
             idx if idx == s_idx => {
                 if let Ok(ev) = oper.recv(&sync_rx) {
+                    let prev_panes: std::collections::HashMap<String, String> = state
+                        .fleet
+                        .streams
+                        .values()
+                        .filter_map(|s| Some((s.session_target()?, s.pane.clone()?)))
+                        .collect();
                     let mut bell = apply_sync(ev, &mut state, &workers);
                     while let Ok(more) = sync_rx.try_recv() {
                         bell = BellKind::merge(bell, apply_sync(more, &mut state, &workers));
                     }
+                    // Evict any cached PTY view whose stream was parked/stopped/removed externally
+                    // or whose underlying tmux pane ID changed (recreated with the same name).
+                    let live_sessions: std::collections::HashSet<String> = state
+                        .fleet
+                        .streams
+                        .values()
+                        .filter(|s| s.is_open_live())
+                        .filter_map(|s| {
+                            let sess = s.session_target()?;
+                            if let (Some(prev), Some(cur)) = (prev_panes.get(&sess), s.pane.as_ref())
+                                && prev != cur
+                            {
+                                return None;
+                            }
+                            Some(sess)
+                        })
+                        .collect();
+                    pty_pool.retain_views(|sess| live_sessions.contains(sess));
                     if let Some(kind) = bell {
                         sound.play(kind);
                     }

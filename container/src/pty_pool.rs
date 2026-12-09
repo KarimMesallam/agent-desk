@@ -140,6 +140,10 @@ impl LivePty {
             "destroy-unattached",
             "on",
             ";",
+            "set-option",
+            "detach-on-destroy",
+            "on",
+            ";",
             "resize-window",
             "-A",
             ";",
@@ -523,6 +527,15 @@ impl PtyPool {
         self.views.remove(session_name);
     }
 
+    /// Drop any cached grouped view whose predicate returns `false` (e.g. parked/stopped/removed
+    /// externally or recreated with a new tmux pane ID).
+    pub fn retain_views<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.views.retain(|sess, _| keep(sess));
+    }
+
     /// Earliest pending DEC 2026 sync-update timeout deadline across all live PTYs.
     pub fn next_sync_deadline(&self) -> Option<Instant> {
         self.views
@@ -876,6 +889,85 @@ mod tests {
             "attaching to missing session created a phantom view: {listed:?} (res ok={})",
             res.is_ok()
         );
+    }
+
+    #[test]
+    fn grouped_view_detaches_instead_of_migrating_when_detach_on_destroy_is_off() {
+        let sock = format!("desk-dod-test-{}", std::process::id());
+        let _ = tmux(&sock, &["kill-server"]);
+        assert!(tmux(&sock, &["new-session", "-d", "-s", "t/other", "sleep 30"]).status.success());
+        // Reproduce user tmux.conf setting `detach-on-destroy off`.
+        assert!(tmux(&sock, &["set-option", "-g", "detach-on-destroy", "off"]).status.success());
+        assert!(tmux(&sock, &["new-session", "-d", "-s", "t/victim", "sleep 30"]).status.success());
+
+        let (tx, _rx) = crossbeam_channel::bounded(32);
+        let mut pool = PtyPool::new(4, Some(sock.clone()), tx);
+        let pty = pool
+            .get_or_attach("t/victim", 80, 24, &["t/victim".to_string()])
+            .expect("attach victim view");
+
+        // Wait for the grouped `_desk_v_*` view to appear.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut view_name: Option<String> = None;
+        while Instant::now() < deadline {
+            let out = String::from_utf8_lossy(
+                &tmux(&sock, &["list-sessions", "-F", "#{session_name}"]).stdout,
+            )
+            .to_string();
+            if let Some(v) = out.lines().find(|l| l.starts_with("_desk_v_")) {
+                view_name = Some(v.to_string());
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let view_name = view_name.expect("grouped _desk_v_* view created");
+
+        // Simulate `desk park` killing the grouped view and target session while `t/other` survives.
+        let _ = tmux(&sock, &["kill-session", "-t", &format!("={view_name}")]);
+        let _ = tmux(&sock, &["kill-session", "-t", "=t/victim"]);
+
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < exit_deadline && pty.is_alive() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let clients = String::from_utf8_lossy(
+            &tmux(&sock, &["list-clients", "-F", "#{session_name}"]).stdout,
+        )
+        .trim()
+        .to_string();
+
+        assert!(
+            !pty.is_alive(),
+            "view PTY stayed alive after park instead of detaching (clients: {clients:?})"
+        );
+        assert!(
+            clients.is_empty(),
+            "tmux migrated the Desk view client onto another session: {clients:?}"
+        );
+
+        // Recreate t/victim and verify get_or_attach binds to the new t/victim (not t/other).
+        assert!(tmux(&sock, &["new-session", "-d", "-s", "t/victim", "sleep 30"]).status.success());
+        let pty2 = pool
+            .get_or_attach("t/victim", 80, 24, &["t/victim".to_string()])
+            .expect("re-attach recreated victim");
+        let re_deadline = Instant::now() + Duration::from_secs(3);
+        let mut reattached_group = String::new();
+        while Instant::now() < re_deadline {
+            reattached_group = String::from_utf8_lossy(
+                &tmux(&sock, &["list-clients", "-F", "#{session_group}"]).stdout,
+            )
+            .trim()
+            .to_string();
+            if reattached_group == "t/victim" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(pty2.is_alive());
+        assert_eq!(reattached_group, "t/victim");
+
+        pool.clear_all();
+        let _ = tmux(&sock, &["kill-server"]);
     }
 
     #[test]
