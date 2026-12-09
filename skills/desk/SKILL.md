@@ -83,14 +83,16 @@ desk usage --refresh    # actively probe live agy/Claude/Codex quotas instead of
    - nothing related → step 4 (new stream);
    - two plausible targets, or work spanning projects → ask the user, naming the candidates;
    - the `*` row → the work belongs in this session.
-3. **Directive.** Write the brief (below) and send it:
+3. **Directive & peer reply.** Write the brief (below) and send it:
    ```sh
-   handoff send <target> <<'EOF'
+   handoff send <target> [--reply | --ask] <<'EOF'
    <brief>
    EOF
    ```
-   Delivered at the agent's next pause when Desk server is active (or via `desk send` in standalone mode). Add
-   `--now` only when requested or the agent is heading the wrong way. Done when `handoff` prints `queued` or `sent`.
+   - `--reply` stamps `hop 1/2` so the target can send back a concise result via `desk reply "<summary>"` (or `handoff reply`).
+   - `--ask` implies `--reply` and marks a **read-only question** (do not edit files; answer via `desk reply`).
+   - **Max hop = 2:** a `hop 2/2` reply cannot auto-reply or chain another peer send — report to the user instead.
+   - Delivered at the agent's next pause when Desk server is active (or via `desk send` in standalone mode; peer directives never use `--now` unless explicitly requested). Done when `handoff` prints `queued` or `sent`.
 4. **New project / new stream.** `desk project` lists registered projects; use the deepest folder holding the
    work. Register a new folder with `desk project <name> <folder>` (add `--mkdir` to create a missing folder;
    users can also press `Alt+N` or click `[+proj]` in the TUI). Name the stream in lowercase (`a-z`, `0-9`,
@@ -109,7 +111,7 @@ desk usage --refresh    # actively probe live agy/Claude/Codex quotas instead of
 
 The receiver has none of this conversation, and every word enters its context:
 
-- Open with `(From <project>/<stream or folder>.)`, then the goal and a checkable done condition.
+- State the goal and a checkable done condition (`handoff send` stamps `From` automatically).
 - Carry only what it cannot discover from files: decisions made, constraints, reasons. Point to paths instead
   of pasting contents.
 - Stay under 300 words; put longer detail in a file the brief names.

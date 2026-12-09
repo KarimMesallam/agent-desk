@@ -34,8 +34,9 @@ When the user puts you in charge of coordinating or autopiloting specific stream
 4. **Isolate concurrent edits.** Before starting a second live stream in the same project checkout, pass
    `--worktree` (Claude-like harnesses) or coordinate sequential turns so two agents never overwrite each
    other's working tree.
-5. **Steer cleanly.** Send follow-up instructions via `handoff send <stream>`. Reserve `--now` for correcting
-   a runaway or wrong-direction turn.
+5. **Steer cleanly.** Send follow-up instructions via `handoff send <stream> [--reply|--ask]` (`--reply`
+   gets a `desk reply` back at `hop 2/2`; `--ask` is read-only). Reserve `--now` for explicitly correcting
+   a runaway turn.
 6. **Escalate human-only boundaries immediately — never improvise around them:**
    - Local `sudo`, package installs, service restarts, or interactive logins → `desk shell <stream> --note "..." --cmd "..."`
      so the user gets a staged terminal right on that stream.
@@ -56,7 +57,7 @@ confirmed by command output, and any human blocker is explicitly surfaced to the
 |------|---------|
 | List / register project | `desk project` / `desk project <name> <folder> [--mkdir] [--runner tmux\|aoe]` |
 | Start stream | `desk new <project> <stream> [--agent <a\>] [--worktree] [--yolo] -- "<brief>"` |
-| Send directive | `handoff send <stream> [--now] <<'EOF' ... EOF` |
+| Send directive / reply | `handoff send <stream> [--reply\|--ask\|--now] <<'EOF' ... EOF` / `desk reply "<msg>"` |
 | Raw terminal input | `desk send <stream> [--interrupt] "<text>"` |
 | Read live screen | `desk capture <stream> --lines 40` |
 | Open companion shell | `desk shell [stream] --note "<why>" --cmd "<single-line cmd>"` |
