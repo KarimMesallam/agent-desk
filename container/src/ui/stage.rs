@@ -737,14 +737,18 @@ pub fn render_companion_shell(
         let right_w = paste_w + send_w + dis_w;
 
         let mut left_text = String::from(" ⌘ ");
+        if req.watch_spec().is_some() {
+            left_text.push_str("Shares output · ");
+        }
+        if has_cmd {
+            left_text.push_str("$ ");
+            left_text.push_str(&sanitized);
+            left_text.push_str("  │  ");
+        }
         if !req.note.is_empty() {
             left_text.push_str(&req.note);
         } else {
             left_text.push_str("Agent requested terminal");
-        }
-        if has_cmd {
-            left_text.push_str("  │  $ ");
-            left_text.push_str(&sanitized);
         }
         let max_left = inner.width.saturating_sub(right_w + 1) as usize;
         let truncated_left = truncate_cols(&left_text, max_left);

@@ -319,7 +319,7 @@ impl ShellRequest {
             on_done: self.on_done,
             staged: !self.sanitized_cmd().is_empty(),
         };
-        (spec.is_active() && !self.launch.is_empty()).then_some(spec)
+        (spec.staged && spec.is_active() && !self.launch.is_empty()).then_some(spec)
     }
 
     /// Strip any newline/carriage-return bytes so staging a command can NEVER auto-execute it.

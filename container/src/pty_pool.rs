@@ -208,6 +208,9 @@ impl LivePty {
         rows: u16,
         notify: Sender<PtyNotice>,
     ) -> Result<Self, String> {
+        // Only arm watches on shells with command boundaries. The PTY test
+        // supplies those markers explicitly.
+        let mut integrated = cfg!(test) || shell_kind == Some("powershell");
         let mut cmd = if shell_kind == Some("powershell") {
             let ps_exe = Self::resolve_powershell_exe();
             let mut c = CommandBuilder::new(&ps_exe);
@@ -242,6 +245,7 @@ impl LivePty {
                 && shell_base == "bash"
                 && let Some(rc) = crate::shell_watch::ensure_bash_init_file()
             {
+                integrated = true;
                 c.arg("--rcfile");
                 c.arg(rc);
                 c.arg("-i");
@@ -254,6 +258,7 @@ impl LivePty {
                 {
                     c.env("DESK_ORIG_ZDOTDIR", orig);
                 }
+                integrated = true;
                 c.env("ZDOTDIR", zdir);
                 c.arg("-i");
             } else {
@@ -271,7 +276,7 @@ impl LivePty {
         cmd.env("DISABLE_AUTO_UPDATE", "true");
         cmd.env("DESK_UI", "1");
 
-        Self::spawn(key, cmd, cols, rows, notify, true)
+        Self::spawn(key, cmd, cols, rows, notify, integrated)
     }
 
     fn spawn(

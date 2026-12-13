@@ -6251,6 +6251,8 @@ def cmd_send(args: argparse.Namespace) -> None:
     registry = read_json(registry_file())
     sessions = open_sessions()
     text = " ".join(args.text)
+    if getattr(args, "if_idle", False) and (not args.if_launch or args.interrupt):
+        raise Refused("--if-idle requires --if-launch without --interrupt")
     try:
         guard = getattr(args, "if_launch", None)
         if guard:
@@ -6275,6 +6277,13 @@ def cmd_send(args: argparse.Namespace) -> None:
         if runner_of(entry) == "tmux" and agent_exited(sessions[name]):
             print(f"skipped {entry['id']}: its agent has exited")
             continue
+        if getattr(args, "if_idle", False):
+            sessions = open_sessions()
+            if name not in sessions or not screen_of(entry, sessions).strip():
+                raise Refused("Cannot verify the agent prompt. Shell output withheld.")
+            state, _ = state_of(entry, sessions, claude_agents())
+            if state != "idle":
+                raise Refused(f"Agent is {state}. Wait for idle and use Alt+e to share output.")
         type_into(agent_pane(entry["id"]), text, args.interrupt)
         clear_interrupted_streams([entry["id"]])
         print(f"sent to {entry['id']}")
@@ -7049,6 +7058,8 @@ def cmd_shell(args: argparse.Namespace) -> None:
         if not expect or not any(part.strip() for part in expect.split("|")):
             raise Refused("--expect pattern cannot be empty")
     on_done = bool(getattr(args, "on_done", False))
+    if (expect or on_done) and not cmd:
+        raise Refused("Automatic output sharing requires --cmd. Use Alt+e to share manually.")
     use_windows = bool(getattr(args, "windows", False))
     if use_windows:
         if not _is_wsl():
@@ -10039,6 +10050,7 @@ def parser() -> argparse.ArgumentParser:
         "--interrupt", action="store_true", help="stop the agent's current turn first"
     )
     p.add_argument("--if-launch", help="deliver only to this exact stream launch")
+    p.add_argument("--if-idle", action="store_true", help="withhold a launch-guarded send unless the stream is idle")
     p.set_defaults(run=cmd_send)
 
     p = sub.add_parser(

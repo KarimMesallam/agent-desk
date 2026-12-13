@@ -254,23 +254,12 @@ fn find_win_ffmpeg() -> Option<String> {
         }
     }
     const CANDIDATES: &[&str] = &[
-        "/mnt/c/Program Files (x86)/Common Files/AutoPod/ffmpeg/bin/ffmpeg.exe",
         "/mnt/c/Program Files/ffmpeg/bin/ffmpeg.exe",
         "/mnt/c/ffmpeg/bin/ffmpeg.exe",
     ];
     for c in CANDIDATES {
         if Path::new(c).is_file() {
             return Some((*c).to_string());
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir("/mnt/c/Users") {
-        for ent in entries.flatten() {
-            let p = ent
-                .path()
-                .join("AppData/Local/Microsoft/WinGet/Links/ffmpeg.exe");
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
-            }
         }
     }
     None

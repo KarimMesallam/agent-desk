@@ -721,6 +721,7 @@ if [ -n "${DESK_ORIG_ZDOTDIR:-}" ]; then
 else
   unset ZDOTDIR
 fi
+unset DESK_ORIG_ZDOTDIR
 [ -f "${ZDOTDIR:-$HOME}/.zshenv" ] && . "${ZDOTDIR:-$HOME}/.zshenv"
 [ -f "${ZDOTDIR:-$HOME}/.zshrc" ] && . "${ZDOTDIR:-$HOME}/.zshrc"
 __desk_in_cmd=0

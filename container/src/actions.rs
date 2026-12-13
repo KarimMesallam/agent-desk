@@ -749,7 +749,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
         } => {
             let mut args = vec!["send".into(), stream_id.clone()];
             if let Some(token) = launch {
-                args.extend(["--if-launch".into(), token]);
+                args.extend(["--if-launch".into(), token, "--if-idle".into()]);
             }
             args.extend(["--".into(), text]);
             match run_desk(bin, &args) {

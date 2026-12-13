@@ -143,11 +143,30 @@ def test_failed_launch_restore_and_replacement(isolated):
     assert desk.read_json(desk.registry_file())["app/demo"]["parked"]
 
 
+@pytest.mark.parametrize("state", ["busy", "needs you: approve", "open", "idle"])
+def test_shell_output_requires_idle_launch(isolated, state):
+    fake_agent(isolated, "pi")
+    cli("new", "app", "share", "--agent", "pi")
+    row = desk.read_json(desk.registry_file())["app/share"]
+    token = desk.launch_key(row)
+    with (
+        patch.object(desk, "state_of", return_value=(state, "")),
+        patch.object(desk, "screen_of", return_value="prompt"),
+        patch.object(desk, "claude_agents", return_value={}),
+        patch.object(desk, "type_into") as paste,
+    ):
+        result = desk.main(["send", "app/share", "--if-launch", token, "--if-idle", "--", "output"])
+        assert (result == 0) == (state == "idle")
+        assert paste.call_count == int(state == "idle")
+
+
 def test_stale_sends_collisions_and_request_lifetime(isolated):
     fake_agent(isolated, "pi")
     cli("new", "app", "a.b", "--agent", "pi")
     cli("new", "app", "a_b", "--agent", "pi", success=False)
     cli("send", "app/a.b", "danger", "--if-launch", "stale", success=False)
+    cli("shell", "app/a.b", "--on-done", success=False)
+    cli("shell", "app/a.b", "--expect", "ready", success=False)
     cli("shell", "app/a.b", "--cmd", "one")
     cli("shell", "app/a.b", "--cmd", "two")
     assert len(list(desk.shell_requests_dir().glob("*.json"))) == 2
