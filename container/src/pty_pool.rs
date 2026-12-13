@@ -113,7 +113,32 @@ pub struct LivePty {
     shell_tracker: Option<Arc<Mutex<crate::shell_watch::ShellStreamTracker>>>,
 }
 
+#[cfg(test)]
+const TEST_SHELL_PROMPT: &str = "desk-test-ready>";
+
 impl LivePty {
+    #[cfg(test)]
+    pub fn wait_for_test_prompt(&self) {
+        // A redraw alone can be partial startup output. Wait until the interactive
+        // test shell has rendered its prompt before feeding it input.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let screen: String = self
+                .term
+                .lock()
+                .unwrap()
+                .renderable_content()
+                .display_iter
+                .map(|cell| cell.c)
+                .collect();
+            if screen.contains(TEST_SHELL_PROMPT) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("interactive test shell did not render {TEST_SHELL_PROMPT} in 5 seconds");
+    }
+
     /// Attach to an existing durable tmux session through an ephemeral zero-chrome grouped view:
     /// `status off` + `destroy-unattached on`.
     pub fn attach_tmux_view(
@@ -241,6 +266,8 @@ impl LivePty {
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             let mut c = CommandBuilder::new(&shell);
+            #[cfg(test)]
+            c.env("PS1", TEST_SHELL_PROMPT);
             if !cfg!(test)
                 && shell_base == "bash"
                 && let Some(rc) = crate::shell_watch::ensure_bash_init_file()
@@ -962,6 +989,8 @@ mod tests {
         let shell = pool
             .get_or_spawn_shell("desk/test", "/tmp", None, 90, 24)
             .expect("spawn companion shell");
+
+        shell.wait_for_test_prompt();
 
         // Emit OSC 52 ("desk-ok" -> ZGVzay1vaw==) directly from shell into the PTY.
         shell.write_bytes(b"printf '\\033]52;c;ZGVzay1vaw==\\007'\r");
