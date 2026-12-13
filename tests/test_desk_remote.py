@@ -491,7 +491,9 @@ class Move(OutsideDesk):
         self.assertIn("t/bots", desk.open_sessions())
         entry = desk.read_json(desk.registry_file())["t/bots"]
         self.assertEqual(entry["history"][0]["conversation"], "9f8e7d6c-tab")
-        self.assertEqual(entry["dir"], str(Path(self.home.name).resolve()))
+        # macOS can spell this same project as /var/... or /private/var/...
+        self.assertTrue(Path(entry["dir"]).is_absolute())
+        self.assertTrue(Path(entry["dir"]).samefile(self.home.name))
 
     def test_without_a_name_the_stream_is_named_after_its_title(self):
         code, said = self.run_desk("move", "a tab", "t")

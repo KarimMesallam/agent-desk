@@ -7646,7 +7646,7 @@ mod tests {
             action_tx: a_tx,
             git_tx: g_tx,
         };
-        let (p_tx, _p_rx) = bounded(4);
+        let (p_tx, p_rx) = bounded(64);
         let mut pool = PtyPool::new(2, None, p_tx);
 
         // 1) Request on the ACTIVE stream opens Companion Shell immediately with banner & sanitized cmd.
@@ -7836,6 +7836,15 @@ mod tests {
                 .watch_status()
                 .is_none()
         );
+        // Wait for this interactive shell's first output before typing into its PTY.
+        // On macOS a shell can still be initializing its terminal after the UI draws.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let notice = p_rx.recv_deadline(deadline).expect("shell startup output");
+            if matches!(notice, PtyNotice::Redraw(key) if key == "shell:acme/watch") {
+                break;
+            }
+        }
         paste_active_shell_cmd(&mut st, &pool);
         term.draw(|f| {
             ui::draw(f, &mut st, &mut pool);
