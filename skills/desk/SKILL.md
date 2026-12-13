@@ -33,26 +33,28 @@ terminal — open this stream's `Alt+t` Companion Shell directly inside the Desk
 - **Interactive TUIs / REPLs** (`git rebase -i`, `git add -p`, `psql`/`mysql`)
 
 ```sh
-desk shell --note "<short reason>" --cmd "<single runnable command>"
+desk shell --note "<short reason>" --cmd "<single runnable command>" [--expect "<pat1|pat2>"] [--on-done]
 ```
 
+- **Two-way output wake-back (`--expect` / `--on-done`):** pass `--expect "<pattern>"` (case-insensitive `|` alternatives, `*` wildcards) to auto-deliver matching output back to this stream, and/or `--on-done` to reply with output + exit code once the command finishes.
+  - **Never poll or block waiting for the user:** stage the command with `--expect` / `--on-done` and end your turn cleanly. The watcher stays armed at 0 CPU until the user runs it (seconds or hours later), ignores staged-command echo, redacts tokens, and wakes this stream automatically via `desk send`. Users can also push output manually anytime with `Alt+e` / `[Send Alt+e]`.
 - **Windows UAC / `winget` / native Windows commands (WSL2):** pass `--windows` (`-W`) to open this stream's
   **`Alt+t` Companion Shell running native Windows PowerShell (`powershell.exe`)** right inside Desk (stages
   the command without executing it, and triggers Windows UAC dialogs natively when the user presses Enter):
   ```sh
-  desk shell --windows --note "Install Blender via winget" --cmd "winget install -e --id BlenderFoundation.Blender"
+  desk shell --windows --note "Install Blender via winget" --cmd "winget install -e --id BlenderFoundation.Blender" --on-done
   ```
 - **Auto-detection:** omit the stream argument when running inside a Desk stream (resolved automatically from
   `$DESK_STREAM`, `$TMUX_PANE` / `#{session_group}`, or folder); pass `desk shell <project/stream> ...` to
   target another stream. Add `--cwd <dir>` to open in a different folder.
-- **MCP alternative:** harnesses connected to `bin/desk-mcp` may call `open_terminal(note, cmd)` equivalently.
-- **Safety invariant:** pass one single-line command (join steps with `&&`). `desk shell` stages the command
-  in the TUI banner and prompt **without executing it** — the user reviews it, presses Enter (or `Alt+y` /
-  `[Paste]`), and enters any password/confirmation directly.
+- **MCP alternative:** harnesses connected to `bin/desk-mcp` may call `open_terminal(note, cmd, expect, on_done)` equivalently.
+- Pass a single-line command. The user reviews it in the banner, verifies the shell prompt is empty,
+  presses `Alt+y` to paste it and presses Enter to run it. A new request waits for the prior banner
+  to be dismissed.
 - **Background behavior:** if the user is focused on another stream, Desk leaves their focus untouched, marks
   this stream with `⌘` in Attention (`Alt+a`), and pops the shell open the moment they switch here.
 - **Done when:** `desk shell` prints `opened companion shell` or `queued companion shell`, and you tell the
-  user in one line what command is staged and what to reply once it finishes.
+  user in one line what command is staged (and if `--expect`/`--on-done` is set, that Desk will auto-resume once it runs).
 
 ## Consumption & harnesses (`desk usage`)
 
@@ -92,7 +94,8 @@ desk usage --refresh    # actively probe live agy/Claude/Codex quotas instead of
    - `--reply` stamps `hop 1/2` so the target can send back a concise result via `desk reply "<summary>"` (or `handoff reply`).
    - `--ask` implies `--reply` and marks a **read-only question** (do not edit files; answer via `desk reply`).
    - **Max hop = 2:** a `hop 2/2` reply cannot auto-reply or chain another peer send — report to the user instead.
-   - Delivered at the agent's next pause when Desk server is active (or via `desk send` in standalone mode; peer directives never use `--now` unless explicitly requested). Done when `handoff` prints `queued` or `sent`.
+   - Reply with `desk reply --request ID "answer"` using the ID in the message. An ask relies on the agent honoring the no-edit instruction.
+   - Connected sends may be delivered immediately to an idle agent. Only pending requests can be cancelled. Standalone sends go directly to the terminal.
 4. **New project / new stream.** `desk project` lists registered projects; use the deepest folder holding the
    work. Register a new folder with `desk project <name> <folder>` (add `--mkdir` to create a missing folder;
    users can also press `Alt+N` or click `[+proj]` in the TUI). Name the stream in lowercase (`a-z`, `0-9`,

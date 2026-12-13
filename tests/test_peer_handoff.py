@@ -32,10 +32,10 @@ class _MockCockpitServer:
         server_ref = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: object) -> None:
                 return
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 if self.path == "/api/cockpit/snapshot":
                     body = json.dumps({"streams": server_ref.streams}).encode("utf-8")
                     self.send_response(200)
@@ -46,7 +46,7 @@ class _MockCockpitServer:
                     self.send_response(404)
                     self.end_headers()
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 if self.path == "/api/cockpit/directive":
@@ -310,7 +310,7 @@ def test_handoff_reply_alias_and_dry_run(closed_env):
     # Dry-run send does not hit directive POST or write peer-state.
     dry = _run_handoff(["send", "proj/beta", "--reply", "--dry-run"], env_alpha, "Fix test")
     assert dry.returncode == 0, dry.stderr
-    assert "would be queued" in dry.stdout
+    assert "would be submitted" in dry.stdout
     assert server.received == []
 
     # Real --reply send then `handoff reply --dry-run` + real `handoff reply`.
@@ -403,7 +403,7 @@ def test_peer_now_blocked_on_dry_run_and_without_reply(closed_env):
         ["send", "proj/beta", "--now", "--force-human", "--dry-run"], env_alpha, "Human urgent"
     )
     assert allowed.returncode == 0, allowed.stderr
-    assert "delivered now" in allowed.stdout
+    assert "immediate delivery requested" in allowed.stdout
 
 
 def test_handoff_reply_preserves_leading_dash_and_flag_tokens(closed_env):
@@ -564,3 +564,22 @@ def test_handoff_own_pid_macos_ps_fallback(monkeypatch):
     monkeypatch.setattr(mod.os, "getppid", lambda: 300)
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
     assert mod.own_pid() == 200
+
+
+def test_two_senders_cancellation_and_delivery_clock(closed_env):
+    env, server, home = closed_env
+    for who in ("alpha", "gamma"):
+        result = _run_handoff(["send","proj/beta","--ask"], env | {"DESK_STREAM": "proj/"+who}, "Any changes?")
+        assert result.returncode == 0, result.stderr
+    beta = env | {"DESK_STREAM":"proj/beta"}
+    refusal = _run_desk(["reply", "answer"], beta)
+    assert refusal.returncode and "--request" in refusal.stderr
+    path = home / "peer-state" / "proj%2Fbeta.json"
+    state = json.loads(path.read_text())
+    for key,item in state["inbox"].items():
+        item["ts"] = int(time.time()) - 4000
+        (path.parent / (key+".receipt")).write_text("cancelled" if item["from"]=="proj/alpha" else "delivered")
+    path.write_text(json.dumps(state))
+    reply = _run_desk(["reply", "answer"], beta)
+    assert reply.returncode == 0, reply.stderr
+    assert server.received[-1]["streams"] == ["proj/gamma"]

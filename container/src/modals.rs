@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::actions::OpenTarget;
 use crate::config;
-use crate::model::{AppState, SavedChat, StreamInfo};
+use crate::model::{AppState, SavedChat, StreamInfo, SwitchProposal};
 
 pub const RUNNERS: [&str; 2] = ["tmux", "aoe"];
 
@@ -15,13 +15,12 @@ pub enum ModalState {
     ResumeChat(ResumeChatForm),
     Rename(RenameForm),
     Close(ClosePrompt),
-    ConfirmReload {
-        stream_id: String,
-        agent: String,
-    },
+    ConfirmReload { stream_id: String, agent: String },
     MoveTab(MoveTabForm),
     SwitchHarness(SwitchForm),
+    SwitchProposal(SwitchProposalForm),
     Directive(DirectiveForm),
+    DirectiveQueue(DirectiveQueueState),
     Usage,
     Settings(SettingsForm),
     Palette(PaletteState),
@@ -159,7 +158,12 @@ pub struct NewStreamForm {
 
 impl NewStreamForm {
     pub fn for_state(state: &AppState, preferred_project: Option<&str>) -> Self {
-        let mut projects: Vec<String> = state.fleet.projects.iter().map(|p| p.name.clone()).collect();
+        let mut projects: Vec<String> = state
+            .fleet
+            .projects
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
         if projects.is_empty() {
             for s in state.fleet.streams.values() {
                 if !projects.contains(&s.project) {
@@ -168,19 +172,19 @@ impl NewStreamForm {
             }
         }
         projects.sort_by(|a, b| config::compare_projects(a, b));
-        let wanted = preferred_project
-            .or_else(|| state.active_stream().map(|s| s.project.as_str()));
+        let wanted =
+            preferred_project.or_else(|| state.active_stream().map(|s| s.project.as_str()));
         let project_idx = wanted
             .and_then(|w| projects.iter().position(|p| p == w))
             .unwrap_or(0);
 
         let agents = config::configured_agents();
         let def_agent = config::default_agent();
-        let agent_idx = agents
-            .iter()
-            .position(|a| a == &def_agent)
-            .unwrap_or(0);
-        let selected = agents.get(agent_idx).map(String::as_str).unwrap_or("claude");
+        let agent_idx = agents.iter().position(|a| a == &def_agent).unwrap_or(0);
+        let selected = agents
+            .get(agent_idx)
+            .map(String::as_str)
+            .unwrap_or("claude");
         let worktree = config::default_worktree() && config::harness_supports_worktree(selected);
 
         Self {
@@ -228,7 +232,15 @@ impl NewStreamForm {
         if !is_valid_name(&self.name) {
             return Err("Use lowercase letters, digits, dot, dash or underscore (max 48).".into());
         }
+        if self.worktree && !config::harness_supports_worktree(self.selected_agent()) {
+            return Err("This agent cannot create a worktree. Turn off worktree mode or choose another agent.".into());
+        }
         let full = format!("{proj}/{}", self.name);
+        if state.fleet.streams.keys().any(|other| {
+            *other != full && crate::tmux::tmux_name(other) == crate::tmux::tmux_name(&full)
+        }) {
+            return Err("Another stream already uses this tmux name.".into());
+        }
         if state.fleet.streams.contains_key(&full) {
             return Err(format!("{full} already exists."));
         }
@@ -306,19 +318,17 @@ impl ClosePrompt {
     pub fn from_state(state: &AppState, s: &StreamInfo) -> Self {
         let label = s.normalized_label().to_string();
         let is_busy = matches!(label.as_str(), "Working" | "Needs you");
-        let gpu_conflict = if s.in_desk
-            && !s.is_open_live()
-            && state.fleet.harness_is_gpu_slot(&s.agent)
-        {
-            state
-                .fleet
-                .gpu_holder()
-                .or(state.fleet.usage.gpu_holder.as_deref())
-                .filter(|&h| h != s.id)
-                .map(str::to_string)
-        } else {
-            None
-        };
+        let gpu_conflict =
+            if s.in_desk && !s.is_open_live() && state.fleet.harness_is_gpu_slot(&s.agent) {
+                state
+                    .fleet
+                    .gpu_holder()
+                    .or(state.fleet.usage.gpu_holder.as_deref())
+                    .filter(|&h| h != s.id)
+                    .map(str::to_string)
+            } else {
+                None
+            };
         Self {
             stream_id: s.id.clone(),
             heading: s.heading().to_string(),
@@ -348,12 +358,14 @@ pub struct MoveTabForm {
 
 impl MoveTabForm {
     pub fn from_stream(state: &AppState, s: &StreamInfo) -> Self {
-        let mut projects: Vec<String> = state.fleet.projects.iter().map(|p| p.name.clone()).collect();
-        projects.sort_by(|a, b| config::compare_projects(a, b));
-        let project_idx = projects
+        let mut projects: Vec<String> = state
+            .fleet
+            .projects
             .iter()
-            .position(|p| p == &s.project)
-            .unwrap_or(0);
+            .map(|p| p.name.clone())
+            .collect();
+        projects.sort_by(|a, b| config::compare_projects(a, b));
+        let project_idx = projects.iter().position(|p| p == &s.project).unwrap_or(0);
         Self {
             session_id: s.id.clone(),
             heading: s.heading().to_string(),
@@ -393,6 +405,50 @@ impl MoveTabForm {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchChoice {
+    /// Say yes, optionally naming the Claude model to start on.
+    Approve(Option<String>),
+    /// Say no; Phoenix waits six hours before proposing again for this stream.
+    Dismiss,
+}
+
+/// Yes/no on a plan-limit switch proposal from Phoenix (`Desk.AutoSwitch`).
+#[derive(Debug, Clone)]
+pub struct SwitchProposalForm {
+    pub proposal: SwitchProposal,
+    pub selected: usize,
+}
+
+impl SwitchProposalForm {
+    pub fn new(proposal: SwitchProposal) -> Self {
+        Self {
+            proposal,
+            selected: 0,
+        }
+    }
+
+    /// One yes per offered Claude model (recommended first), or a single plain yes; Dismiss last.
+    pub fn choices(&self) -> Vec<SwitchChoice> {
+        let mut out: Vec<SwitchChoice> = if self.proposal.models.is_empty() {
+            vec![SwitchChoice::Approve(None)]
+        } else {
+            self.proposal
+                .models
+                .iter()
+                .map(|m| SwitchChoice::Approve(Some(m.clone())))
+                .collect()
+        };
+        out.push(SwitchChoice::Dismiss);
+        out
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = self.choices().len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SwitchForm {
     pub stream_id: String,
@@ -406,6 +462,9 @@ pub struct SwitchForm {
     pub error: Option<String>,
     /// Set on first Enter when target GPU harness is busy; pressing Enter again parks this holder & switches.
     pub park_holder_confirm: Option<String>,
+    /// The agent is mid-turn or waiting on him (not just running commands in the background): Enter
+    /// without Interrupt ticks it and asks once more instead of failing.
+    pub mid_turn: bool,
 }
 
 impl SwitchForm {
@@ -439,6 +498,7 @@ impl SwitchForm {
             field: 0,
             error: None,
             park_holder_confirm: None,
+            mid_turn: matches!(s.normalized_label(), "Working" | "Needs you") && !s.background,
         })
     }
 
@@ -618,8 +678,12 @@ pub struct ResumeChatForm {
 
 impl ResumeChatForm {
     pub fn for_state(state: &AppState, preferred_project: Option<&str>) -> Self {
-        let mut target_projects: Vec<String> =
-            state.fleet.projects.iter().map(|p| p.name.clone()).collect();
+        let mut target_projects: Vec<String> = state
+            .fleet
+            .projects
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
         if target_projects.is_empty() {
             for s in state.fleet.streams.values() {
                 if s.in_desk && !target_projects.contains(&s.project) {
@@ -1021,9 +1085,9 @@ impl SettingsForm {
             (SettingsTab::Harnesses, 3) => {
                 Some(self.selected_harness_cfg().label.unwrap_or_default())
             }
-            (SettingsTab::Harnesses, 4) => {
-                Some(config::join_shell_words(&self.selected_harness_cfg().extra_args))
-            }
+            (SettingsTab::Harnesses, 4) => Some(config::join_shell_words(
+                &self.selected_harness_cfg().extra_args,
+            )),
             (SettingsTab::Harnesses, 9) => {
                 Some(self.selected_harness_cfg().health_url.unwrap_or_default())
             }
@@ -1032,14 +1096,21 @@ impl SettingsForm {
             (SettingsTab::Voice, 3) => Some(self.cfg.voice.api_key.clone().unwrap_or_default()),
             (SettingsTab::Voice, 4) => Some(self.cfg.voice.effective_language()),
             (SettingsTab::Voice, 5) => Some(self.cfg.voice.vocabulary.clone().unwrap_or_default()),
-            (SettingsTab::Voice, 6) => Some(self.cfg.voice.input_device.clone().unwrap_or_default()),
+            (SettingsTab::Voice, 6) => {
+                Some(self.cfg.voice.input_device.clone().unwrap_or_default())
+            }
             _ => None,
         }
     }
 
     /// Re-read `config.json` from disk, apply `mutate`, persist atomically, and sync the form.
     /// Leaves the form and disk untouched if `config.json` is malformed or the write fails.
-    pub fn apply_cfg_mutation<F>(&mut self, ok_msg: &str, select_harness: Option<&str>, mutate: F) -> Result<(), String>
+    pub fn apply_cfg_mutation<F>(
+        &mut self,
+        ok_msg: &str,
+        select_harness: Option<&str>,
+        mutate: F,
+    ) -> Result<(), String>
     where
         F: FnOnce(&mut config::UserConfig) -> Result<(), String>,
     {
@@ -1134,13 +1205,10 @@ impl SettingsForm {
                 if expanded.is_empty() || !std::path::Path::new(&expanded).is_dir() {
                     return Err(format!("Folder does not exist: {expanded}"));
                 }
-                let updated = self.mutate_projects(
-                    &format!("Updated {name} folder"),
-                    |map| {
-                        map.insert(name.clone(), expanded.clone());
-                        Ok(())
-                    },
-                )?;
+                let updated = self.mutate_projects(&format!("Updated {name} folder"), |map| {
+                    map.insert(name.clone(), expanded.clone());
+                    Ok(())
+                })?;
                 self.sync_projects_from_map(&updated, Some(&name));
                 Ok(true)
             }
@@ -1172,7 +1240,9 @@ impl SettingsForm {
     pub fn commit_add_harness(&mut self, raw: String) -> Result<(), String> {
         let name = raw.trim().to_string();
         if !is_valid_name(&name) {
-            return Err("Harness name must be lowercase letters, digits, dot, dash, or underscore.".into());
+            return Err(
+                "Harness name must be lowercase letters, digits, dot, dash, or underscore.".into(),
+            );
         }
         if self.harness_names.iter().any(|h| h == &name) {
             return Err(format!("Harness '{name}' already exists."));
@@ -1230,7 +1300,10 @@ impl SettingsForm {
         }
     }
 
-    pub fn delete_selected_project(&mut self, projects_with_streams: &[String]) -> Result<String, String> {
+    pub fn delete_selected_project(
+        &mut self,
+        projects_with_streams: &[String],
+    ) -> Result<String, String> {
         let Some((name, _)) = self.projects.get(self.row).cloned() else {
             return Err("No project selected.".into());
         };
@@ -1240,13 +1313,10 @@ impl SettingsForm {
             self.status_msg = Some((format!("✕ {msg}"), true));
             return Err(msg);
         }
-        let updated = self.mutate_projects(
-            &format!("Removed project '{name}'"),
-            |map| {
-                map.remove(&name);
-                Ok(())
-            },
-        )?;
+        let updated = self.mutate_projects(&format!("Removed project '{name}'"), |map| {
+            map.remove(&name);
+            Ok(())
+        })?;
         config::remove_project_runner(&name);
         if let Some(fresh_cfg) = config::remove_project_metadata(&name) {
             self.cfg = fresh_cfg;
@@ -1308,6 +1378,58 @@ fn expand_tilde(raw: &str) -> String {
     trimmed.to_string()
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DirectiveQueueState {
+    /// Selected index into `state.fleet.queued_directives` (clamped dynamically on render/input).
+    pub selected: usize,
+    /// Vertical scroll offset for the selected directive's body preview.
+    pub detail_scroll: u16,
+    /// Pending delivery ID currently being cancelled (prevents duplicate cancel taps).
+    pub cancelling_id: Option<String>,
+}
+
+impl DirectiveQueueState {
+    pub fn for_state(state: &AppState, focus_stream: Option<&str>) -> Self {
+        let target = focus_stream.or_else(|| state.active_stream_id());
+        let selected = target
+            .and_then(|sid| {
+                state
+                    .fleet
+                    .queued_directives
+                    .iter()
+                    .position(|q| q.stream_id == sid)
+            })
+            .unwrap_or(0);
+        Self {
+            selected,
+            detail_scroll: 0,
+            cancelling_id: None,
+        }
+    }
+
+    pub fn clamped_selected(&self, len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            self.selected.min(len - 1)
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize, len: usize) {
+        if len == 0 {
+            self.selected = 0;
+            self.detail_scroll = 0;
+            return;
+        }
+        let cur = self.clamped_selected(len) as isize;
+        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+        if next != self.selected {
+            self.selected = next;
+            self.detail_scroll = 0;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PaletteAction {
     OpenStream(String),
@@ -1319,9 +1441,12 @@ pub enum PaletteAction {
     CloseStream,
     RestoreStream,
     RestoreAllStopped,
+    ResumeInterrupted,
+    ClearInterrupted,
     ReloadStream,
     SwitchHarness,
     BroadcastDirective,
+    ShowDirectiveQueue,
     ShowUsage,
     ShowSettings,
     ToggleWall,
@@ -1378,7 +1503,21 @@ impl PaletteState {
         } else {
             "Restore all stopped streams".to_string()
         };
-        let cmds: Vec<(String, &'static str, PaletteAction)> = vec![
+        let mut cmds: Vec<(String, &'static str, PaletteAction)> = Vec::new();
+        let interrupted_n = state.fleet.interrupted_streams.len();
+        if interrupted_n > 0 {
+            cmds.push((
+                format!("Resume interrupted streams ({interrupted_n})"),
+                "reopen & nudge streams that were mid-run when Desk/tmux restarted",
+                PaletteAction::ResumeInterrupted,
+            ));
+            cmds.push((
+                format!("Clear interrupted markers ({interrupted_n})"),
+                "dismiss crash-interrupted badges without sending messages",
+                PaletteAction::ClearInterrupted,
+            ));
+        }
+        cmds.extend(vec![
             ("New stream".into(), "Alt+n · add stream to a project", PaletteAction::NewStream),
             ("Resume past chat".into(), "Alt+o / Ctrl+Space o · adopt saved Claude/agy/Codex/Gemini/Pi chat", PaletteAction::ResumeChat),
             ("New project".into(), "Alt+N / Ctrl+Space P · register a project folder", PaletteAction::NewProject),
@@ -1392,13 +1531,22 @@ impl PaletteState {
             (restore_all_label, "A (in Rail/Wall) · reopen all unparked stopped streams after reboot", PaletteAction::RestoreAllStopped),
             ("Switch harness".into(), "Alt+s · hand off claude ↔ codex ↔ agy", PaletteAction::SwitchHarness),
             ("Broadcast directive".into(), "Alt+g / Ctrl+Space b · send to stream, project, or all", PaletteAction::BroadcastDirective),
+            (
+                if state.fleet.queued_directives.is_empty() {
+                    "Directives queue".to_string()
+                } else {
+                    format!("Directives queue ({} pending)", state.fleet.queued_directives.len())
+                },
+                "Alt+G / Ctrl+Space q · inspect, open, or cancel queued directives",
+                PaletteAction::ShowDirectiveQueue,
+            ),
             ("Toggle Mission Control Wall".into(), "Alt+w · live multi-terminal grid", PaletteAction::ToggleWall),
             ("Split side-by-side".into(), "Alt+\\ · 2–3 live harnesses", PaletteAction::SplitVertical),
             ("Split top / bottom".into(), "Alt+- · 2 stacked live harnesses", PaletteAction::SplitHorizontal),
             ("Toggle Live Git Diff".into(), "Alt+d · status, diff, commits", PaletteAction::ToggleGitDiff),
             ("Toggle Companion Shell".into(), "Alt+t · shell in stream folder", PaletteAction::ToggleShell),
             ("Clear prompt safely".into(), "Alt+c / Ctrl+Space c · clear multiline draft without exiting agent", PaletteAction::ClearPrompt),
-            ("Pull latest screenshot from phone".into(), "Alt+v / Ctrl+Space v · fetch Android screenshot via Termux bridge", PaletteAction::PullMobileScreenshot),
+            ("Pull latest screenshot from phone".into(), "F7 / Ctrl+Space v (or Alt+v over SSH) · fetch Android screenshot via Termux bridge", PaletteAction::PullMobileScreenshot),
             ("Voice note (Gemini transcribe)".into(), "F6 / Ctrl+Space m · record mic & paste transcript into prompt", PaletteAction::ToggleVoice),
             (
                 if state.sound_muted {
@@ -1414,7 +1562,7 @@ impl PaletteState {
             ("Open in raw tmux".into(), "Alt+Enter · native tmux attach", PaletteAction::RawTmux),
             ("Help & Keybindings".into(), "Alt+? · full shortcut reference", PaletteAction::ShowHelp),
             ("Quit container".into(), "Alt+Q · streams keep running", PaletteAction::Quit),
-        ];
+        ]);
         for (label, detail, action) in cmds {
             items.push(PaletteItem {
                 label,
@@ -1446,9 +1594,9 @@ pub fn is_valid_name(s: &str) -> bool {
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
-    bytes.iter().all(|&b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
-    })
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 #[cfg(test)]
@@ -1466,5 +1614,39 @@ mod tests {
         assert!(!is_valid_name("has space"));
         assert!(!is_valid_name("a/b"));
         assert!(!is_valid_name(&"x".repeat(49)));
+    }
+
+    #[test]
+    fn switch_proposal_offers_one_yes_per_model_then_dismiss_and_wraps_selection() {
+        let mut with_models = SwitchProposalForm::new(SwitchProposal {
+            stream_id: "acme/api".into(),
+            from: "agy".into(),
+            to: "claude".into(),
+            models: vec!["opus".into(), "sonnet".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            with_models.choices(),
+            vec![
+                SwitchChoice::Approve(Some("opus".into())),
+                SwitchChoice::Approve(Some("sonnet".into())),
+                SwitchChoice::Dismiss,
+            ]
+        );
+        with_models.move_selection(-1);
+        assert_eq!(with_models.selected, 2);
+        with_models.move_selection(1);
+        assert_eq!(with_models.selected, 0);
+
+        let plain = SwitchProposalForm::new(SwitchProposal {
+            stream_id: "acme/api".into(),
+            from: "claude".into(),
+            to: "codex".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            plain.choices(),
+            vec![SwitchChoice::Approve(None), SwitchChoice::Dismiss]
+        );
     }
 }

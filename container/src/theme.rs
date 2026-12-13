@@ -49,7 +49,9 @@ pub fn project_color(project: &str) -> Color {
         other => {
             // Deterministic soft accent for projects.
             let palette = [MINT, BLUE, ROSE, AMBER];
-            let hash = other.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize));
+            let hash = other
+                .bytes()
+                .fold(0usize, |acc, b| acc.wrapping_add(b as usize));
             palette[hash % palette.len()]
         }
     }
@@ -70,7 +72,9 @@ pub fn project_tint(project: &str) -> Color {
                 Color::Rgb(0xC9, 0x8B, 0xA6), // muted rose
                 Color::Rgb(0xCC, 0xA6, 0x57), // warm sand
             ];
-            let hash = other.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize));
+            let hash = other
+                .bytes()
+                .fold(0usize, |acc, b| acc.wrapping_add(b as usize));
             palette[hash % palette.len()]
         }
     }
@@ -84,7 +88,10 @@ pub fn state_badge(state_label: &str, finished_mins: Option<i64>, spin: usize) -
     if state_label == "Needs you" {
         return (
             "● ask".to_string(),
-            Style::default().fg(AMBER_INK).bg(AMBER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(AMBER_INK)
+                .bg(AMBER)
+                .add_modifier(Modifier::BOLD),
         );
     }
     if state_label == "Working" {

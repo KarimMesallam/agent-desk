@@ -25,9 +25,10 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
-DESK_URL = os.environ.get("DESK_URL", "http://127.0.0.1:4475")
+DESK_URL = os.environ.get("DESK_URL", "" if os.environ.get("DESK_HOME") else "http://127.0.0.1:4475").strip().rstrip("/")
 SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -48,6 +49,9 @@ def status_file(key: str) -> Path:
 
 def tmux_base() -> list[str]:
     sock = os.environ.get("DESK_TMUX_SOCKET", "").strip()
+    marker = desk_home() / "tmux-socket"
+    if not sock and marker.is_file():
+        sock = marker.read_text().strip()
     return ["tmux", "-L", sock] if sock else ["tmux"]
 
 
@@ -140,6 +144,7 @@ def agy_conversation_info(conv_id: str) -> tuple[str, bool, list[str], bool]:
 
 def resolve_context(
     conversation_id: str,
+    root_conversation_id: str = "",
 ) -> tuple[str | None, str | None, str | None, bool]:
     """Return `(stream_id, tmux_session, pane_id, authoritative)` when running inside a Desk stream.
     `authoritative` is True only when identified from `DESK_STREAM` or `TMUX_PANE` (not fallback lookup)."""
@@ -169,24 +174,42 @@ def resolve_context(
             if marked == "1" and sess:
                 return sess, sess, pane, False
 
+    lookup_ids = {cid for cid in (conversation_id, root_conversation_id) if cid}
     if conversation_id:
+        db_root, _, _, _ = agy_conversation_info(conversation_id)
+        if db_root:
+            lookup_ids.add(db_root)
+    if lookup_ids:
         for sid, entry in registry.items():
             history = entry.get("history") if isinstance(entry, dict) else None
             if not isinstance(history, list) or not history:
                 continue
             last = history[-1]
-            if isinstance(last, dict) and last.get("conversation") == conversation_id:
+            if isinstance(last, dict) and last.get("conversation") in lookup_ids:
                 return sid, tmux_name(sid), pane, False
 
     return None, None, pane, False
 
 
-def pin_conversation(stream_id: str | None, conv_id: str, authoritative: bool) -> bool:
+def pin_conversation(
+    stream_id: str | None,
+    conv_id: str,
+    authoritative: bool,
+    root_from_event: str = "",
+) -> tuple[bool, bool]:
     """Deterministically bind an `agy` stream's root conversation ID into `streams.json` under lock.
-    Returns True if `conv_id` refers to a real persisted conversation (False for ephemeral `/btw` cascades)."""
+    Returns `(persisted, is_subagent)` where `persisted` is False for ephemeral `/btw` cascades."""
     if not conv_id:
-        return False
+        return False, False
     root_cid, is_subagent, workspaces, persisted = agy_conversation_info(conv_id)
+    if root_from_event and root_from_event != conv_id:
+        is_subagent = True
+        ev_root, _, ev_workspaces, ev_persisted = agy_conversation_info(root_from_event)
+        root_cid = ev_root or root_from_event
+        if ev_workspaces:
+            workspaces = ev_workspaces
+        if ev_persisted:
+            persisted = True
     if not persisted or not root_cid:
         # Still treat as valid if this stream already recorded this exact conversation ID.
         if stream_id:
@@ -198,14 +221,14 @@ def pin_conversation(stream_id: str | None, conv_id: str, authoritative: bool) -
                 and isinstance(hist[-1], dict)
                 and hist[-1].get("conversation") == conv_id
             ):
-                return True
-        return False
+                return True, is_subagent
+        return False, is_subagent
     if not authoritative or not stream_id:
-        return True
+        return True, is_subagent
     lock_path = desk_home() / ".streams.lock"
     reg_path = desk_home() / "streams.json"
     if not reg_path.is_file():
-        return True
+        return True, is_subagent
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "a+") as fh:
@@ -214,13 +237,13 @@ def pin_conversation(stream_id: str | None, conv_id: str, authoritative: bool) -
                 registry = read_registry()
                 entry = registry.get(stream_id)
                 if not isinstance(entry, dict):
-                    return True
+                    return True, is_subagent
                 history = entry.get("history")
                 if not isinstance(history, list) or not history:
-                    return True
+                    return True, is_subagent
                 seg = history[-1]
                 if not isinstance(seg, dict) or seg.get("agent") != "agy":
-                    return True
+                    return True, is_subagent
                 entry_dir = entry.get("dir")
                 if (
                     workspaces
@@ -228,7 +251,7 @@ def pin_conversation(stream_id: str | None, conv_id: str, authoritative: bool) -
                     and entry_dir
                     and os.path.realpath(entry_dir) not in workspaces
                 ):
-                    return True
+                    return True, is_subagent
 
                 # Never steal a conversation currently active on another stream.
                 for other_id, other_entry in registry.items():
@@ -241,11 +264,11 @@ def pin_conversation(stream_id: str | None, conv_id: str, authoritative: bool) -
                         and isinstance(oh[-1], dict)
                         and oh[-1].get("conversation") == root_cid
                     ):
-                        return True
+                        return True, is_subagent
 
                 cur_cid = seg.get("conversation")
                 if cur_cid == root_cid:
-                    return True
+                    return True, is_subagent
 
                 changed = False
                 if cur_cid is None:
@@ -266,8 +289,15 @@ def pin_conversation(stream_id: str | None, conv_id: str, authoritative: bool) -
                     else:
                         now = int(time.time())
                         seg["ended"] = now
+                        # The agent changed chat inside the same pane. Start a new
+                        # delivery identity, retaining only the physical pane tag.
+                        tags = {}
+                        if seg.get("launch"):
+                            tags = {"launch": uuid.uuid4().hex,
+                                    "pane_launch": seg.get("pane_launch") or seg["launch"]}
                         history.append(
                             {
+                                **tags,
                                 "agent": "agy",
                                 "conversation": root_cid,
                                 "started": now,
@@ -284,8 +314,8 @@ def pin_conversation(stream_id: str | None, conv_id: str, authoritative: bool) -
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     except OSError:
-        return True
-    return True
+        return True, is_subagent
+    return True, is_subagent
 
 
 def write_status(key: str, payload: dict) -> None:
@@ -296,16 +326,19 @@ def write_status(key: str, payload: dict) -> None:
     os.replace(tmp, path)
 
 
-def clear_status(keys: list[str]) -> None:
+def clear_status(keys: list[str]) -> bool:
+    removed = False
     for key in keys:
         if not key:
             continue
         try:
             status_file(key).unlink()
+            removed = True
         except FileNotFoundError:
             pass
         except OSError:
             pass
+    return removed
 
 
 def set_tmux_mark(session: str | None, mark: str | None, note: str | None = None) -> None:
@@ -355,7 +388,7 @@ def normalize_questions(args: dict) -> list[dict]:
 
 
 def fetch_directive(conversation_id: str) -> str | None:
-    if not conversation_id:
+    if not DESK_URL or not conversation_id:
         return None
     try:
         req = urllib.request.Request(
@@ -372,19 +405,50 @@ def fetch_directive(conversation_id: str) -> str | None:
         return None
 
 
+def has_remaining_waiting_status(
+    stream_id: str | None, session: str | None, pane: str | None
+) -> bool:
+    """True if any remaining `agy-status/*.json` file for this stream/session/pane still needs user input."""
+    folder = agy_status_dir()
+    if not folder.is_dir():
+        return False
+    targets = {t for t in (stream_id, session) if t}
+    for path in folder.glob("*.json"):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        state = str(data.get("state") or "")
+        if not state.startswith("needs you"):
+            continue
+        if (targets and data.get("stream") in targets) or (
+            pane and data.get("pane") == pane
+        ):
+            return True
+    return False
+
+
 def handle_event(event: dict) -> dict:
     hook_event = str(event.get("hookEventName") or "")
     conv_id = str(event.get("conversationId") or "")
+    root_from_event = str(event.get("rootConversationId") or "").strip()
     tool_call = event.get("toolCall") if isinstance(event.get("toolCall"), dict) else {}
     tool_name = str(tool_call.get("name") or "")
     tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
 
-    stream_id, session, pane, authoritative = resolve_context(conv_id)
+    stream_id, session, pane, authoritative = resolve_context(
+        conv_id, root_conversation_id=root_from_event
+    )
     key = conv_id or stream_id or session or ""
 
     persisted = True
+    is_subagent = bool(root_from_event and conv_id and root_from_event != conv_id)
     if hook_event in ("SessionStart", "PreToolUse", "PostToolUse", "Stop"):
-        persisted = pin_conversation(stream_id, conv_id, authoritative)
+        persisted, is_subagent = pin_conversation(
+            stream_id, conv_id, authoritative, root_from_event=root_from_event
+        )
 
     if hook_event == "SessionStart":
         return {}
@@ -408,27 +472,44 @@ def handle_event(event: dict) -> dict:
 
     if hook_event == "PostToolUse":
         if tool_name == "ask_question":
-            clear_status([conv_id, stream_id or "", session or ""])
+            keys = [conv_id] if is_subagent and conv_id else [conv_id, stream_id or "", session or ""]
+            clear_status(keys)
             if session:
-                set_tmux_mark(session, "working")
+                if not has_remaining_waiting_status(stream_id, session, pane):
+                    set_tmux_mark(session, "working")
                 wake_desk_ui()
         return {}
 
     if hook_event == "Stop":
+        # A subagent finishing does NOT mean the parent stream is idle: sibling subagents or
+        # the parent's wakeup turn are still running. Checked before `not persisted` so an
+        # unflushed subagent that opened `ask_question` always cleans up its own status file.
+        if is_subagent:
+            if clear_status([conv_id]):
+                if session and not has_remaining_waiting_status(stream_id, session, pane):
+                    set_tmux_mark(session, "working")
+                wake_desk_ui()
+            return {"decision": "stop"}
         # Ephemeral `/btw` side questions are not persisted; ignore their Stop so they never
-        # overwrite the main agent's `@desk` mark or steal queued directives.
+        # overwrite the main agent's `@desk` mark or steal queued directives (still clean up
+        # any status file keyed to this ephemeral conv_id).
         if conv_id and not persisted:
+            if clear_status([conv_id]):
+                if session and not has_remaining_waiting_status(stream_id, session, pane):
+                    set_tmux_mark(session, "working")
+                wake_desk_ui()
             return {"decision": "stop"}
         clear_status([conv_id, stream_id or "", session or ""])
         if session:
-            fully_idle = event.get("fullyIdle", True)
-            reason = str(event.get("terminationReason") or "")
-            if fully_idle is False:
-                set_tmux_mark(session, "working")
-            elif reason == "USER_CANCELED":
-                set_tmux_mark(session, "idle")
-            else:
-                set_tmux_mark(session, "finished", "just now")
+            if not has_remaining_waiting_status(stream_id, session, pane):
+                fully_idle = event.get("fullyIdle", True)
+                reason = str(event.get("terminationReason") or "")
+                if fully_idle is False:
+                    set_tmux_mark(session, "working")
+                elif reason == "USER_CANCELED":
+                    set_tmux_mark(session, "idle")
+                else:
+                    set_tmux_mark(session, "finished", "just now")
             wake_desk_ui()
         if not event.get("continuationActive"):
             directive = fetch_directive(conv_id)

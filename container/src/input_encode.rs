@@ -1,5 +1,7 @@
 use alacritty_terminal::term::TermMode;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 /// Encode a crossterm key event into exact terminal bytes for an embedded harness PTY.
 /// Preserves Shift+Enter, Ctrl+Enter, Shift+Tab, Alt+m (agy), Ctrl+*, arrows with modifiers,
@@ -154,7 +156,12 @@ pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
 }
 
 /// Encode a pane-relative mouse event into SGR 1006 sequences when the inner app requested mouse tracking.
-pub fn encode_mouse(event: MouseEvent, rel_col: u16, rel_row: u16, mode: TermMode) -> Option<Vec<u8>> {
+pub fn encode_mouse(
+    event: MouseEvent,
+    rel_col: u16,
+    rel_row: u16,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
     if !mode.intersects(TermMode::MOUSE_MODE) {
         return None;
     }
@@ -171,10 +178,14 @@ pub fn encode_mouse(event: MouseEvent, rel_col: u16, rel_row: u16, mode: TermMod
         MouseEventKind::Up(MouseButton::Left) => (mod_bits, 'm'),
         MouseEventKind::Up(MouseButton::Middle) => (1 | mod_bits, 'm'),
         MouseEventKind::Up(MouseButton::Right) => (2 | mod_bits, 'm'),
-        MouseEventKind::Drag(MouseButton::Left) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
+        MouseEventKind::Drag(MouseButton::Left)
+            if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) =>
+        {
             (32 | mod_bits, 'M')
         }
-        MouseEventKind::Drag(MouseButton::Right) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
+        MouseEventKind::Drag(MouseButton::Right)
+            if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) =>
+        {
             (34 | mod_bits, 'M')
         }
         MouseEventKind::ScrollUp => (64 | mod_bits, 'M'),
@@ -213,11 +224,17 @@ mod tests {
             Some(b"\x1bm".to_vec())
         );
         assert_eq!(
-            encode_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), normal),
+            encode_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                normal
+            ),
             Some(vec![0x03])
         );
         assert_eq!(
-            encode_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), normal),
+            encode_key(
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+                normal
+            ),
             Some(vec![0x00])
         );
         assert_eq!(

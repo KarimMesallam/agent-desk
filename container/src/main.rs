@@ -10,6 +10,7 @@ mod modals;
 mod model;
 mod persist;
 mod pty_pool;
+mod shell_watch;
 mod sound;
 mod terminal_guard;
 mod theme;
@@ -36,19 +37,19 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::actions::{ActionCmd, ActionOutcome, OpenTarget, spawn_action_worker};
 use crate::desk_api::{
-    SyncEvent, WakeSocketGuard, read_local_snapshot, spawn_sync_thread, spawn_update_check_once,
-    wake_socket_path,
+    SyncEvent, WakeSocketGuard, read_local_snapshot, read_local_snapshot_probed, spawn_sync_thread,
+    spawn_update_check_once, wake_socket_path,
 };
 use crate::git::{GitQuery, GitSnapshot, spawn_git_worker};
 use crate::layout::{ShellAreas, wall_grid};
 use crate::modals::{
-    ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
-    PaletteAction, PaletteState, RUNNERS, RemoveProjectForm, RenameForm, ResumeChatForm,
-    SettingsForm, SettingsTab, SwitchForm,
+    ClosePrompt, DirectiveForm, DirectiveQueueState, ModalState, MoveTabForm, NewProjectForm,
+    NewStreamForm, PaletteAction, PaletteState, RUNNERS, RemoveProjectForm, RenameForm,
+    ResumeChatForm, SettingsForm, SettingsTab, SwitchChoice, SwitchForm, SwitchProposalForm,
 };
 use crate::model::{
-    AppState, ClickTarget, FocusTarget, InspectorTab, RailRow, ResizeDrag, StreamInfo,
-    TextSelection, Toast, WorkspaceMode,
+    AppState, ClickTarget, FocusTarget, InspectorTab, PendingPaneClick, PendingTapCursor, RailRow,
+    ResizeDrag, StreamInfo, TextSelection, Toast, WorkspaceMode,
 };
 use crate::pty_pool::{PtyNotice, PtyPool};
 use crate::sound::{BellKind, SoundPlayer};
@@ -103,12 +104,57 @@ struct Workers {
     git_tx: Sender<GitQuery>,
 }
 
-fn main() -> io::Result<()> {
-    if let Err(err) = run() {
-        terminal_guard::log_crash("io_error", &err.to_string());
-        return Err(err);
+fn is_disconnect_io_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::BrokenPipe || err.raw_os_error() == Some(5)
+}
+
+fn check_nested_ui_guard(opts: &CliOpts) -> Result<(), String> {
+    if opts.popup || opts.show_version {
+        return Ok(());
+    }
+    if env::var("DESK_ALLOW_NESTED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return Ok(());
+    }
+    if env::var("DESK_UI").ok().is_some_and(|v| v.trim() == "1") {
+        return Err(
+            "Already inside Agent Desk (nested desk-ui can crash tmux). Detach first (Ctrl+Space d / Alt+Q), or set DESK_ALLOW_NESTED=1."
+                .to_string(),
+        );
+    }
+    if let Ok(stream) = env::var("DESK_STREAM")
+        && !stream.trim().is_empty()
+    {
+        return Err(format!(
+            "Already inside Desk stream '{}' (nested desk-ui can crash tmux). Detach first (Ctrl+Space d / Alt+Q), or set DESK_ALLOW_NESTED=1.",
+            stream.trim()
+        ));
     }
     Ok(())
+}
+
+fn main() {
+    if let Err(err) = run() {
+        // SSH/terminal disconnect returns EIO (os error 5) or BrokenPipe on stderr/stdout;
+        // exit cleanly instead of letting Rust's Result Termination panic writing to dead stderr.
+        if is_disconnect_io_error(&err) {
+            return;
+        }
+        terminal_guard::log_crash("io_error", &err.to_string());
+        use std::io::Write as _;
+        let _ = writeln!(io::stderr(), "desk-ui: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn new_stream_dialog(state: &AppState) -> ModalState {
+    if state.fleet.projects.is_empty() {
+        ModalState::NewProject(NewProjectForm::new())
+    } else {
+        ModalState::NewStream(NewStreamForm::for_state(state, None))
+    }
 }
 
 fn run() -> io::Result<()> {
@@ -116,6 +162,9 @@ fn run() -> io::Result<()> {
     if opts.show_version {
         println!("desk-ui {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if let Err(msg) = check_nested_ui_guard(&opts) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
     }
     let tmux = TmuxClient::from_env();
 
@@ -132,6 +181,23 @@ fn run() -> io::Result<()> {
     state.inspector_width = saved.inspector_width;
     state.shell_height = saved.shell_height;
     state.fleet.apply_snapshot(local_snap);
+    let startup_interrupted = sync_running_tracker(&mut state, true);
+    if !startup_interrupted.is_empty() {
+        let names = startup_interrupted
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if startup_interrupted.len() > 3 {
+            format!(" (+{} more)", startup_interrupted.len() - 3)
+        } else {
+            String::new()
+        };
+        state.toast = Some(Toast::info(format!(
+            "↺ Interrupted mid-run: {names}{more} — Alt+p → Resume interrupted"
+        )));
+    }
 
     // Restore previous slots if still live and no explicit --current was given.
     if opts.current.is_none() {
@@ -146,7 +212,7 @@ fn run() -> io::Result<()> {
         state.add_split(WorkspaceMode::SplitVertical);
     }
     if opts.open_new {
-        state.modal = Some(ModalState::NewStream(NewStreamForm::for_state(&state, None)));
+        state.modal = Some(new_stream_dialog(&state));
     } else if opts.popup && opts.mode == WorkspaceMode::Focus {
         state.focus_rail();
     } else if state.mode != WorkspaceMode::Wall
@@ -206,7 +272,7 @@ fn run() -> io::Result<()> {
     let mut last_areas: Option<ShellAreas> = None;
     let mut last_wall_plan = WallPlan::default();
     let mut last_git_dir = String::new();
-    let mut last_active_stream = String::new();
+    let mut last_git_poll = Instant::now();
     let mut active_voice: Option<voice::ActiveRecording> = None;
     let mut dirty = true;
     let mut urgent_redraw = true;
@@ -216,19 +282,11 @@ fn run() -> io::Result<()> {
     while !state.should_quit && !term_flag.load(Ordering::Relaxed) {
         state.expire_toast();
 
-        if let Some(id) = state.active_stream_id()
-            && id != last_active_stream
-        {
-            last_active_stream = id.to_string();
-            if let Some(dir) = config::config_file().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(dir.join("active_stream"), format!("{id}\n"));
-            }
-        }
-
         if let Some(dir) = state.active_stream().and_then(|s| s.dir.as_deref())
-            && dir != last_git_dir
+            && (dir != last_git_dir
+                || (state.show_inspector && last_git_poll.elapsed() >= Duration::from_secs(3)))
         {
+            last_git_poll = Instant::now();
             last_git_dir = dir.to_string();
             let _ = workers.git_tx.try_send(GitQuery {
                 dir: last_git_dir.clone(),
@@ -251,7 +309,9 @@ fn run() -> io::Result<()> {
                 plan_out = p;
             })?;
             last_areas = areas_out;
-            if plan_out.active != last_wall_plan.active || plan_out.targets != last_wall_plan.targets {
+            if plan_out.active != last_wall_plan.active
+                || plan_out.targets != last_wall_plan.targets
+            {
                 last_wall_plan = plan_out.clone();
                 let _ = wall_plan_tx.try_send(plan_out);
             }
@@ -290,6 +350,9 @@ fn run() -> io::Result<()> {
                         ) {
                             dirty = true;
                         }
+                    }
+                    if tick_pending_tap_cursor(&mut state, &pty_pool) {
+                        dirty = true;
                     }
                     continue;
                 }
@@ -346,6 +409,12 @@ fn run() -> io::Result<()> {
                     if tick_pending_prompt_clear(&mut state, &pty_pool) {
                         dirty = true;
                     }
+                    if tick_pending_tap_cursor(&mut state, &pty_pool) {
+                        dirty = true;
+                    }
+                    if sync_and_poll_shell_watches(&mut state, &pty_pool, &workers) {
+                        dirty = true;
+                    }
                 }
             }
             idx if idx == s_idx => {
@@ -368,6 +437,7 @@ fn run() -> io::Result<()> {
                     }
                     state.ensure_slot_populated(None);
                     maybe_activate_pending_shell(&mut state, &workers);
+                    maybe_offer_switch_proposal(&mut state);
                     dirty = true;
                 }
             }
@@ -386,6 +456,9 @@ fn run() -> io::Result<()> {
             }
             idx if idx == g_idx => {
                 if let Ok(snap) = oper.recv(&git_res_rx) {
+                    if state.git_cache.len() >= 16 && !state.git_cache.contains_key(&snap.dir) {
+                        state.git_cache.clear();
+                    }
                     state.git_cache.insert(snap.dir.clone(), snap);
                     dirty = true;
                 }
@@ -399,10 +472,13 @@ fn run() -> io::Result<()> {
             }
             idx if idx == t_idx => {
                 let _ = oper.recv(&anim_tick);
-                if flush_pending_shell_stage(&mut state, &pty_pool) {
+                if sync_and_poll_shell_watches(&mut state, &pty_pool, &workers) {
                     dirty = true;
                 }
                 if tick_pending_prompt_clear(&mut state, &pty_pool) {
+                    dirty = true;
+                }
+                if tick_pending_tap_cursor(&mut state, &pty_pool) {
                     dirty = true;
                 }
                 if let Some((prefix, since)) = state.leader_num_prefix
@@ -488,6 +564,12 @@ fn apply_action_outcome(
         form.error = Some(outcome.message);
         return;
     }
+    if !outcome.ok
+        && outcome.message.starts_with("Cancel directive failed:")
+        && let Some(ModalState::DirectiveQueue(form)) = &mut state.modal
+    {
+        form.cancelling_id = None;
+    }
     let hovered_rail_row = if state.focus == FocusTarget::Rail {
         state.rail_row_at(state.rail_cursor)
     } else {
@@ -495,22 +577,38 @@ fn apply_action_outcome(
     };
 
     if let Some(id) = outcome.detach_session {
-        if let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target()) {
+        if let Some(sess) = state
+            .fleet
+            .streams
+            .get(&id)
+            .and_then(|s| s.session_target())
+        {
             pty_pool.detach(&sess);
         }
         pty_pool.close_shell(&id);
         state.open_companion_shells.remove(&id);
         state.active_shell_banners.remove(&id);
         state.pending_shell_stage.remove(&id);
+        state.pending_shell_watch.remove(&id);
         state.shell_cwd_overrides.remove(&id);
         state.shell_kind_overrides.remove(&id);
     }
     if let Some(id) = outcome.detach_agent_only
-        && let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target()) {
-            pty_pool.detach(&sess);
-        }
+        && let Some(sess) = state
+            .fleet
+            .streams
+            .get(&id)
+            .and_then(|s| s.session_target())
+    {
+        pty_pool.detach(&sess);
+    }
     if let Some((old_id, new_id)) = outcome.renamed {
-        if let Some(sess) = state.fleet.streams.get(&old_id).and_then(|s| s.session_target()) {
+        if let Some(sess) = state
+            .fleet
+            .streams
+            .get(&old_id)
+            .and_then(|s| s.session_target())
+        {
             pty_pool.detach(&sess);
         }
         for slot in &mut state.slots {
@@ -533,6 +631,13 @@ fn apply_action_outcome(
         if let Some(stage) = state.pending_shell_stage.remove(&old_id) {
             state.pending_shell_stage.insert(new_id.clone(), stage);
         }
+        if let Some(mut watch) = state.pending_shell_watch.remove(&old_id) {
+            if let Some(ref mut spec) = watch {
+                spec.stream_id = new_id.clone();
+            }
+            state.pending_shell_watch.insert(new_id.clone(), watch);
+        }
+        pty_pool.rename_shell(&old_id, &new_id);
         if let Some(cwd) = state.shell_cwd_overrides.remove(&old_id) {
             state.shell_cwd_overrides.insert(new_id.clone(), cwd);
         }
@@ -556,9 +661,12 @@ fn apply_action_outcome(
         state.fleet.apply_usage(usage);
     }
     let prev_panes = snapshot_stream_panes(state);
-    let (snap, local_sessions) = read_local_snapshot(tmux);
-    let live_tmux_set: std::collections::HashSet<String> =
-        local_sessions.keys().cloned().collect();
+    let (snap, local_sessions) = if state.fleet.desk_connected {
+        read_local_snapshot(tmux)
+    } else {
+        read_local_snapshot_probed(tmux)
+    };
+    let live_tmux_set: std::collections::HashSet<String> = local_sessions.keys().cloned().collect();
     let snap_projects_empty = snap.projects.is_empty();
     if !state.fleet.desk_connected {
         state.fleet.apply_snapshot(snap);
@@ -610,7 +718,11 @@ fn apply_action_outcome(
         };
         if should_focus {
             if state.popup_mode
-                && let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target())
+                && let Some(sess) = state
+                    .fleet
+                    .streams
+                    .get(&id)
+                    .and_then(|s| s.session_target())
             {
                 state.raw_attach_target = Some(sess);
                 state.should_quit = true;
@@ -719,11 +831,13 @@ fn handle_pty_notice(notice: PtyNotice, state: &mut AppState, areas: Option<&She
             emit_osc52(&text);
             false
         }
+        PtyNotice::ShellWatchReady => true,
         PtyNotice::Exited(key) => {
             if let Some(shell_key) = key.strip_prefix("shell:") {
                 let was_visible =
                     state.is_companion_shell_open() && shell_key == state.active_shell_key();
                 state.open_companion_shells.remove(shell_key);
+                state.pending_shell_watch.remove(shell_key);
                 if was_visible && state.focus == FocusTarget::CompanionShell {
                     state.focus = FocusTarget::Stage(state.active_slot);
                 }
@@ -738,8 +852,16 @@ fn handle_pty_notice(notice: PtyNotice, state: &mut AppState, areas: Option<&She
 /// Suppress chimes on the active focused Stage stream while the user is actively typing/editing
 /// in it (e.g. Esc Esc rewind/edit in Claude Code or cancelling a turn).
 const ACTIVE_INPUT_QUIET: Duration = Duration::from_secs(6);
+const MANUAL_STOP_QUIET: Duration = Duration::from_secs(30);
 
 fn should_chime_for_stream(state: &AppState, stream_id: &str) -> bool {
+    if state
+        .manually_stopped
+        .get(stream_id)
+        .is_some_and(|at| at.elapsed() < MANUAL_STOP_QUIET)
+    {
+        return false;
+    }
     let viewing_focused = state.terminal_focused
         && state.mode != WorkspaceMode::Wall
         && !matches!(state.focus, FocusTarget::Rail)
@@ -867,7 +989,8 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
                         let next_wait = local.normalized_label() == "Needs you";
                         if prev_wait != next_wait {
                             if should_chime_for_stream(state, &local.id) {
-                                bell = BellKind::merge(bell, stream_transition_bell(existing, &local));
+                                bell =
+                                    BellKind::merge(bell, stream_transition_bell(existing, &local));
                             }
                             if let Some(target) = state.fleet.streams.get_mut(&local.id) {
                                 target.state = local.state;
@@ -889,20 +1012,42 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
             let active_id = state.active_stream_id().map(str::to_string);
             let can_open_now = state.modal.is_none() && state.mode != WorkspaceMode::Wall;
             for req in reqs {
-                if can_open_now && active_id.as_deref() == Some(req.stream.as_str()) {
+                if state
+                    .active_shell_banners
+                    .get(&req.stream)
+                    .is_some_and(|r| r.id == req.id)
+                {
+                    let _ = workers
+                        .action_tx
+                        .try_send(ActionCmd::ConsumeShellRequest(req.id));
+                    continue;
+                }
+                if can_open_now
+                    && active_id.as_deref() == Some(req.stream.as_str())
+                    && !state.active_shell_banners.contains_key(&req.stream)
+                {
+                    if !desk_api::claim_shell_request(&req) {
+                        continue;
+                    }
+                    let request_id = req.id.clone();
                     let stream = req.stream.clone();
                     let note = req.note.clone();
                     if should_chime_for_stream(state, &stream) {
                         bell = BellKind::merge(bell, Some(BellKind::Waiting));
                     }
-                    state.activate_shell_request(req);
+                    let focused_shell = state.activate_shell_request(req);
                     let _ = workers
                         .action_tx
-                        .try_send(ActionCmd::ConsumeShellRequest(stream.clone()));
-                    let msg = if note.is_empty() {
-                        format!("⌘ Companion shell opened by {stream}")
+                        .try_send(ActionCmd::ConsumeShellRequest(request_id));
+                    let focus_hint = if focused_shell {
+                        ""
                     } else {
-                        format!("⌘ {stream}: {note}")
+                        " (Alt+l to focus)"
+                    };
+                    let msg = if note.is_empty() {
+                        format!("⌘ Companion shell opened by {stream}{focus_hint}")
+                    } else {
+                        format!("⌘ {stream}: {note}{focus_hint}")
                     };
                     state.toast = Some(Toast::info(msg));
                 } else {
@@ -950,6 +1095,34 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
             if let Some(q) = queued {
                 state.fleet.queued_directives = q;
             }
+            if let Some(ModalState::DirectiveQueue(f)) = &mut state.modal {
+                let len = state.fleet.queued_directives.len();
+                f.selected = f.clamped_selected(len);
+                if let Some(cid) = &f.cancelling_id
+                    && !state.fleet.queued_directives.iter().any(|d| &d.id == cid)
+                {
+                    f.cancelling_id = None;
+                }
+            }
+        }
+        SyncEvent::SwitchProposals(list) => {
+            for p in &list {
+                if !state.fleet.switch_proposals.contains_key(&p.stream_id)
+                    && should_chime_for_stream(state, &p.stream_id)
+                {
+                    bell = BellKind::merge(bell, Some(BellKind::Waiting));
+                }
+            }
+            state.fleet.set_switch_proposals(list);
+            // Answered elsewhere (Decide on the phone): close the stale question here too.
+            if let Some(ModalState::SwitchProposal(f)) = &state.modal
+                && !state
+                    .fleet
+                    .switch_proposals
+                    .contains_key(&f.proposal.stream_id)
+            {
+                state.modal = None;
+            }
         }
         SyncEvent::DeskConnected(ok) => state.fleet.desk_connected = ok,
         SyncEvent::UpdateAvailable(ver) => state.fleet.update_available = ver,
@@ -962,8 +1135,33 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
                     s.touched_at = fact.touched_at;
                     s.pane = Some(fact.pane_id.clone());
                     s.pane_in_mode = fact.pane_in_mode;
+                    s.session_created = fact.session_created;
                 }
             }
+        }
+    }
+
+    let newly_interrupted = sync_running_tracker(state, false);
+    if !newly_interrupted.is_empty() {
+        let names = newly_interrupted.join(", ");
+        state.toast = Some(Toast::info(format!(
+            "↺ Interrupted mid-run: {names} — Alt+p → Resume interrupted"
+        )));
+    }
+
+    state
+        .manually_stopped
+        .retain(|_, at| at.elapsed() < MANUAL_STOP_QUIET);
+    let stopped_ids: Vec<String> = state.manually_stopped.keys().cloned().collect();
+    for sid in stopped_ids {
+        if state
+            .fleet
+            .streams
+            .get(&sid)
+            .is_some_and(|s| s.normalized_label() == "Idle" && s.finished_mins_ago().is_some())
+            && state.fleet.mark_seen(&sid)
+        {
+            flush_pending_seen(state, workers);
         }
     }
 
@@ -1024,63 +1222,191 @@ fn maybe_activate_pending_shell(state: &mut AppState, workers: &Workers) {
     let Some(active_id) = state.active_stream_id().map(str::to_string) else {
         return;
     };
+    if state.active_shell_banners.contains_key(&active_id) {
+        return;
+    }
     if let Some(req) = state.fleet.pending_shell_requests.remove(&active_id) {
+        if !desk_api::claim_shell_request(&req) {
+            return;
+        }
+        let request_id = req.id.clone();
         state.activate_shell_request(req);
         let _ = workers
             .action_tx
-            .try_send(ActionCmd::ConsumeShellRequest(active_id));
+            .try_send(ActionCmd::ConsumeShellRequest(request_id));
     }
 }
 
-fn flush_pending_shell_stage(state: &mut AppState, pty_pool: &PtyPool) -> bool {
-    if !state.is_companion_shell_open() {
-        return false;
+/// Ask about a plan-limit switch once each time its stream becomes the active one, so Esc means
+/// "later" instead of the question popping straight back on the next sync.
+fn maybe_offer_switch_proposal(state: &mut AppState) {
+    if state.modal.is_some() || state.mode == WorkspaceMode::Wall {
+        return;
     }
-    let key = state
+    let Some(proposal) = state
         .active_stream_id()
-        .unwrap_or("_global")
-        .to_string();
-    let ready = state
-        .pending_shell_stage
-        .get(&key)
-        .is_some_and(|(_, at)| Instant::now() >= *at);
-    if !ready {
-        return false;
-    }
-    let Some(pty) = pty_pool.get_existing_shell(&key) else {
-        return false;
+        .and_then(|id| state.fleet.switch_proposals.get(id))
+        .cloned()
+    else {
+        state.switch_offered_for = None;
+        return;
     };
-    if let Some((cmd, _)) = state.pending_shell_stage.remove(&key) {
-        let clean: String = cmd
-            .chars()
-            .filter(|c| !matches!(c, '\r' | '\n'))
-            .collect();
-        if !clean.is_empty() {
-            pty.write_bytes(clean.as_bytes());
-            return true;
-        }
+    if state.switch_offered_for.as_deref() == Some(proposal.stream_id.as_str()) {
+        return;
     }
-    false
+    state.switch_offered_for = Some(proposal.stream_id.clone());
+    state.modal = Some(ModalState::SwitchProposal(SwitchProposalForm::new(
+        proposal,
+    )));
+}
+
+fn submit_switch_choice(state: &mut AppState, workers: &Workers, form: &SwitchProposalForm) {
+    let Some(choice) = form.choices().get(form.selected).cloned() else {
+        return;
+    };
+    let stream_id = form.proposal.stream_id.clone();
+    state.fleet.switch_proposals.remove(&stream_id);
+    let cmd = match choice {
+        SwitchChoice::Approve(model) => {
+            let to = config::harness_display_label(&form.proposal.to);
+            let on = model
+                .as_deref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            state.toast = Some(Toast::working(format!("Switching {stream_id} → {to}{on}…")));
+            ActionCmd::ApproveSwitch { stream_id, model }
+        }
+        SwitchChoice::Dismiss => ActionCmd::DismissSwitch { stream_id },
+    };
+    let _ = workers.action_tx.try_send(cmd);
 }
 
 fn paste_active_shell_cmd(state: &mut AppState, pty_pool: &PtyPool) {
-    let key = state
-        .active_stream_id()
-        .unwrap_or("_global")
-        .to_string();
-    state.pending_shell_stage.remove(&key);
-    let Some(req) = state.active_shell_banners.get(&key) else {
+    let key = state.active_stream_id().unwrap_or("_global").to_string();
+    let Some((clean, _)) = state.pending_shell_stage.get(&key) else {
+        state.toast = Some(Toast::info("No new command to paste"));
         return;
     };
-    let clean = req.sanitized_cmd();
-    if clean.is_empty() {
+    if pty_pool.get_existing_shell(&key).is_some_and(|pty| {
+        pty.mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+    }) {
+        state.toast = Some(Toast::info("Exit the full-screen program before pasting"));
         return;
     }
     if let Some(pty) = pty_pool.get_existing_shell(&key) {
+        let Some(req) = state.active_shell_banners.get(&key) else {
+            return;
+        };
+        if req.stream != key || !desk_api::shell_request_current(req) {
+            state.toast = Some(Toast::info("Stream changed. Request a new command."));
+            return;
+        }
+        state.pending_shell_watch.remove(&key);
         pty.write_bytes(clean.as_bytes());
+        if let Some(spec) = req.watch_spec() {
+            pty.arm_watch(spec);
+        } else {
+            pty.disarm_watch();
+        }
+        state.pending_shell_stage.remove(&key);
         state.focus = FocusTarget::CompanionShell;
-        state.toast = Some(Toast::info("Pasted command into shell (review and press Enter)"));
+        state.toast = Some(Toast::info(
+            "Pasted command into shell (review and press Enter)",
+        ));
     }
+}
+
+fn sync_and_poll_shell_watches(
+    state: &mut AppState,
+    pty_pool: &PtyPool,
+    workers: &Workers,
+) -> bool {
+    let mut changed = false;
+    let pending_keys: Vec<String> = state.pending_shell_watch.keys().cloned().collect();
+    for key in pending_keys {
+        if let Some(pty) = pty_pool.get_existing_shell(&key)
+            && let Some(opt_spec) = state.pending_shell_watch.remove(&key)
+        {
+            match opt_spec {
+                Some(spec) => pty.arm_watch(spec),
+                None => pty.disarm_watch(),
+            }
+            changed = true;
+        }
+    }
+
+    let now = Instant::now();
+    for (shell_key, pty) in pty_pool.shell_entries() {
+        if let Some(delivery) = pty.take_ready_watch_delivery(now) {
+            let Some(banner) = state.active_shell_banners.get_mut(&shell_key) else {
+                continue;
+            };
+            if banner.id != delivery.request_id
+                || banner.launch.is_empty()
+                || banner.stream != shell_key
+                || !state.fleet.streams.contains_key(&shell_key)
+            {
+                continue;
+            }
+            banner.expect = None;
+            banner.on_done = false;
+            let msg = delivery.format_agent_message();
+            let _ = workers.action_tx.try_send(ActionCmd::DeliverShellOutput {
+                stream_id: shell_key,
+                launch: Some(banner.launch.clone()),
+                text: msg,
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn send_active_shell_output(state: &mut AppState, pty_pool: &PtyPool, workers: &Workers) {
+    let Some(stream_id) = state.active_stream_id().map(str::to_string) else {
+        state.toast = Some(Toast::info(
+            "No active stream to send companion shell output to",
+        ));
+        return;
+    };
+    let Some(pty) = pty_pool.get_existing_shell(&stream_id) else {
+        state.toast = Some(Toast::info("Companion shell is not running"));
+        return;
+    };
+    let snapshot = pty.manual_shell_snapshot().or_else(|| {
+        let term = pty.term.lock().ok()?;
+        let text = vt_render::extract_visible_plain_text(&term);
+        let cleaned = shell_watch::sanitize_and_cap_output(&text, 3000);
+        (!cleaned.is_empty()).then_some((cleaned, None))
+    });
+    let Some((output, exit_code)) = snapshot else {
+        state.toast = Some(Toast::info("No companion shell output to send yet"));
+        return;
+    };
+    // Disarm any armed watch since the user explicitly pushed the output now.
+    state.pending_shell_watch.remove(&stream_id);
+    pty.disarm_watch();
+    if let Some(banner) = state.active_shell_banners.get_mut(&stream_id) {
+        banner.expect = None;
+        banner.on_done = false;
+    }
+    let delivery = shell_watch::ShellWatchDelivery {
+        request_id: String::new(),
+        stream_id: stream_id.clone(),
+        matched_pattern: None,
+        exit_code,
+        output,
+    };
+    let _ = workers.action_tx.try_send(ActionCmd::DeliverShellOutput {
+        launch: state
+            .active_shell_banners
+            .get(&stream_id)
+            .map(|b| b.launch.clone())
+            .filter(|s| !s.is_empty()),
+        stream_id,
+        text: delivery.format_agent_message(),
+    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1157,9 +1483,7 @@ fn clear_prompt_outcome(
                 return None;
             }
             Some(true) => {
-                state.toast = Some(Toast::info(
-                    "Fullscreen app open in shell — not clearing",
-                ));
+                state.toast = Some(Toast::info("Fullscreen app open in shell — not clearing"));
                 return None;
             }
             Some(false) => {
@@ -1269,9 +1593,10 @@ fn clear_active_prompt(state: &mut AppState, pty_pool: &PtyPool, from_palette: b
     } else {
         None
     };
-    let shell_alt_screen = shell_pty
-        .as_ref()
-        .map(|p| p.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN));
+    let shell_alt_screen = shell_pty.as_ref().map(|p| {
+        p.mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+    });
 
     let stage_pty = if matches!(state.focus, FocusTarget::Stage(_)) {
         state
@@ -1335,12 +1660,16 @@ fn tick_pending_prompt_clear_with_box(
     let still_active = state.mode != WorkspaceMode::Wall
         && matches!(state.focus, FocusTarget::Stage(_))
         && state.active_stream_id() == Some(pending.stream_id.as_str())
-        && state.fleet.streams.get(&pending.stream_id).is_some_and(|s| {
-            let is_pi = crate::config::harness_is_pi_like(&s.agent);
-            s.is_open_live()
-                && s.normalized_label() != "Needs you"
-                && (is_pi || s.normalized_label() != "Working")
-        });
+        && state
+            .fleet
+            .streams
+            .get(&pending.stream_id)
+            .is_some_and(|s| {
+                let is_pi = crate::config::harness_is_pi_like(&s.agent);
+                s.is_open_live()
+                    && s.normalized_label() != "Needs you"
+                    && (is_pi || s.normalized_label() != "Working")
+            });
     if !still_active {
         dismiss_clearing_toast(state);
         return (true, None);
@@ -1537,6 +1866,7 @@ fn handle_input(
 
     flush_pending_seen(state, workers);
     maybe_activate_pending_shell(state, workers);
+    maybe_offer_switch_proposal(state);
 }
 
 fn paste_into_modal(modal: &mut ModalState, text: &str) {
@@ -1605,9 +1935,8 @@ fn target_stream_for_action(state: &AppState) -> Option<StreamInfo> {
         let rows = state
             .fleet
             .rail_rows(&state.rail_filter, &state.collapsed_projects);
-        if let Some(
-            RailRow::Stream(id) | RailRow::AttentionStream(id) | RailRow::OutsideTab(id),
-        ) = rows.get(state.rail_cursor)
+        if let Some(RailRow::Stream(id) | RailRow::AttentionStream(id) | RailRow::OutsideTab(id)) =
+            rows.get(state.rail_cursor)
         {
             return state.fleet.streams.get(id).cloned();
         }
@@ -1669,7 +1998,9 @@ fn reorder_rail_project(state: &mut AppState, rows: &[RailRow], delta: isize) {
         _ => return,
     };
     if !state.rail_filter.is_empty() {
-        state.toast = Some(Toast::info("Clear Rail filter (Esc) before reordering projects."));
+        state.toast = Some(Toast::info(
+            "Clear Rail filter (Esc) before reordering projects.",
+        ));
         return;
     }
     let visible: Vec<String> = rows
@@ -1726,11 +2057,11 @@ fn request_reload_stream(state: &mut AppState, workers: &Workers) {
     }
     let id = s.id;
     state.restoring_streams.insert(id.clone());
+    state.manually_stopped.insert(id.clone(), Instant::now());
     state.toast = Some(Toast::info(format!("Reloading {id}…")));
-    let _ = workers.action_tx.send(ActionCmd::ReloadStream {
-        id,
-        force: false,
-    });
+    let _ = workers
+        .action_tx
+        .send(ActionCmd::ReloadStream { id, force: false });
 }
 
 fn request_restore_stream(id: String, state: &mut AppState, workers: &Workers) {
@@ -1749,12 +2080,11 @@ fn request_restore_stream(id: String, state: &mut AppState, workers: &Workers) {
         }
         // Restoring from Rail or Wall runs in the background so rapid restores never yank
         // focus out of the list or send navigation keys into a newly restored terminal.
-        let open_target =
-            if state.focus == FocusTarget::Rail || state.mode == WorkspaceMode::Wall {
-                OpenTarget::Background
-            } else {
-                OpenTarget::Focus
-            };
+        let open_target = if state.focus == FocusTarget::Rail || state.mode == WorkspaceMode::Wall {
+            OpenTarget::Background
+        } else {
+            OpenTarget::Focus
+        };
         if workers
             .action_tx
             .try_send(ActionCmd::RestoreStream {
@@ -1807,6 +2137,62 @@ fn request_restore_all_stopped(state: &mut AppState, workers: &Workers) {
     }
 }
 
+/// Reconcile `running.json` against the live fleet snapshot, persisting active Working streams
+/// and promoting any crashed/recreated ones into `interrupted_streams`.
+/// When `include_existing` is true (on startup), returns all currently interrupted IDs so the UI
+/// can surface a single startup banner; otherwise returns only newly interrupted IDs.
+fn sync_running_tracker(state: &mut AppState, include_existing: bool) -> Vec<String> {
+    if state.fleet.streams.is_empty() {
+        return Vec::new();
+    }
+    let Ok(_guard) = persist::lock_file(&desk_api::desk_home().join(".running.lock")) else {
+        state.toast = Some(Toast::info("Could not lock crash recovery state"));
+        return Vec::new();
+    };
+    let prev = persist::load_running();
+    let now = model::unix_now();
+    let (next, newly_interrupted) = persist::reconcile_running(&prev, &state.fleet.streams, now);
+    if next.active != prev.active || next.interrupted != prev.interrupted {
+        persist::save_running(&next);
+    }
+    state.fleet.interrupted_streams = next.interrupted;
+    if include_existing {
+        state.fleet.interrupted_streams.keys().cloned().collect()
+    } else {
+        newly_interrupted
+    }
+}
+
+fn request_resume_interrupted(state: &mut AppState, workers: &Workers) {
+    let ids: Vec<String> = state.fleet.interrupted_streams.keys().cloned().collect();
+    if ids.is_empty() {
+        state.toast = Some(Toast::info("No crash-interrupted streams to resume"));
+        return;
+    }
+    let count = ids.len();
+    if workers
+        .action_tx
+        .try_send(ActionCmd::ResumeInterrupted { ids: ids.clone() })
+        .is_ok()
+    {
+        for id in ids {
+            if state
+                .fleet
+                .streams
+                .get(&id)
+                .is_some_and(|s| !s.is_open_live())
+            {
+                state.restoring_streams.insert(id);
+            }
+        }
+        state.toast = Some(Toast::working(format!(
+            "Resuming {count} interrupted stream(s)…"
+        )));
+    } else {
+        state.toast = Some(Toast::error("Action queue is busy — try again in a moment"));
+    }
+}
+
 fn open_switch_modal(state: &mut AppState) {
     if let Some(s) = target_stream_for_action(state) {
         if let Some(form) = SwitchForm::from_stream(&s) {
@@ -1828,8 +2214,10 @@ fn handle_key(
     areas: Option<&ShellAreas>,
 ) {
     // Any keyboard action dismisses an existing drag-selection highlight cleanly and cancels
-    // any in-flight automated prompt clear (except a repeat Alt+c / leader c, which debounces).
+    // any in-flight automated prompt clear (except a repeat Alt+c / leader c, which debounces)
+    // or pending tap-to-cursor vertical settle.
     state.selection = None;
+    state.pending_tap_cursor = None;
     let is_repeat_clear = (key.code == KeyCode::Char('c')
         && key.modifiers.contains(KeyModifiers::ALT)
         && !key.modifiers.contains(KeyModifiers::CONTROL))
@@ -1871,14 +2259,26 @@ fn handle_key(
         }
     }
 
-    // 1) Active Ctrl+Space leader chord
+    // 1) Active Ctrl+Space / Alt+Space leader chord
     if state.leader_since.is_some() {
         state.leader_since = None;
-        if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            if let Some(pty) = focused_pty(state, pty_pool) {
-                pty.write_bytes(&[0x00]);
+        if key.code == KeyCode::Char(' ') {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+            {
+                if let Some(pty) = focused_pty(state, pty_pool) {
+                    pty.write_bytes(&[0x00]);
+                }
+                return;
             }
-            return;
+            if key.modifiers.contains(KeyModifiers::ALT)
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                if let Some(pty) = focused_pty(state, pty_pool) {
+                    pty.write_bytes(b"\x1b ");
+                }
+                return;
+            }
         }
         match key.code {
             KeyCode::Char('s') => state.focus_rail(),
@@ -1892,7 +2292,7 @@ fn handle_key(
             KeyCode::Char('v') => request_pull_mobile_screenshot(state, workers),
             KeyCode::Char('m') => state.pending_voice_toggle = true,
             KeyCode::Char('n') => {
-                state.modal = Some(ModalState::NewStream(NewStreamForm::for_state(state, None)));
+                state.modal = Some(new_stream_dialog(state));
             }
             KeyCode::Char('P') => {
                 state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
@@ -1911,6 +2311,9 @@ fn handle_key(
             KeyCode::Char('X') => open_close_modal(state),
             KeyCode::Char('b') => {
                 state.modal = Some(ModalState::Directive(DirectiveForm::for_state(state)));
+            }
+            KeyCode::Char('q') => {
+                open_directive_queue_modal(state, None);
             }
             KeyCode::Char('h') | KeyCode::Char('?') => state.modal = Some(ModalState::Help),
             KeyCode::Char('d') => state.should_quit = true,
@@ -1935,8 +2338,11 @@ fn handle_key(
         return;
     }
 
-    // 2) Ctrl+Space leader
-    if key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    // 2) Desk leader: Ctrl+Space or Alt+Space (Android-safe when Ctrl+Space switches IME)
+    if key.code == KeyCode::Char(' ')
+        && (key.modifiers.contains(KeyModifiers::CONTROL)
+            ^ key.modifiers.contains(KeyModifiers::ALT))
+    {
         state.leader_since = Some(Instant::now());
         return;
     }
@@ -1952,6 +2358,10 @@ fn handle_key(
     }
     if key.code == KeyCode::F(6) {
         state.pending_voice_toggle = true;
+        return;
+    }
+    if key.code == KeyCode::F(7) {
+        request_pull_mobile_screenshot(state, workers);
         return;
     }
     if state.voice_recording_since.is_some() {
@@ -1977,6 +2387,10 @@ fn handle_key(
                 if state.focus == FocusTarget::CompanionShell {
                     let key = state.active_shell_key();
                     state.open_companion_shells.remove(&key);
+                    state.pending_shell_watch.remove(&key);
+                    if let Some(pty) = pty_pool.get_existing_shell(&key) {
+                        pty.disarm_watch();
+                    }
                     state.focus = FocusTarget::Stage(state.active_slot);
                 } else {
                     state.close_active_split();
@@ -1988,7 +2402,7 @@ fn handle_key(
                 return;
             }
             KeyCode::Char('n') => {
-                state.modal = Some(ModalState::NewStream(NewStreamForm::for_state(state, None)));
+                state.modal = Some(new_stream_dialog(state));
                 return;
             }
             KeyCode::Char('N') => {
@@ -2011,6 +2425,10 @@ fn handle_key(
                 paste_active_shell_cmd(state, pty_pool);
                 return;
             }
+            KeyCode::Char('e') if state.is_companion_shell_open() => {
+                send_active_shell_output(state, pty_pool, workers);
+                return;
+            }
             KeyCode::Char('r') => {
                 open_rename_modal(state);
                 return;
@@ -2025,6 +2443,10 @@ fn handle_key(
             }
             KeyCode::Char('g') | KeyCode::Char('D') => {
                 state.modal = Some(ModalState::Directive(DirectiveForm::for_state(state)));
+                return;
+            }
+            KeyCode::Char('G') => {
+                open_directive_queue_modal(state, None);
                 return;
             }
             KeyCode::Char('?') => {
@@ -2076,7 +2498,7 @@ fn handle_key(
                 clear_active_prompt(state, pty_pool, false);
                 return;
             }
-            KeyCode::Char('v') => {
+            KeyCode::Char('v') if links::is_ssh_session() => {
                 request_pull_mobile_screenshot(state, workers);
                 return;
             }
@@ -2214,8 +2636,15 @@ fn handle_key(
     // 8) Forward directly into focused live PTY (or handle 'r' restore on parked/stopped screen)
     if let Some(pty) = focused_pty(state, pty_pool) {
         if state.focus == FocusTarget::CompanionShell {
-            let key = state.active_stream_id().unwrap_or("_global").to_string();
-            state.pending_shell_stage.remove(&key);
+            let shell_key = state.active_stream_id().unwrap_or("_global").to_string();
+            state.pending_shell_stage.remove(&shell_key);
+            if key.code == KeyCode::Enter
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                pty.notify_enter();
+            }
         }
         if let Some(bytes) = input_encode::encode_key(key, pty.mode()) {
             // If the tmux pane is in copy-mode and the user types a non-scroll key, exit copy-mode
@@ -2230,7 +2659,9 @@ fn handle_key(
                     | KeyCode::PageDown
                     | KeyCode::Home
                     | KeyCode::End
-            ) && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            ) && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
             if matches!(state.focus, FocusTarget::Stage(_)) && !is_scroll_nav {
                 exit_copy_mode_if_active(state);
             }
@@ -2238,6 +2669,28 @@ fn handle_key(
             if matches!(state.focus, FocusTarget::Stage(_))
                 && let Some(id) = state.active_stream_id().map(str::to_string)
             {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                let is_manual_interrupt = !alt
+                    && matches!(
+                        (key.code, ctrl),
+                        (KeyCode::Esc, false) | (KeyCode::Char('c'), true)
+                    );
+                if is_manual_interrupt
+                    && state
+                        .fleet
+                        .streams
+                        .get(&id)
+                        .is_some_and(|s| s.normalized_label() == "Working")
+                {
+                    state.manually_stopped.insert(id.clone(), Instant::now());
+                } else if key.code == KeyCode::Enter
+                    && !ctrl
+                    && !alt
+                    && !key.modifiers.contains(KeyModifiers::SHIFT)
+                {
+                    state.manually_stopped.remove(&id);
+                }
                 state.last_stage_input = Some((id.clone(), Instant::now()));
                 state.fleet.mark_seen(&id);
                 track_stage_keystroke_draft(key, &id, state);
@@ -2287,7 +2740,10 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
 
     match &mut modal {
         ModalState::Help => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+            ) {
                 return; // stays closed
             }
         }
@@ -2360,7 +2816,8 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             },
             KeyCode::Enter => match f.validate_fields(state) {
                 Ok(()) => {
-                    let park_first = if let Some(holder) = f.gpu_conflict(state).map(str::to_string) {
+                    let park_first = if let Some(holder) = f.gpu_conflict(state).map(str::to_string)
+                    {
                         if f.park_holder_confirm.as_deref() == Some(holder.as_str()) {
                             Some(holder)
                         } else {
@@ -2536,8 +2993,7 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                     f.error = None;
                 }
                 2 if !f.agent_choices.is_empty() => {
-                    f.agent_idx =
-                        (f.agent_idx + f.agent_choices.len() - 1) % f.agent_choices.len();
+                    f.agent_idx = (f.agent_idx + f.agent_choices.len() - 1) % f.agent_choices.len();
                     f.error = None;
                     f.park_holder_confirm = None;
                 }
@@ -2635,9 +3091,9 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::ALT) => return,
             KeyCode::Char('r') => {
                 state.toast = Some(Toast::working("Probing live harness consumption…"));
-                let _ = workers
-                    .action_tx
-                    .try_send(ActionCmd::RefreshUsage { force_refresh: true });
+                let _ = workers.action_tx.try_send(ActionCmd::RefreshUsage {
+                    force_refresh: true,
+                });
             }
             KeyCode::Char('s') => {
                 open_switch_modal(state);
@@ -2645,16 +3101,14 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             }
             _ => {}
         },
-        ModalState::Settings(f) => {
-            match handle_settings_key(key, f, state) {
-                SettingsOutcome::Keep => {}
-                SettingsOutcome::Close => return,
-                SettingsOutcome::OpenNewProject => {
-                    state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
-                    return;
-                }
+        ModalState::Settings(f) => match handle_settings_key(key, f, state) {
+            SettingsOutcome::Keep => {}
+            SettingsOutcome::Close => return,
+            SettingsOutcome::OpenNewProject => {
+                state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
+                return;
             }
-        }
+        },
         ModalState::Rename(f) => match key.code {
             KeyCode::Esc => return,
             KeyCode::Backspace => {
@@ -2686,8 +3140,13 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Char('p') if c.in_desk && c.is_live => {
                 let was_viewing = state.active_stream_id() == Some(c.stream_id.as_str())
                     || state.focus == FocusTarget::Rail;
+                state
+                    .manually_stopped
+                    .insert(c.stream_id.clone(), Instant::now());
                 state.toast = Some(Toast::working(format!("Parking {}…", c.stream_id)));
-                let _ = workers.action_tx.try_send(ActionCmd::ParkStream(c.stream_id.clone()));
+                let _ = workers
+                    .action_tx
+                    .try_send(ActionCmd::ParkStream(c.stream_id.clone()));
                 if was_viewing {
                     state.focus_rail_after_close(&c.stream_id);
                 }
@@ -2696,6 +3155,9 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             KeyCode::Char('d') if c.in_desk => {
                 let was_viewing = state.active_stream_id() == Some(c.stream_id.as_str())
                     || state.focus == FocusTarget::Rail;
+                state
+                    .manually_stopped
+                    .insert(c.stream_id.clone(), Instant::now());
                 state.toast = Some(Toast::working(format!("Removing {}…", c.stream_id)));
                 // Always pass `--park`: a Stopped ("agent exited") stream still has its open tmux
                 // shell session, and `--park` is a safe no-op if no tmux session exists.
@@ -2734,13 +3196,17 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                         None => format!("Restoring {}…", c.stream_id),
                     }));
                 } else {
-                    state.toast = Some(Toast::error("Action queue is busy — try again in a moment"));
+                    state.toast =
+                        Some(Toast::error("Action queue is busy — try again in a moment"));
                 }
                 return;
             }
             KeyCode::Char('e') if !c.in_desk => {
                 let was_viewing = state.active_stream_id() == Some(c.stream_id.as_str())
                     || state.focus == FocusTarget::Rail;
+                state
+                    .manually_stopped
+                    .insert(c.stream_id.clone(), Instant::now());
                 state.toast = Some(Toast::working(format!("Ending {}…", c.heading)));
                 let _ = workers.action_tx.try_send(ActionCmd::EndOutsideTab {
                     session_id: c.stream_id.clone(),
@@ -2857,6 +3323,14 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 } else {
                     None
                 };
+                if f.mid_turn && !f.now {
+                    f.now = true;
+                    f.error = Some(
+                        "Mid-turn: Enter again interrupts it and switches · Esc cancels".into(),
+                    );
+                    state.modal = Some(modal);
+                    return;
+                }
                 let to = f.selected_target().to_string();
                 state.toast = Some(Toast::working(match &park_first {
                     Some(h) => format!("Parking {h} & switching {} → {to}…", f.stream_id),
@@ -2912,16 +3386,73 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             }
             _ => {}
         },
+        ModalState::DirectiveQueue(f) => {
+            let len = state.fleet.queued_directives.len();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return,
+                KeyCode::Char('G') if key.modifiers.contains(KeyModifiers::ALT) => return,
+                KeyCode::Up | KeyCode::Char('k') => f.move_selection(-1, len),
+                KeyCode::Down | KeyCode::Char('j') => f.move_selection(1, len),
+                KeyCode::PageDown | KeyCode::Char('J') => {
+                    f.detail_scroll = f.detail_scroll.saturating_add(4);
+                }
+                KeyCode::PageUp | KeyCode::Char('K') => {
+                    f.detail_scroll = f.detail_scroll.saturating_sub(4);
+                }
+                KeyCode::Char('n') | KeyCode::Char('g') => {
+                    state.modal = Some(ModalState::Directive(DirectiveForm::for_state(state)));
+                    return;
+                }
+                KeyCode::Enter => {
+                    if let Some(q) = state
+                        .fleet
+                        .queued_directives
+                        .get(f.clamped_selected(len))
+                        .cloned()
+                    {
+                        select_stream_from_picker(state, &q.stream_id);
+                        return;
+                    }
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
+                    cancel_selected_queued_directive(f, state, workers);
+                }
+                _ => {}
+            }
+        }
+        ModalState::SwitchProposal(f) => match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => f.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => f.move_selection(1),
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = c as usize - '1' as usize;
+                if idx < f.choices().len() {
+                    f.selected = idx;
+                    submit_switch_choice(state, workers, f);
+                    return;
+                }
+            }
+            KeyCode::Char('d') => {
+                f.selected = f.choices().len() - 1;
+                submit_switch_choice(state, workers, f);
+                return;
+            }
+            KeyCode::Enter => {
+                submit_switch_choice(state, workers, f);
+                return;
+            }
+            _ => {}
+        },
         ModalState::ConfirmReload { stream_id, .. } => match key.code {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => return,
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                 let id = stream_id.clone();
                 if state.restoring_streams.insert(id.clone()) {
+                    state.manually_stopped.insert(id.clone(), Instant::now());
                     state.toast = Some(Toast::info(format!("Reloading {id}…")));
-                    let _ = workers.action_tx.send(ActionCmd::ReloadStream {
-                        id,
-                        force: true,
-                    });
+                    let _ = workers
+                        .action_tx
+                        .send(ActionCmd::ReloadStream { id, force: true });
                 }
                 return;
             }
@@ -2963,7 +3494,7 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
     match action {
         PaletteAction::OpenStream(id) => state.open_stream(&id),
         PaletteAction::NewStream => {
-            state.modal = Some(ModalState::NewStream(NewStreamForm::for_state(state, None)));
+            state.modal = Some(new_stream_dialog(state));
         }
         PaletteAction::NewProject => {
             state.modal = Some(ModalState::NewProject(NewProjectForm::new()));
@@ -2985,9 +3516,18 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
         }
         PaletteAction::ReloadStream => request_reload_stream(state, workers),
         PaletteAction::RestoreAllStopped => request_restore_all_stopped(state, workers),
+        PaletteAction::ResumeInterrupted => request_resume_interrupted(state, workers),
+        PaletteAction::ClearInterrupted => {
+            let rs = persist::clear_interrupted(None);
+            state.fleet.interrupted_streams = rs.interrupted;
+            state.toast = Some(Toast::info("Cleared crash-interrupted markers"));
+        }
         PaletteAction::SwitchHarness => open_switch_modal(state),
         PaletteAction::BroadcastDirective => {
             state.modal = Some(ModalState::Directive(DirectiveForm::for_state(state)));
+        }
+        PaletteAction::ShowDirectiveQueue => {
+            open_directive_queue_modal(state, None);
         }
         PaletteAction::ToggleWall => toggle_wall(state),
         PaletteAction::SplitVertical => state.add_split(WorkspaceMode::SplitVertical),
@@ -3173,7 +3713,11 @@ fn handle_wall_key(
         KeyCode::Enter => {
             if let Some(id) = matching.get(state.wall_cursor).cloned() {
                 if state.popup_mode
-                    && let Some(sess) = state.fleet.streams.get(&id).and_then(|s| s.session_target())
+                    && let Some(sess) = state
+                        .fleet
+                        .streams
+                        .get(&id)
+                        .and_then(|s| s.session_target())
                 {
                     state.raw_attach_target = Some(sess);
                     state.should_quit = true;
@@ -3190,7 +3734,11 @@ fn handle_wall_key(
         }
         KeyCode::Char('m') => {
             if let Some(id) = matching.get(state.wall_cursor)
-                && state.fleet.streams.get(id).is_some_and(|s| s.is_open_live() && s.steerable)
+                && state
+                    .fleet
+                    .streams
+                    .get(id)
+                    .is_some_and(|s| s.is_open_live() && s.steerable)
             {
                 state.wall_quick_send = Some(String::new());
             }
@@ -3220,7 +3768,9 @@ fn cycle_wall_filter(state: &mut AppState) {
     }
     if let Some(cur) = &state.wall_project {
         let pos = state.fleet.projects.iter().position(|p| &p.name == cur);
-        state.wall_project = pos.and_then(|i| state.fleet.projects.get(i + 1)).map(|p| p.name.clone());
+        state.wall_project = pos
+            .and_then(|i| state.fleet.projects.get(i + 1))
+            .map(|p| p.name.clone());
     }
 }
 
@@ -3317,6 +3867,7 @@ fn handle_inspector_key(
 }
 
 fn select_stream_from_picker(state: &mut AppState, id: &str) {
+    state.pending_tap_cursor = None;
     if state.popup_mode
         && let Some(sess) = state.fleet.streams.get(id).and_then(|s| s.session_target())
     {
@@ -3347,7 +3898,9 @@ fn reorder_new_stream_agent(f: &mut NewStreamForm, delta: isize, state: &mut App
     }) {
         Ok(_) => {
             let dir = if delta < 0 { "earlier" } else { "later" };
-            state.toast = Some(Toast::success(format!("{label} moved {dir} in agent order")));
+            state.toast = Some(Toast::success(format!(
+                "{label} moved {dir} in agent order"
+            )));
         }
         Err(e) => state.toast = Some(Toast::error(e)),
     }
@@ -3469,7 +4022,9 @@ fn handle_rail_key(
             state.sync_rail_cursor_to(active.as_deref());
         }
         KeyCode::Char('r') => {
-            if let Some(RailRow::Stream(id) | RailRow::AttentionStream(id)) = rows.get(state.rail_cursor) {
+            if let Some(RailRow::Stream(id) | RailRow::AttentionStream(id)) =
+                rows.get(state.rail_cursor)
+            {
                 request_restore_stream(id.clone(), state, workers);
             }
         }
@@ -3496,17 +4051,26 @@ fn handle_mouse(
     let row = mouse.row;
 
     if state.modal.is_some() {
-        handle_modal_mouse(mouse, state);
+        handle_modal_mouse(mouse, state, workers);
         return;
     }
 
-    if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) {
         state.selection = None;
         if let Some(a) = areas {
             if let Some(rail) = a.rail
                 && rect_contains(rail, col, row)
             {
-                state.move_rail_cursor(if mouse.kind == MouseEventKind::ScrollUp { -1 } else { 1 });
+                let visible_h = rail.height.saturating_sub(2).max(1) as usize;
+                let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                state.scroll_rail(delta, visible_h);
                 return;
             }
             if let Some(insp) = a.inspector
@@ -3515,7 +4079,10 @@ fn handle_mouse(
                 if mouse.kind == MouseEventKind::ScrollUp {
                     state.inspector_scroll = state.inspector_scroll.saturating_sub(3);
                 } else {
-                    state.inspector_scroll = state.inspector_scroll.saturating_add(3);
+                    state.inspector_scroll = state
+                        .inspector_scroll
+                        .saturating_add(3)
+                        .min(state.inspector_max_scroll);
                 }
                 return;
             }
@@ -3527,12 +4094,17 @@ fn handle_mouse(
                         view_idx
                     };
                     if let Some(pty) = pty_for_slot(state, pty_pool, slot_idx) {
-                        let rx = col.saturating_sub(slot_rect.x.saturating_add(1));
-                        let ry = row.saturating_sub(slot_rect.y.saturating_add(1));
+                        let pty_rect = stage_slot_pty_rect(state, slot_idx, slot_rect);
+                        let rx = col.saturating_sub(pty_rect.x);
+                        let ry = row.saturating_sub(pty_rect.y);
                         if let Some(bytes) = input_encode::encode_mouse(mouse, rx, ry, pty.mode()) {
                             pty.write_bytes(&bytes);
                         } else {
-                            pty.scroll(if mouse.kind == MouseEventKind::ScrollUp { 3 } else { -3 });
+                            pty.scroll(if mouse.kind == MouseEventKind::ScrollUp {
+                                3
+                            } else {
+                                -3
+                            });
                         }
                     }
                     return;
@@ -3543,19 +4115,28 @@ fn handle_mouse(
             {
                 let key = state.active_stream_id().unwrap_or("_global");
                 if let Some(pty) = pty_pool.get_existing_shell(key) {
-                    let rx = col.saturating_sub(shell_rect.x.saturating_add(1));
-                    let ry = row.saturating_sub(shell_rect.y.saturating_add(1));
+                    let pty_rect = companion_shell_pty_rect(state, shell_rect);
+                    let rx = col.saturating_sub(pty_rect.x);
+                    let ry = row.saturating_sub(pty_rect.y);
                     if let Some(bytes) = input_encode::encode_mouse(mouse, rx, ry, pty.mode()) {
                         pty.write_bytes(&bytes);
                     } else {
-                        pty.scroll(if mouse.kind == MouseEventKind::ScrollUp { 3 } else { -3 });
+                        pty.scroll(if mouse.kind == MouseEventKind::ScrollUp {
+                            3
+                        } else {
+                            -3
+                        });
                     }
                 }
                 return;
             }
         }
         if let Some(pty) = focused_pty(state, pty_pool) {
-            pty.scroll(if mouse.kind == MouseEventKind::ScrollUp { 3 } else { -3 });
+            pty.scroll(if mouse.kind == MouseEventKind::ScrollUp {
+                3
+            } else {
+                -3
+            });
         }
         return;
     }
@@ -3582,7 +4163,7 @@ fn handle_mouse(
                 return;
             }
             let mut copy_text: Option<String> = None;
-            let mut replay_click: Option<(usize, u16, u16, MouseEvent)> = None;
+            let mut replay_click: Option<PendingPaneClick> = None;
             let mut plain_click_pane: Option<ratatui::layout::Rect> = None;
             let mut plain_click = false;
             if let Some(sel) = &mut state.selection
@@ -3612,9 +4193,7 @@ fn handle_mouse(
             }
             if let Some(text) = copy_text {
                 copy_and_toast(state, &text);
-            } else if plain_click
-                && let Some(url) = state.link_at(col, row).map(str::to_string)
-            {
+            } else if plain_click && let Some(url) = state.link_at(col, row).map(str::to_string) {
                 open_link_and_toast(state, &url);
             } else if plain_click
                 && let Some(pane) = plain_click_pane
@@ -3632,16 +4211,8 @@ fn handle_mouse(
                     pending_stage_click: None,
                 });
                 copy_and_toast(state, &quote_text);
-            } else if let Some((slot_idx, rx, ry, down_ev)) = replay_click
-                && let Some(pty) = pty_for_slot(state, pty_pool, slot_idx)
-            {
-                let mode = pty.mode();
-                if let Some(b_down) = input_encode::encode_mouse(down_ev, rx, ry, mode) {
-                    pty.write_bytes(&b_down);
-                }
-                if let Some(b_up) = input_encode::encode_mouse(mouse, rx, ry, mode) {
-                    pty.write_bytes(&b_up);
-                }
+            } else if let Some(click) = replay_click {
+                replay_pane_click(click, mouse, state, pty_pool);
             }
         }
         MouseEventKind::Down(MouseButton::Right) => {
@@ -3656,6 +4227,7 @@ fn handle_mouse(
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            state.pending_tap_cursor = None;
             // 0) Border seam drag-to-resize (Left Rail, Right Inspector, Companion Shell).
             if let Some(drag) = hit_resize_border(col, row, areas) {
                 state.selection = None;
@@ -3724,6 +4296,16 @@ fn handle_mouse(
                         jump_next_urgent(state);
                         return;
                     }
+                    ClickTarget::TopBarQueue => {
+                        state.selection = None;
+                        open_directive_queue_modal(state, None);
+                        return;
+                    }
+                    ClickTarget::StageQueue(stream_id) => {
+                        state.selection = None;
+                        open_directive_queue_modal(state, Some(&stream_id));
+                        return;
+                    }
                     ClickTarget::TopBarUsage => {
                         state.selection = None;
                         open_usage_modal(state, workers);
@@ -3736,7 +4318,16 @@ fn handle_mouse(
                     }
                     ClickTarget::SettingsModal
                     | ClickTarget::SettingsTab(_)
-                    | ClickTarget::SettingsRow(_) => {
+                    | ClickTarget::SettingsRow(_)
+                    | ClickTarget::QueueModal
+                    | ClickTarget::QueueRow(_)
+                    | ClickTarget::QueuePreview
+                    | ClickTarget::QueueOpen
+                    | ClickTarget::QueueCancel
+                    | ClickTarget::QueueNew
+                    | ClickTarget::QueueClose
+                    | ClickTarget::SwitchModal
+                    | ClickTarget::SwitchChoice(_) => {
                         return;
                     }
                     ClickTarget::ShellPasteCmd => {
@@ -3744,11 +4335,20 @@ fn handle_mouse(
                         paste_active_shell_cmd(state, pty_pool);
                         return;
                     }
+                    ClickTarget::ShellSendOutput => {
+                        state.selection = None;
+                        send_active_shell_output(state, pty_pool, workers);
+                        return;
+                    }
                     ClickTarget::ShellDismissBanner => {
                         state.selection = None;
                         let key = state.active_stream_id().unwrap_or("_global").to_string();
                         state.active_shell_banners.remove(&key);
                         state.pending_shell_stage.remove(&key);
+                        state.pending_shell_watch.remove(&key);
+                        if let Some(pty) = pty_pool.get_existing_shell(&key) {
+                            pty.disarm_watch();
+                        }
                         return;
                     }
                     ClickTarget::WallTile(id) => {
@@ -3763,32 +4363,54 @@ fn handle_mouse(
                         state.focus = FocusTarget::Inspector;
                         return;
                     }
-                    ClickTarget::StageSlot(idx) => {
+                    ClickTarget::StageSlot(idx, pty_rect) => {
+                        let was_skim = areas.is_some_and(|a| a.rail.is_some())
+                            && state.rail_preview_candidate().is_some();
+                        state.rail_skim_force = false;
                         state.active_slot = idx;
                         state.focus = FocusTarget::Stage(idx);
-                        if let Some(inner) = inset_rect(region.rect, 1, 1, 1, 1)
-                            && rect_contains(inner, col, row)
+                        if pty_rect.width > 0
+                            && pty_rect.height > 0
+                            && rect_contains(pty_rect, col, row)
                         {
-                            let rx = col - inner.x;
-                            let ry = row - inner.y;
-                            begin_pane_selection(
-                                state,
-                                inner,
-                                col,
-                                row,
-                                Some((idx, rx, ry, mouse)),
-                            );
+                            let rx = col - pty_rect.x;
+                            let ry = row - pty_rect.y;
+                            let pending = if was_skim {
+                                None
+                            } else {
+                                Some(PendingPaneClick::Stage {
+                                    slot_idx: idx,
+                                    rx,
+                                    ry,
+                                    down_ev: mouse,
+                                })
+                            };
+                            begin_pane_selection(state, pty_rect, col, row, pending);
                         } else {
                             state.selection = None;
                         }
                         return;
                     }
-                    ClickTarget::CompanionShell => {
+                    ClickTarget::CompanionShell(pty_rect) => {
+                        state.rail_skim_force = false;
                         state.focus = FocusTarget::CompanionShell;
-                        if let Some(inner) = inset_rect(region.rect, 1, 1, 1, 1)
-                            && rect_contains(inner, col, row)
+                        if pty_rect.width > 0
+                            && pty_rect.height > 0
+                            && rect_contains(pty_rect, col, row)
                         {
-                            begin_pane_selection(state, inner, col, row, None);
+                            let rx = col - pty_rect.x;
+                            let ry = row - pty_rect.y;
+                            begin_pane_selection(
+                                state,
+                                pty_rect,
+                                col,
+                                row,
+                                Some(PendingPaneClick::Shell {
+                                    rx,
+                                    ry,
+                                    down_ev: mouse,
+                                }),
+                            );
                         } else {
                             state.selection = None;
                         }
@@ -3833,12 +4455,268 @@ fn inset_rect(
     ))
 }
 
+fn stage_slot_pty_rect(
+    state: &AppState,
+    slot_idx: usize,
+    fallback_outer: ratatui::layout::Rect,
+) -> ratatui::layout::Rect {
+    state
+        .hit_regions
+        .iter()
+        .rev()
+        .find_map(|r| match r.target {
+            ClickTarget::StageSlot(i, pty_rect) if i == slot_idx => Some(pty_rect),
+            _ => None,
+        })
+        .unwrap_or_else(|| inset_rect(fallback_outer, 1, 1, 1, 1).unwrap_or(fallback_outer))
+}
+
+fn companion_shell_pty_rect(
+    state: &AppState,
+    fallback_outer: ratatui::layout::Rect,
+) -> ratatui::layout::Rect {
+    state
+        .hit_regions
+        .iter()
+        .rev()
+        .find_map(|r| match r.target {
+            ClickTarget::CompanionShell(pty_rect) => Some(pty_rect),
+            _ => None,
+        })
+        .unwrap_or_else(|| inset_rect(fallback_outer, 1, 1, 1, 1).unwrap_or(fallback_outer))
+}
+
+/// Harnesses that natively reposition their prompt cursor on forwarded SGR mouse clicks.
+/// All other harnesses (`agy`, `codex`, `gemini`, ...) ignore SGR prompt clicks, so
+/// Desk translates prompt-box taps directly into exact arrow-key moves.
+fn harness_handles_prompt_click(agent: &str) -> bool {
+    agent == "claude"
+        || crate::config::harness_is_claude_like(agent)
+        || crate::config::harness_is_opencode_like(agent)
+        || crate::config::harness_is_pi_like(agent)
+}
+
+fn encode_repeat_cursor_key(
+    code: KeyCode,
+    count: usize,
+    mode: alacritty_terminal::term::TermMode,
+) -> Vec<u8> {
+    let n = count.min(512);
+    if n == 0 {
+        return Vec::new();
+    }
+    let Some(unit) = input_encode::encode_key(KeyEvent::new(code, KeyModifiers::NONE), mode) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(unit.len() * n);
+    for _ in 0..n {
+        out.extend_from_slice(&unit);
+    }
+    out
+}
+
+fn encode_horizontal_delta(delta: i32, mode: alacritty_terminal::term::TermMode) -> Vec<u8> {
+    if delta < 0 {
+        encode_repeat_cursor_key(KeyCode::Left, (-delta) as usize, mode)
+    } else if delta > 0 {
+        encode_repeat_cursor_key(KeyCode::Right, delta as usize, mode)
+    } else {
+        Vec::new()
+    }
+}
+
+fn encode_vertical_delta(row_delta: i32, mode: alacritty_terminal::term::TermMode) -> Vec<u8> {
+    if row_delta < 0 {
+        encode_repeat_cursor_key(KeyCode::Up, (-row_delta) as usize, mode)
+    } else if row_delta > 0 {
+        encode_repeat_cursor_key(KeyCode::Down, row_delta as usize, mode)
+    } else {
+        Vec::new()
+    }
+}
+
+fn resolve_stage_tap_bytes<T: alacritty_terminal::event::EventListener>(
+    agent: &str,
+    pane_in_mode: bool,
+    term: &alacritty_terminal::Term<T>,
+    mode: alacritty_terminal::term::TermMode,
+    rel: (u16, u16),
+    down_ev: MouseEvent,
+    up_ev: MouseEvent,
+) -> (Vec<u8>, Option<(usize, usize)>) {
+    let (rx, ry) = rel;
+    if !pane_in_mode && !harness_handles_prompt_click(agent) {
+        match vt_render::plan_prompt_tap(term, rx, ry) {
+            Some(vt_render::PromptCursorMove::Horizontal(delta)) => {
+                return (encode_horizontal_delta(delta, mode), None);
+            }
+            Some(vt_render::PromptCursorMove::VerticalThenHorizontal {
+                row_delta,
+                target_col,
+                target_box_line,
+            }) => {
+                return (
+                    encode_vertical_delta(row_delta, mode),
+                    Some((target_col, target_box_line)),
+                );
+            }
+            None => {}
+        }
+    }
+    let mut bytes = Vec::new();
+    if let Some(b_down) = input_encode::encode_mouse(down_ev, rx, ry, mode) {
+        bytes.extend_from_slice(&b_down);
+    }
+    if let Some(b_up) = input_encode::encode_mouse(up_ev, rx, ry, mode) {
+        bytes.extend_from_slice(&b_up);
+    }
+    (bytes, None)
+}
+
+fn resolve_shell_tap_bytes<T: alacritty_terminal::event::EventListener>(
+    term: &alacritty_terminal::Term<T>,
+    mode: alacritty_terminal::term::TermMode,
+    rx: u16,
+    ry: u16,
+    down_ev: MouseEvent,
+    up_ev: MouseEvent,
+) -> Vec<u8> {
+    if let Some(b_down) = input_encode::encode_mouse(down_ev, rx, ry, mode) {
+        let mut bytes = b_down;
+        if let Some(b_up) = input_encode::encode_mouse(up_ev, rx, ry, mode) {
+            bytes.extend_from_slice(&b_up);
+        }
+        return bytes;
+    }
+    match vt_render::plan_shell_tap(term, rx, ry) {
+        Some(delta) => encode_horizontal_delta(delta, mode),
+        None => Vec::new(),
+    }
+}
+
+fn replay_pane_click(
+    click: PendingPaneClick,
+    up_ev: MouseEvent,
+    state: &mut AppState,
+    pty_pool: &PtyPool,
+) {
+    match click {
+        PendingPaneClick::Stage {
+            slot_idx,
+            rx,
+            ry,
+            down_ev,
+        } => {
+            let Some((agent, pane_in_mode, session_key)) = state
+                .slots
+                .get(slot_idx)
+                .and_then(|id| state.fleet.streams.get(id))
+                .and_then(|s| {
+                    s.session_target()
+                        .map(|sess| (s.agent.clone(), s.pane_in_mode, sess))
+                })
+            else {
+                return;
+            };
+            let Some(pty) = pty_pool.get_existing(&session_key) else {
+                return;
+            };
+            let mode = pty.mode();
+            let resolved = pty.term.lock().ok().map(|t| {
+                resolve_stage_tap_bytes(&agent, pane_in_mode, &*t, mode, (rx, ry), down_ev, up_ev)
+            });
+            if let Some((bytes, settle)) = resolved {
+                if !bytes.is_empty() {
+                    pty.write_bytes(&bytes);
+                }
+                if let Some((target_col, target_box_line)) = settle {
+                    state.pending_tap_cursor = Some(PendingTapCursor {
+                        session_key,
+                        target_col,
+                        target_box_line,
+                        deadline: Instant::now() + Duration::from_millis(300),
+                    });
+                }
+            }
+        }
+        PendingPaneClick::Shell { rx, ry, down_ev } => {
+            let key = state.active_shell_key();
+            let Some(pty) = pty_pool.get_existing_shell(&key) else {
+                return;
+            };
+            let mode = pty.mode();
+            let bytes = pty
+                .term
+                .lock()
+                .ok()
+                .map(|t| resolve_shell_tap_bytes(&*t, mode, rx, ry, down_ev, up_ev))
+                .unwrap_or_default();
+            if !bytes.is_empty() {
+                pty.write_bytes(&bytes);
+            }
+        }
+    }
+}
+
+fn tick_pending_tap_cursor_with_settle(
+    state: &mut AppState,
+    settled: Option<i32>,
+    mode: alacritty_terminal::term::TermMode,
+) -> (bool, Vec<u8>) {
+    let Some(pending) = state.pending_tap_cursor.take() else {
+        return (false, Vec::new());
+    };
+    if Instant::now() > pending.deadline {
+        return (false, Vec::new());
+    }
+    let still_same_session = state.mode != WorkspaceMode::Wall
+        && matches!(state.focus, FocusTarget::Stage(_))
+        && state
+            .active_stream()
+            .and_then(|s| s.session_target())
+            .is_some_and(|sess| sess == pending.session_key);
+    if !still_same_session {
+        return (false, Vec::new());
+    }
+    match settled {
+        Some(delta) => (true, encode_horizontal_delta(delta, mode)),
+        None => {
+            state.pending_tap_cursor = Some(pending);
+            (false, Vec::new())
+        }
+    }
+}
+
+fn tick_pending_tap_cursor(state: &mut AppState, pty_pool: &PtyPool) -> bool {
+    let Some((session_key, target_col, target_box_line)) = state
+        .pending_tap_cursor
+        .as_ref()
+        .map(|p| (p.session_key.clone(), p.target_col, p.target_box_line))
+    else {
+        return false;
+    };
+    let Some(pty) = pty_pool.get_existing(&session_key) else {
+        state.pending_tap_cursor = None;
+        return false;
+    };
+    let mode = pty.mode();
+    let settled =
+        pty.term.lock().ok().and_then(|t| {
+            vt_render::plan_prompt_horizontal_settle(&*t, target_col, target_box_line)
+        });
+    let (dirty, bytes) = tick_pending_tap_cursor_with_settle(state, settled, mode);
+    if !bytes.is_empty() {
+        pty.write_bytes(&bytes);
+    }
+    dirty
+}
+
 fn begin_pane_selection(
     state: &mut AppState,
     pane: ratatui::layout::Rect,
     col: u16,
     row: u16,
-    pending_stage_click: Option<(usize, u16, u16, MouseEvent)>,
+    pending_stage_click: Option<PendingPaneClick>,
 ) {
     let now = Instant::now();
     let streak = match state.last_click {
@@ -3911,7 +4789,11 @@ fn expand_word_bounds(
 ) -> (u16, u16) {
     let is_word_cell = |x: u16| -> bool {
         buf[(x, row)].symbol().chars().next().is_some_and(|c| {
-            !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+                )
         })
     };
     let pane_right = pane.x.saturating_add(pane.width).saturating_sub(1);
@@ -3975,16 +4857,28 @@ fn flush_voice_triggers(
             .name("desk-voice-transcribe".into())
             .spawn(move || {
                 let outcome = match voice::finish_recording(rec) {
-                    Ok(audio) => match voice::transcribe_audio(&audio, &cfg) {
-                        Ok(text) => {
+                    Ok(audio) => match voice::transcribe_audio_with_context(&audio, &cfg) {
+                        Ok(out) => {
+                            let text = out.text;
                             let preview: String = if text.chars().count() > 48 {
                                 format!("{}…", text.chars().take(47).collect::<String>())
                             } else {
                                 text.clone()
                             };
+                            let warn: Vec<&str> = out
+                                .health_flags
+                                .iter()
+                                .map(String::as_str)
+                                .filter(|f| *f != "OK")
+                                .collect();
+                            let message = if warn.is_empty() {
+                                format!("Voice: {preview}")
+                            } else {
+                                format!("Voice [{}]: {preview}", warn.join(","))
+                            };
                             ActionOutcome {
                                 ok: true,
-                                message: format!("Voice: {preview}"),
+                                message,
                                 paste_into_focused: Some(format!("{text} ")),
                                 paste_target_stream: target_stream,
                                 paste_target_shell: target_shell,
@@ -4019,7 +4913,9 @@ fn flush_voice_triggers(
     }
     let cfg = config::voice_config();
     if !cfg.enabled {
-        state.toast = Some(Toast::info("Voice notes disabled (enable in Alt+, → Voice)."));
+        state.toast = Some(Toast::info(
+            "Voice notes disabled (enable in Alt+, → Voice).",
+        ));
         return;
     }
     if cfg.resolved_api_key().is_none() {
@@ -4035,17 +4931,34 @@ fn flush_voice_triggers(
     }
     let target_shell = state.focus == FocusTarget::CompanionShell;
     let target_stream = state.active_stream_id().map(str::to_string);
+    let target_project = state
+        .active_stream()
+        .map(|s| s.project.clone())
+        .or_else(|| {
+            target_stream
+                .as_deref()
+                .and_then(|id| id.split_once('/').map(|(p, _)| p.to_string()))
+        });
+    if let Some(proj) = target_project.as_deref()
+        && config::with_config(|cfg| cfg.voice.enabled_option("auto_vocab"))
+        && state.voice_vocab_ensured.insert(proj.to_string())
+    {
+        voice::spawn_ensure_project_vocab(proj);
+    }
     let max_secs = cfg.effective_max_seconds();
     match voice::start_recording(
         max_secs,
         cfg.input_device.as_deref(),
         target_stream,
+        target_project,
         target_shell,
     ) {
         Ok(rec) => {
             state.voice_recording_since = Some((rec.started_at, rec.max_seconds));
             *active_voice = Some(rec);
-            state.toast = Some(Toast::info("● Recording… F6 / Enter to transcribe · Esc cancel"));
+            state.toast = Some(Toast::info(
+                "● Recording… F6 / Enter to transcribe · Esc cancel",
+            ));
         }
         Err(err) => {
             state.toast = Some(Toast::error(err));
@@ -4193,7 +5106,9 @@ fn adjust_rail_width(state: &mut AppState, areas: Option<&ShellAreas>, delta: i1
     let next = (cur as i16 + delta).clamp(18, 120) as u16;
     state.show_rail = true;
     state.rail_width = Some(next);
-    state.toast = Some(Toast::info(format!("Left sidebar: {next} cols (Alt+0 to reset)")));
+    state.toast = Some(Toast::info(format!(
+        "Left sidebar: {next} cols (Alt+0 to reset)"
+    )));
 }
 
 fn adjust_inspector_width(state: &mut AppState, areas: Option<&ShellAreas>, delta: i16) {
@@ -4204,7 +5119,9 @@ fn adjust_inspector_width(state: &mut AppState, areas: Option<&ShellAreas>, delt
     let next = (cur as i16 + delta).clamp(24, 160) as u16;
     state.show_inspector = true;
     state.inspector_width = Some(next);
-    state.toast = Some(Toast::info(format!("Right sidebar: {next} cols (Alt+0 to reset)")));
+    state.toast = Some(Toast::info(format!(
+        "Right sidebar: {next} cols (Alt+0 to reset)"
+    )));
 }
 
 fn pty_for_slot(
@@ -4221,7 +5138,10 @@ fn pty_for_slot(
 }
 
 fn rect_contains(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
-    col >= r.x && col < r.x.saturating_add(r.width) && row >= r.y && row < r.y.saturating_add(r.height)
+    col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
 }
 
 fn focused_pty(state: &AppState, pty_pool: &PtyPool) -> Option<Arc<crate::pty_pool::LivePty>> {
@@ -4265,9 +5185,9 @@ fn toggle_shell(state: &mut AppState) {
 fn open_usage_modal(state: &mut AppState, workers: &Workers) {
     state.modal = Some(ModalState::Usage);
     if state.fleet.usage.plans.is_empty() {
-        let _ = workers
-            .action_tx
-            .try_send(ActionCmd::RefreshUsage { force_refresh: false });
+        let _ = workers.action_tx.try_send(ActionCmd::RefreshUsage {
+            force_refresh: false,
+        });
     }
 }
 
@@ -4295,20 +5215,165 @@ fn persist_workspace_now(state: &AppState) {
     let _ = state;
 }
 
-fn handle_modal_mouse(mouse: MouseEvent, state: &mut AppState) {
+fn open_directive_queue_modal(state: &mut AppState, focus_stream: Option<&str>) {
+    state.modal = Some(ModalState::DirectiveQueue(DirectiveQueueState::for_state(
+        state,
+        focus_stream,
+    )));
+}
+
+fn cancel_selected_queued_directive(
+    f: &mut DirectiveQueueState,
+    state: &mut AppState,
+    workers: &Workers,
+) {
+    let len = state.fleet.queued_directives.len();
+    let Some(q) = state
+        .fleet
+        .queued_directives
+        .get(f.clamped_selected(len))
+        .cloned()
+    else {
+        return;
+    };
+    if f.cancelling_id.as_deref() == Some(q.id.as_str()) {
+        return;
+    }
+    f.cancelling_id = Some(q.id.clone());
+    state.toast = Some(Toast::working(format!(
+        "Cancelling queued directive for {}…",
+        q.stream_id
+    )));
+    if workers
+        .action_tx
+        .try_send(ActionCmd::CancelDirective {
+            id: q.id,
+            stream_id: q.stream_id,
+        })
+        .is_err()
+    {
+        f.cancelling_id = None;
+        state.toast = Some(Toast::error("Action queue busy — try again"));
+    }
+}
+
+fn handle_modal_mouse(mouse: MouseEvent, state: &mut AppState, workers: &Workers) {
     let col = mouse.column;
     let row = mouse.row;
 
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let delta: isize = if mouse.kind == MouseEventKind::ScrollUp {
+                -1
+            } else {
+                1
+            };
             if let Some(ModalState::Settings(f)) = &mut state.modal
                 && f.editing.is_none()
                 && f.adding_harness.is_none()
             {
-                f.move_row(if mouse.kind == MouseEventKind::ScrollUp { -1 } else { 1 });
+                f.move_row(delta);
+                return;
+            }
+            if matches!(state.modal, Some(ModalState::DirectiveQueue(_))) {
+                let over_preview = state
+                    .hit_regions
+                    .iter()
+                    .rev()
+                    .find(|r| rect_contains(r.rect, col, row))
+                    .is_some_and(|r| matches!(r.target, ClickTarget::QueuePreview));
+                let len = state.fleet.queued_directives.len();
+                if let Some(ModalState::DirectiveQueue(f)) = &mut state.modal {
+                    if over_preview {
+                        if delta < 0 {
+                            f.detail_scroll = f.detail_scroll.saturating_sub(2);
+                        } else {
+                            f.detail_scroll = f.detail_scroll.saturating_add(2);
+                        }
+                    } else {
+                        f.move_selection(delta, len);
+                    }
+                }
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            if matches!(state.modal, Some(ModalState::DirectiveQueue(_))) {
+                let hit = state
+                    .hit_regions
+                    .iter()
+                    .rev()
+                    .find(|r| rect_contains(r.rect, col, row))
+                    .map(|r| r.target.clone());
+                let Some(ModalState::DirectiveQueue(mut f)) = state.modal.take() else {
+                    return;
+                };
+                let len = state.fleet.queued_directives.len();
+                match hit {
+                    Some(ClickTarget::QueueRow(idx)) => {
+                        let clamped = f.clamped_selected(len);
+                        if idx == clamped
+                            && let Some(q) = state.fleet.queued_directives.get(idx).cloned()
+                        {
+                            // Second tap on already-selected row jumps straight to that stream.
+                            select_stream_from_picker(state, &q.stream_id);
+                        } else {
+                            f.selected = idx.min(len.saturating_sub(1));
+                            f.detail_scroll = 0;
+                            state.modal = Some(ModalState::DirectiveQueue(f));
+                        }
+                    }
+                    Some(ClickTarget::QueueOpen) => {
+                        if let Some(q) = state
+                            .fleet
+                            .queued_directives
+                            .get(f.clamped_selected(len))
+                            .cloned()
+                        {
+                            select_stream_from_picker(state, &q.stream_id);
+                        } else {
+                            state.modal = Some(ModalState::DirectiveQueue(f));
+                        }
+                    }
+                    Some(ClickTarget::QueueCancel) => {
+                        cancel_selected_queued_directive(&mut f, state, workers);
+                        state.modal = Some(ModalState::DirectiveQueue(f));
+                    }
+                    Some(ClickTarget::QueueNew) => {
+                        state.modal = Some(ModalState::Directive(DirectiveForm::for_state(state)));
+                    }
+                    Some(ClickTarget::QueueClose) | None => {
+                        // Close modal on `[×]`, `[Close]`, or tapping outside the modal box.
+                    }
+                    Some(ClickTarget::QueueModal | ClickTarget::QueuePreview) => {
+                        state.modal = Some(ModalState::DirectiveQueue(f));
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if matches!(state.modal, Some(ModalState::SwitchProposal(_))) {
+                let hit = state
+                    .hit_regions
+                    .iter()
+                    .rev()
+                    .find(|r| rect_contains(r.rect, col, row))
+                    .map(|r| r.target.clone());
+                let Some(ModalState::SwitchProposal(mut f)) = state.modal.take() else {
+                    return;
+                };
+                match hit {
+                    Some(ClickTarget::SwitchChoice(idx)) => {
+                        f.selected = idx;
+                        submit_switch_choice(state, workers, &f);
+                    }
+                    Some(ClickTarget::SwitchModal) => {
+                        state.modal = Some(ModalState::SwitchProposal(f));
+                    }
+                    // A tap outside the box means "later", like Esc.
+                    _ => {}
+                }
+                return;
+            }
             if !matches!(state.modal, Some(ModalState::Settings(_))) {
                 return;
             }
@@ -4444,12 +5509,16 @@ fn handle_settings_key(
         KeyCode::Char('5') => f.switch_tab(SettingsTab::Voice),
         KeyCode::Tab | KeyCode::Char(']') => f.switch_tab(f.tab.next()),
         KeyCode::BackTab | KeyCode::Char('[') => f.switch_tab(f.tab.prev()),
-        KeyCode::Up if f.tab == SettingsTab::Projects && key.modifiers.contains(KeyModifiers::SHIFT) => {
+        KeyCode::Up
+            if f.tab == SettingsTab::Projects && key.modifiers.contains(KeyModifiers::SHIFT) =>
+        {
             if f.move_selected_project(-1).unwrap_or(false) {
                 sync_fleet_projects_from_settings(state, f);
             }
         }
-        KeyCode::Down if f.tab == SettingsTab::Projects && key.modifiers.contains(KeyModifiers::SHIFT) => {
+        KeyCode::Down
+            if f.tab == SettingsTab::Projects && key.modifiers.contains(KeyModifiers::SHIFT) =>
+        {
             if f.move_selected_project(1).unwrap_or(false) {
                 sync_fleet_projects_from_settings(state, f);
             }
@@ -4487,7 +5556,10 @@ fn handle_settings_key(
         KeyCode::Char('d') if f.tab == SettingsTab::Harnesses => {
             let name = f.selected_harness_name().to_string();
             if !f.is_selected_harness_custom() {
-                f.status_msg = Some((format!("✕ Built-in harness '{name}' cannot be removed."), true));
+                f.status_msg = Some((
+                    format!("✕ Built-in harness '{name}' cannot be removed."),
+                    true,
+                ));
             } else if f.confirm_delete_harness.as_deref() == Some(name.as_str()) {
                 let _ = f.delete_selected_harness();
             } else {
@@ -4567,11 +5639,7 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
         // Tab 1: General & Sound
         (SettingsTab::General, 1) if !f.harness_names.is_empty() => {
             let cur = f.cfg.effective_default_agent();
-            let idx = f
-                .harness_names
-                .iter()
-                .position(|a| a == &cur)
-                .unwrap_or(0);
+            let idx = f.harness_names.iter().position(|a| a == &cur).unwrap_or(0);
             let len = f.harness_names.len() as isize;
             let next_idx = ((idx as isize + delta).rem_euclid(len)) as usize;
             let chosen = f.harness_names[next_idx].clone();
@@ -4676,8 +5744,12 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
         }
         (SettingsTab::Interface, 3) => {
             let cur = f.cfg.effective_bidi_mode();
-            let idx = config::BIDI_MODES.iter().position(|m| *m == cur).unwrap_or(0);
-            let next = ((idx as isize + delta).rem_euclid(config::BIDI_MODES.len() as isize)) as usize;
+            let idx = config::BIDI_MODES
+                .iter()
+                .position(|m| *m == cur)
+                .unwrap_or(0);
+            let next =
+                ((idx as isize + delta).rem_euclid(config::BIDI_MODES.len() as isize)) as usize;
             let chosen = config::BIDI_MODES[next];
             let _ = f.apply_cfg_mutation(&format!("BiDi reordering → {chosen}"), None, |cfg| {
                 cfg.bidi = if chosen == "auto" {
@@ -4690,8 +5762,12 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
         }
         (SettingsTab::Interface, 4) => {
             let cur = f.cfg.effective_code_opener();
-            let idx = config::CODE_OPENERS.iter().position(|m| *m == cur).unwrap_or(0);
-            let next = ((idx as isize + delta).rem_euclid(config::CODE_OPENERS.len() as isize)) as usize;
+            let idx = config::CODE_OPENERS
+                .iter()
+                .position(|m| *m == cur)
+                .unwrap_or(0);
+            let next =
+                ((idx as isize + delta).rem_euclid(config::CODE_OPENERS.len() as isize)) as usize;
             let chosen = config::CODE_OPENERS[next];
             let _ = f.apply_cfg_mutation(&format!("Code file clicks → {chosen}"), None, |cfg| {
                 cfg.files.code_opener = if chosen == "browser" {
@@ -4738,14 +5814,11 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             let name = f.selected_harness_name().to_string();
             let next = !f.cfg.harness_supports_worktree(&name);
             let name_for_cfg = name.clone();
-            let _ = f.apply_cfg_mutation(
-                &format!("{name}: worktree → {next}"),
-                Some(&name),
-                |cfg| {
+            let _ =
+                f.apply_cfg_mutation(&format!("{name}: worktree → {next}"), Some(&name), |cfg| {
                     cfg.harnesses.entry(name_for_cfg).or_default().worktree = Some(next);
                     Ok(())
-                },
-            );
+                });
         }
         (SettingsTab::Harnesses, 7) => {
             let name = f.selected_harness_name().to_string();
@@ -4779,7 +5852,10 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
                 &format!("{name}: exclusive_slot → {lbl}"),
                 Some(&name),
                 |cfg| {
-                    cfg.harnesses.entry(name_for_cfg).or_default().exclusive_slot = next;
+                    cfg.harnesses
+                        .entry(name_for_cfg)
+                        .or_default()
+                        .exclusive_slot = next;
                     Ok(())
                 },
             );
@@ -4817,7 +5893,11 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
         (SettingsTab::Voice, 0) => {
             let next = !f.cfg.voice.enabled;
             let _ = f.apply_cfg_mutation(
-                if next { "Voice notes enabled" } else { "Voice notes disabled" },
+                if next {
+                    "Voice notes enabled"
+                } else {
+                    "Voice notes disabled"
+                },
                 None,
                 |cfg| {
                     cfg.voice.enabled = next;
@@ -4827,8 +5907,13 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
         }
         (SettingsTab::Voice, 1) => {
             let cur = f.cfg.voice.effective_provider();
-            let next = if cur == "gemini" { "openrouter" } else { "gemini" };
+            let next = if cur == "gemini" {
+                "openrouter"
+            } else {
+                "gemini"
+            };
             let _ = f.apply_cfg_mutation(&format!("Voice provider → {next}"), None, |cfg| {
+                cfg.voice.api_key = None;
                 cfg.voice.provider = if next == config::DEFAULT_VOICE_PROVIDER {
                     None
                 } else {
@@ -4845,12 +5930,17 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
         }
         (SettingsTab::Voice, 2) => {
             let presets: &[&str] = if f.cfg.voice.effective_provider() == "gemini" {
-                &["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+                &[
+                    "gemini-2.5-flash",
+                    "gemini-2.5-flash-lite",
+                    "gemini-3-flash-preview",
+                ]
             } else {
                 &[
+                    "google/gemini-3.8-flash",
+                    "google/gemini-3.7-flash",
+                    "google/gemini-3.5-flash-lite",
                     "google/gemini-2.5-flash-lite",
-                    "google/gemini-2.5-flash",
-                    "google/gemini-2.0-flash-001",
                 ]
             };
             let cur = f.cfg.voice.effective_model();
@@ -4916,20 +6006,25 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             let idx = CAPS.iter().position(|&c| c == cur).unwrap_or(1);
             let next = ((idx as isize + delta).rem_euclid(CAPS.len() as isize)) as usize;
             let chosen = CAPS[next];
-            let _ = f.apply_cfg_mutation(&format!("Voice max duration → {chosen}s"), None, |cfg| {
-                cfg.voice.max_seconds = if chosen == config::DEFAULT_VOICE_MAX_SECS {
-                    None
-                } else {
-                    Some(chosen)
-                };
-                Ok(())
-            });
+            let _ =
+                f.apply_cfg_mutation(&format!("Voice max duration → {chosen}s"), None, |cfg| {
+                    cfg.voice.max_seconds = if chosen == config::DEFAULT_VOICE_MAX_SECS {
+                        None
+                    } else {
+                        Some(chosen)
+                    };
+                    Ok(())
+                });
         }
         _ => {}
     }
 }
 
-fn open_resume_chat_modal(state: &mut AppState, workers: &Workers, preferred_project: Option<&str>) {
+fn open_resume_chat_modal(
+    state: &mut AppState,
+    workers: &Workers,
+    preferred_project: Option<&str>,
+) {
     let rail_proj = if preferred_project.is_none() && state.focus == FocusTarget::Rail {
         let rows = state
             .fleet
@@ -4975,7 +6070,12 @@ fn jump_by_number(state: &mut AppState, num: usize) {
 }
 
 fn move_focus_split(state: &mut AppState, delta: isize) {
-    if state.slots.len() > 1 && matches!(state.mode, WorkspaceMode::SplitVertical | WorkspaceMode::SplitHorizontal) {
+    if state.slots.len() > 1
+        && matches!(
+            state.mode,
+            WorkspaceMode::SplitVertical | WorkspaceMode::SplitHorizontal
+        )
+    {
         let len = state.slots.len() as isize;
         state.active_slot = ((state.active_slot as isize + delta).rem_euclid(len)) as usize;
         state.rail_skim_force = false;
@@ -4999,42 +6099,93 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
+    #[test]
+    fn empty_workspace_offers_a_project_at_phone_width() {
+        let mut state = AppState::new(WorkspaceMode::Focus, false, None);
+        assert!(matches!(
+            new_stream_dialog(&state),
+            ModalState::NewProject(_)
+        ));
+        let (tx, _rx) = bounded(4);
+        let mut pool = PtyPool::new(1, None, tx);
+        for width in [41, 130] {
+            let mut term = Terminal::new(TestBackend::new(width, 23)).unwrap();
+            term.draw(|f| {
+                ui::draw(f, &mut state, &mut pool);
+            })
+            .unwrap();
+            let screen: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(screen.contains("Alt+n Add project"), "{screen}");
+        }
+        assert!(matches!(
+            new_stream_dialog(&sample_state()),
+            ModalState::NewStream(_)
+        ));
+    }
+
     fn sample_state() -> AppState {
         let mut st = AppState::new(WorkspaceMode::Focus, false, None);
         st.fleet.projects = vec![
-            ProjectInfo { name: "acme".into(), dir: "/work/acme".into() },
-            ProjectInfo { name: "desk".into(), dir: "/work/desk".into() },
-            ProjectInfo { name: "webapp".into(), dir: "/work/webapp".into() },
+            ProjectInfo {
+                name: "acme".into(),
+                dir: "/work/acme".into(),
+            },
+            ProjectInfo {
+                name: "desk".into(),
+                dir: "/work/desk".into(),
+            },
+            ProjectInfo {
+                name: "webapp".into(),
+                dir: "/work/webapp".into(),
+            },
         ];
-        let mk = |id: &str, proj: &str, name: &str, num: usize, agent: &str, state: &str| StreamInfo {
-            id: id.into(),
-            project: proj.into(),
-            name: name.into(),
-            number: Some(num),
-            agent: agent.into(),
-            state: state.into(),
-            state_label: derive_state_label(state).into(),
-            in_desk: true,
-            attached: false,
-            touched_at: None,
-            finished_at: None,
-            dir: Some(format!("/work/{proj}")),
-            title: None,
-            doing: Some("Running tests".into()),
-            limit: None,
-            runner: Some("tmux".into()),
-            pane: Some(format!("%{num}")),
-            steerable: false,
-            recent: vec![],
-            tmux_session: None,
-            worktree: None,
-            busy_since: None,
-            finished_epoch: None,
-            pane_in_mode: false,
-        };
-        st.fleet.upsert_stream(mk("acme/watch", "acme", "watch", 1, "claude", "needs you: question"));
-        st.fleet.upsert_stream(mk("desk/improve", "desk", "improve", 2, "agy", "busy"));
-        st.fleet.upsert_stream(mk("webapp/build", "webapp", "build", 3, "claude", "idle"));
+        let mk =
+            |id: &str, proj: &str, name: &str, num: usize, agent: &str, state: &str| StreamInfo {
+                id: id.into(),
+                project: proj.into(),
+                name: name.into(),
+                number: Some(num),
+                agent: agent.into(),
+                state: state.into(),
+                state_label: derive_state_label(state).into(),
+                in_desk: true,
+                attached: false,
+                touched_at: None,
+                finished_at: None,
+                dir: Some(format!("/work/{proj}")),
+                title: None,
+                doing: Some("Running tests".into()),
+                limit: None,
+                background: false,
+                runner: Some("tmux".into()),
+                pane: Some(format!("%{num}")),
+                steerable: false,
+                recent: vec![],
+                tmux_session: None,
+                worktree: None,
+                busy_since: None,
+                finished_epoch: None,
+                pane_in_mode: false,
+                session_created: None,
+            };
+        st.fleet.upsert_stream(mk(
+            "acme/watch",
+            "acme",
+            "watch",
+            1,
+            "claude",
+            "needs you: question",
+        ));
+        st.fleet
+            .upsert_stream(mk("desk/improve", "desk", "improve", 2, "agy", "busy"));
+        st.fleet
+            .upsert_stream(mk("webapp/build", "webapp", "build", 3, "claude", "idle"));
         st.fleet.desk_connected = true;
         st.ensure_slot_populated(Some("acme/watch"));
         st
@@ -5057,7 +6208,10 @@ mod tests {
             let areas = rendered_areas.unwrap();
             let buf = term.backend().buffer();
             let top_text: String = (0..w).map(|x| buf[(x, 0)].symbol()).collect();
-            assert!(top_text.contains("DESK"), "size {w}x{h} missing DESK brand: {top_text}");
+            assert!(
+                top_text.contains("DESK"),
+                "size {w}x{h} missing DESK brand: {top_text}"
+            );
 
             if w >= 200 {
                 assert!(areas.rail.is_some());
@@ -5138,8 +6292,14 @@ mod tests {
                 header: Some("Deploy".into()),
                 multi_select: false,
                 options: vec![
-                    QuestionOption { label: "Yes".into(), description: None },
-                    QuestionOption { label: "No".into(), description: None },
+                    QuestionOption {
+                        label: "Yes".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "No".into(),
+                        description: None,
+                    },
                 ],
             }],
             default_answers: None,
@@ -5152,12 +6312,16 @@ mod tests {
         st.git_cache.insert(
             "/work/acme".into(),
             GitSnapshot {
+                refreshed: None,
                 dir: "/work/acme".into(),
                 is_repo: true,
                 branch: "fix/watch".into(),
                 ahead: 1,
                 behind: 0,
-                files: vec![GitFileStatus { xy: "M ".into(), path: "src/app.ts".into() }],
+                files: vec![GitFileStatus {
+                    xy: "M ".into(),
+                    path: "src/app.ts".into(),
+                }],
                 diff_lines: vec!["@@ -1,2 +1,2 @@".into(), "+fixed line".into()],
                 commits: vec!["abc1234 Fix watcher".into()],
             },
@@ -5171,7 +6335,13 @@ mod tests {
             let _ = ui::draw(f, &mut st, &mut pool);
         })
         .unwrap();
-        let ov_text: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let ov_text: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(ov_text.contains("Deploy hotfix?"));
         assert!(ov_text.contains("Prefer No until tests pass"));
 
@@ -5180,7 +6350,13 @@ mod tests {
             let _ = ui::draw(f, &mut st, &mut pool);
         })
         .unwrap();
-        let diff_text: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let diff_text: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(diff_text.contains("fix/watch"));
         assert!(diff_text.contains("+fixed line"));
     }
@@ -5203,7 +6379,13 @@ mod tests {
             let _ = ui::draw(f, &mut st, &mut pool);
         })
         .unwrap();
-        let txt: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let txt: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(txt.contains("New Stream"));
         assert!(txt.contains("fresh-task"));
         assert!(txt.contains("consider Worktree"));
@@ -5214,7 +6396,13 @@ mod tests {
             let _ = ui::draw(f, &mut st, &mut pool);
         })
         .unwrap();
-        let close_txt: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let close_txt: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(close_txt.contains("Agent is currently Needs you"));
         assert!(close_txt.contains("[p]"));
         assert!(close_txt.contains("[d]"));
@@ -5229,7 +6417,13 @@ mod tests {
             let _ = ui::draw(f, &mut st, &mut pool);
         })
         .unwrap();
-        let pal_txt: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let pal_txt: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(pal_txt.contains("Command Palette"));
         assert!(pal_txt.contains("desk/improve"));
     }
@@ -5389,9 +6583,18 @@ mod tests {
                 None,
             );
         }
-        assert!(visited.contains("acme/watch"), "missed acme/watch: {visited:?}");
-        assert!(visited.contains("desk/improve"), "missed desk/improve: {visited:?}");
-        assert!(visited.contains("webapp/build"), "missed webapp/build: {visited:?}");
+        assert!(
+            visited.contains("acme/watch"),
+            "missed acme/watch: {visited:?}"
+        );
+        assert!(
+            visited.contains("desk/improve"),
+            "missed desk/improve: {visited:?}"
+        );
+        assert!(
+            visited.contains("webapp/build"),
+            "missed webapp/build: {visited:?}"
+        );
     }
 
     #[test]
@@ -5417,7 +6620,10 @@ mod tests {
 
         let (a_tx, _a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
 
         apply_sync(
             SyncEvent::Snapshot(crate::model::CockpitSnapshot {
@@ -5443,6 +6649,7 @@ mod tests {
         st.git_cache.insert(
             "/work/acme".into(),
             GitSnapshot {
+                refreshed: None,
                 dir: "/work/acme".into(),
                 is_repo: true,
                 branch: "main".into(),
@@ -5509,6 +6716,7 @@ mod tests {
         st.git_cache.insert(
             "/work/acme".into(),
             GitSnapshot {
+                refreshed: None,
                 dir: "/work/acme".into(),
                 is_repo: true,
                 branch: "main".into(),
@@ -5564,19 +6772,54 @@ mod tests {
         };
         let (a_tx, _a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
-        handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), insp.x + 1, y1), &mut st, &mut pool, &workers, Some(&areas));
-        handle_mouse(mk_mouse(MouseEventKind::Drag(MouseButton::Left), insp.x + 48, y2), &mut st, &mut pool, &workers, Some(&areas));
-        handle_mouse(mk_mouse(MouseEventKind::Up(MouseButton::Left), insp.x + 48, y2), &mut st, &mut pool, &workers, Some(&areas));
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        handle_mouse(
+            mk_mouse(MouseEventKind::Down(MouseButton::Left), insp.x + 1, y1),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        handle_mouse(
+            mk_mouse(MouseEventKind::Drag(MouseButton::Left), insp.x + 48, y2),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        handle_mouse(
+            mk_mouse(MouseEventKind::Up(MouseButton::Left), insp.x + 48, y2),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
 
-        let sel = st.selection.as_ref().expect("selection remains highlighted after copy");
+        let sel = st
+            .selection
+            .as_ref()
+            .expect("selection remains highlighted after copy");
         assert!(sel.active && !sel.dragging);
         let extracted = sel.extract_text(st.last_logical_buf.as_ref().unwrap());
-        assert!(extracted.contains("دبلومة التسويق 3 في 1"), "logical Arabic lost: {extracted:?}");
-        assert!(extracted.contains("كورس تاني"), "second line Arabic lost: {extracted:?}");
-        assert!(!extracted.contains('│'), "selection bled across panel border: {extracted:?}");
         assert!(
-            st.toast.as_ref().is_some_and(|t| t.text.contains("Copied 2 lines")),
+            extracted.contains("دبلومة التسويق 3 في 1"),
+            "logical Arabic lost: {extracted:?}"
+        );
+        assert!(
+            extracted.contains("كورس تاني"),
+            "second line Arabic lost: {extracted:?}"
+        );
+        assert!(
+            !extracted.contains('│'),
+            "selection bled across panel border: {extracted:?}"
+        );
+        assert!(
+            st.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Copied 2 lines")),
             "missing copy toast: {:?}",
             st.toast
         );
@@ -5587,8 +6830,14 @@ mod tests {
         })
         .unwrap();
         let buf = term.backend().buffer();
-        assert_eq!(buf[(insp.x + 2, y1)].bg, ratatui::style::Color::Rgb(0x2B, 0x4C, 0x7E));
-        assert_ne!(buf[(insp.x, y1)].bg, ratatui::style::Color::Rgb(0x2B, 0x4C, 0x7E));
+        assert_eq!(
+            buf[(insp.x + 2, y1)].bg,
+            ratatui::style::Color::Rgb(0x2B, 0x4C, 0x7E)
+        );
+        assert_ne!(
+            buf[(insp.x, y1)].bg,
+            ratatui::style::Color::Rgb(0x2B, 0x4C, 0x7E)
+        );
 
         // 3) Double-click on "src/offer.test.tsx" selects the exact path word cleanly.
         let mut path_pos = None;
@@ -5604,12 +6853,37 @@ mod tests {
         }
         let (px, py) = path_pos.expect("found changed file path");
         st.last_click = None;
-        handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), px, py), &mut st, &mut pool, &workers, Some(&areas));
-        handle_mouse(mk_mouse(MouseEventKind::Up(MouseButton::Left), px, py), &mut st, &mut pool, &workers, Some(&areas));
-        assert!(st.selection.is_none(), "single plain click must not leave selection active");
+        handle_mouse(
+            mk_mouse(MouseEventKind::Down(MouseButton::Left), px, py),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        handle_mouse(
+            mk_mouse(MouseEventKind::Up(MouseButton::Left), px, py),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(
+            st.selection.is_none(),
+            "single plain click must not leave selection active"
+        );
 
-        handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), px, py), &mut st, &mut pool, &workers, Some(&areas));
-        let word = st.selection.as_ref().unwrap().extract_text(st.last_logical_buf.as_ref().unwrap());
+        handle_mouse(
+            mk_mouse(MouseEventKind::Down(MouseButton::Left), px, py),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        let word = st
+            .selection
+            .as_ref()
+            .unwrap()
+            .extract_text(st.last_logical_buf.as_ref().unwrap());
         assert_eq!(word, "src/offer.test.tsx");
     }
 
@@ -5635,7 +6909,10 @@ mod tests {
         // NOT snap down to the duplicate RailRow::Stream("acme/watch") in the project tree!
         let (a_tx, _a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let snap_streams = st.fleet.streams.values().cloned().collect();
         apply_sync(
             SyncEvent::Snapshot(crate::model::CockpitSnapshot {
@@ -5671,7 +6948,9 @@ mod tests {
 
         // Must STILL show finished_mins_ago (~45m) and appear in Attention!
         assert!(
-            st.fleet.streams["desk/improve"].finished_mins_ago().is_some_and(|m| m >= 44),
+            st.fleet.streams["desk/improve"]
+                .finished_mins_ago()
+                .is_some_and(|m| m >= 44),
             "finished stream expired after 10 minutes!"
         );
         let rows = st.fleet.rail_rows("", &st.collapsed_projects);
@@ -5682,7 +6961,10 @@ mod tests {
 
         let (a_tx, _a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         // 2) Subsequent standalone snapshot where tmux @desk aged back to plain "idle"
         // MUST preserve finished_epoch until the user opens the stream!
         let mut aged_idle = st.fleet.streams["desk/improve"].clone();
@@ -5690,7 +6972,9 @@ mod tests {
         aged_idle.finished_at = None;
         apply_sync(SyncEvent::StreamChanged(aged_idle), &mut st, &workers);
         assert!(
-            st.fleet.streams["desk/improve"].finished_mins_ago().is_some(),
+            st.fleet.streams["desk/improve"]
+                .finished_mins_ago()
+                .is_some(),
             "stale idle sync wiped unacknowledged finished checkmark!"
         );
 
@@ -5727,7 +7011,9 @@ mod tests {
         done_again.finished_epoch = None;
         apply_sync(SyncEvent::StreamChanged(done_again), &mut st, &workers);
         assert!(
-            st.fleet.streams["desk/improve"].finished_mins_ago().is_some(),
+            st.fleet.streams["desk/improve"]
+                .finished_mins_ago()
+                .is_some(),
             "new Working -> Idle turn in background did not re-enter Attention!"
         );
     }
@@ -5741,7 +7027,10 @@ mod tests {
 
         let (a_tx, a_rx) = bounded(8);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
@@ -5780,7 +7069,9 @@ mod tests {
         done_away.finished_epoch = Some(crate::model::unix_now() + 5);
         apply_sync(SyncEvent::StreamChanged(done_away), &mut st, &workers);
         assert!(
-            st.fleet.streams["desk/improve"].finished_mins_ago().is_some(),
+            st.fleet.streams["desk/improve"]
+                .finished_mins_ago()
+                .is_some(),
             "stream finishing while terminal is unfocused should show in ATTENTION until focus returns"
         );
 
@@ -5830,7 +7121,10 @@ mod tests {
             }
             rail_text.push('\n');
         }
-        assert!(rail_text.contains('✎'), "Rail missing ✎ draft icon! rail_text={rail_text}");
+        assert!(
+            rail_text.contains('✎'),
+            "Rail missing ✎ draft icon! rail_text={rail_text}"
+        );
 
         // Returning and hitting unmodified Enter clears the draft immediately!
         track_stage_keystroke_draft(
@@ -5849,6 +7143,7 @@ mod tests {
         st.git_cache.insert(
             "/work/acme".into(),
             GitSnapshot {
+                refreshed: None,
                 dir: "/work/acme".into(),
                 is_repo: true,
                 branch: "main".into(),
@@ -5885,12 +7180,29 @@ mod tests {
 
         let (a_tx, _a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         // Plain click (Down + Up without drag) opens link in the host browser!
-        handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), lx0 + 5, ly), &mut st, &mut pool, &workers, Some(&areas));
-        handle_mouse(mk_mouse(MouseEventKind::Up(MouseButton::Left), lx0 + 5, ly), &mut st, &mut pool, &workers, Some(&areas));
+        handle_mouse(
+            mk_mouse(MouseEventKind::Down(MouseButton::Left), lx0 + 5, ly),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        handle_mouse(
+            mk_mouse(MouseEventKind::Up(MouseButton::Left), lx0 + 5, ly),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
         assert!(
-            st.toast.as_ref().is_some_and(|t| t.text.contains("https://github.com/acme/acme/pull/348")),
+            st.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("https://github.com/acme/acme/pull/348")),
             "Click on GitHub URL did not open it! toast={:?}",
             st.toast
         );
@@ -5898,19 +7210,59 @@ mod tests {
         // 2) Dragging the Left Rail border widens the Left Sidebar live!
         let rail = areas.rail.expect("rail visible");
         let rail_seam = rail.x + rail.width - 1;
-        handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), rail_seam, rail.y + 5), &mut st, &mut pool, &workers, Some(&areas));
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                rail_seam,
+                rail.y + 5,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
         assert_eq!(st.resize_drag, Some(ResizeDrag::RailBorder));
-        handle_mouse(mk_mouse(MouseEventKind::Drag(MouseButton::Left), 51, rail.y + 5), &mut st, &mut pool, &workers, Some(&areas));
-        handle_mouse(mk_mouse(MouseEventKind::Up(MouseButton::Left), 51, rail.y + 5), &mut st, &mut pool, &workers, Some(&areas));
+        handle_mouse(
+            mk_mouse(MouseEventKind::Drag(MouseButton::Left), 51, rail.y + 5),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        handle_mouse(
+            mk_mouse(MouseEventKind::Up(MouseButton::Left), 51, rail.y + 5),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
         assert_eq!(st.resize_drag, None);
         assert_eq!(st.rail_width, Some(52));
 
         // 3) Dragging the Right Inspector border widens the Right Sidebar live!
         let insp = areas.inspector.expect("inspector visible");
-        handle_mouse(mk_mouse(MouseEventKind::Down(MouseButton::Left), insp.x, insp.y + 5), &mut st, &mut pool, &workers, Some(&areas));
+        handle_mouse(
+            mk_mouse(MouseEventKind::Down(MouseButton::Left), insp.x, insp.y + 5),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
         assert_eq!(st.resize_drag, Some(ResizeDrag::InspectorBorder));
-        handle_mouse(mk_mouse(MouseEventKind::Drag(MouseButton::Left), 193, insp.y + 5), &mut st, &mut pool, &workers, Some(&areas));
-        handle_mouse(mk_mouse(MouseEventKind::Up(MouseButton::Left), 193, insp.y + 5), &mut st, &mut pool, &workers, Some(&areas));
+        handle_mouse(
+            mk_mouse(MouseEventKind::Drag(MouseButton::Left), 193, insp.y + 5),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        handle_mouse(
+            mk_mouse(MouseEventKind::Up(MouseButton::Left), 193, insp.y + 5),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
         assert_eq!(st.inspector_width, Some(283 - 193));
 
         // 4) Redraw confirms both new widths applied and Stage resized cleanly!
@@ -5957,11 +7309,26 @@ mod tests {
             }
             other => panic!("expected Directive modal, got {other:?}"),
         };
-        assert!(labels.iter().any(|l| l == "acme/watch"), "missing current stream: {labels:?}");
-        assert!(labels.iter().any(|l| l == "Project: acme"), "missing acme: {labels:?}");
-        assert!(labels.iter().any(|l| l == "Project: desk"), "missing desk: {labels:?}");
-        assert!(labels.iter().any(|l| l == "Project: webapp"), "missing webapp: {labels:?}");
-        assert!(labels.iter().any(|l| l == "All live streams"), "missing All: {labels:?}");
+        assert!(
+            labels.iter().any(|l| l == "acme/watch"),
+            "missing current stream: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "Project: acme"),
+            "missing acme: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "Project: desk"),
+            "missing desk: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "Project: webapp"),
+            "missing webapp: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "All live streams"),
+            "missing All: {labels:?}"
+        );
         st.modal = None;
 
         // 2) Ctrl+Space then b opens Broadcast Directive modal too.
@@ -6065,7 +7432,10 @@ mod tests {
         match a_rx.try_recv().expect("RemoveStream dispatched") {
             ActionCmd::RemoveStream { id, park } => {
                 assert_eq!(id, "desk/improve");
-                assert!(park, "must pass --park so open tmux shell session is cleaned up!");
+                assert!(
+                    park,
+                    "must pass --park so open tmux shell session is cleaned up!"
+                );
             }
             other => panic!("expected RemoveStream, got {other:?}"),
         }
@@ -6076,7 +7446,10 @@ mod tests {
         let mut st = sample_state();
         let (a_tx, a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
@@ -6092,16 +7465,40 @@ mod tests {
 
         // Type project name "gamma", Tab to folder, type nonexistent path.
         for c in "gamma".chars() {
-            handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
-        handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         for c in "/tmp/desk-nonexistent-proj-xyz".chars() {
-            handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
 
         // First Enter on a nonexistent folder arms 2-step confirmation (safety against typos)
         // instead of dispatching immediately.
-        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(matches!(
             st.modal,
             Some(ModalState::NewProject(ref f)) if f.create_dir && f.confirm_create_dir && f.error.is_none()
@@ -6120,36 +7517,89 @@ mod tests {
                     && f.dir == "/tmp/desk-nonexistent-proj-xyz/extra"
         ));
         for _ in 0.."/extra".len() {
-            handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
 
         // Alt+m toggles Create dir directly from the Folder field without typing 'm' into dir.
-        handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(matches!(
             st.modal,
             Some(ModalState::NewProject(ref f)) if f.create_dir && f.dir == "/tmp/desk-nonexistent-proj-xyz"
         ));
         // Alt+m again turns it back off, and Left/Right/Space on Create dir row toggle cleanly.
-        handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if !f.create_dir));
-        handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if f.create_dir));
-        handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(matches!(st.modal, Some(ModalState::NewProject(ref f)) if !f.create_dir));
 
         // Enter twice on a nonexistent folder arms and then dispatches ActionCmd::NewProject!
-        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(matches!(
             st.modal,
             Some(ModalState::NewProject(ref f)) if f.create_dir && f.confirm_create_dir
         ));
         assert!(a_rx.try_recv().is_err());
-        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(st.modal.is_none());
 
         match a_rx.try_recv().expect("NewProject dispatched") {
-            ActionCmd::NewProject { name, dir, mkdir, runner } => {
+            ActionCmd::NewProject {
+                name,
+                dir,
+                mkdir,
+                runner,
+            } => {
                 assert_eq!(name, "gamma");
                 assert_eq!(dir, "/tmp/desk-nonexistent-proj-xyz");
                 assert!(mkdir);
@@ -6180,7 +7630,10 @@ mod tests {
             screen.push('\n');
         }
         assert!(screen.contains("+ proj"), "Rail missing + proj button!");
-        assert!(screen.contains("gamma  0"), "New empty project missing from Rail!");
+        assert!(
+            screen.contains("gamma  0"),
+            "New empty project missing from Rail!"
+        );
     }
 
     #[test]
@@ -6189,12 +7642,16 @@ mod tests {
         st.open_stream("acme/watch");
         let (a_tx, a_rx) = bounded(8);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
         // 1) Request on the ACTIVE stream opens Companion Shell immediately with banner & sanitized cmd.
         let active_req = crate::model::ShellRequest {
+            launch: "test".into(),
             id: "req-1".into(),
             stream: "acme/watch".into(),
             cwd: "/tmp".into(),
@@ -6203,19 +7660,28 @@ mod tests {
             focus: true,
             created_at: 100,
             shell: None,
+            expect: None,
+            on_done: false,
         };
-        assert_eq!(active_req.sanitized_cmd(), "sudo systemctl restart nginx  echo injected");
+        assert_eq!(
+            active_req.sanitized_cmd(),
+            "sudo systemctl restart nginx  echo injected"
+        );
         assert!(!active_req.sanitized_cmd().contains('\n'));
         assert!(!active_req.sanitized_cmd().contains('\r'));
 
-        apply_sync(SyncEvent::ShellRequests(vec![active_req]), &mut st, &workers);
+        apply_sync(
+            SyncEvent::ShellRequests(vec![active_req]),
+            &mut st,
+            &workers,
+        );
         assert!(st.is_companion_shell_open());
         assert_eq!(st.focus, FocusTarget::CompanionShell);
         assert!(st.active_shell_banners.contains_key("acme/watch"));
         assert!(st.pending_shell_stage.contains_key("acme/watch"));
         assert!(matches!(
             a_rx.try_recv().ok(),
-            Some(ActionCmd::ConsumeShellRequest(ref id)) if id == "acme/watch"
+            Some(ActionCmd::ConsumeShellRequest(ref id)) if id == "req-1"
         ));
 
         // Render and verify the Agent Request Banner + Paste/Dismiss hit targets appear.
@@ -6232,10 +7698,264 @@ mod tests {
             }
             screen.push('\n');
         }
-        assert!(screen.contains("Restart nginx"), "Companion shell banner missing note!");
-        assert!(screen.contains("[Paste Alt+y]"), "Companion shell banner missing Paste button!");
-        assert!(st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::ShellPasteCmd)));
-        assert!(st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::ShellDismissBanner)));
+        assert!(
+            screen.contains("Restart nginx"),
+            "Companion shell banner missing note!"
+        );
+        assert!(
+            screen.contains("[Paste Alt+y]"),
+            "Companion shell banner missing Paste button!"
+        );
+        assert!(
+            screen.contains("[Send Alt+e]"),
+            "Companion shell banner missing Send button!"
+        );
+        assert!(
+            st.hit_regions
+                .iter()
+                .any(|h| matches!(h.target, ClickTarget::ShellPasteCmd))
+        );
+        assert!(
+            st.hit_regions
+                .iter()
+                .any(|h| matches!(h.target, ClickTarget::ShellSendOutput))
+        );
+        assert!(
+            st.hit_regions
+                .iter()
+                .any(|h| matches!(h.target, ClickTarget::ShellDismissBanner))
+        );
+
+        // 1a-ii) While the user is actively typing or has a draft in Stage, a shell request must
+        //        open the drawer and stage its command WITHOUT stealing focus from Stage!
+        st.focus = FocusTarget::Stage(0);
+        st.open_companion_shells.remove("acme/watch");
+        st.active_shell_banners.remove("acme/watch");
+        st.pending_shell_stage.remove("acme/watch");
+        st.last_stage_input = Some(("acme/watch".into(), Instant::now()));
+        let typing_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-typing".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: "sudo apt update".into(),
+            note: "Update packages".into(),
+            focus: true,
+            created_at: 101,
+            shell: None,
+            expect: None,
+            on_done: false,
+        };
+        apply_sync(
+            SyncEvent::ShellRequests(vec![typing_req]),
+            &mut st,
+            &workers,
+        );
+        assert!(st.is_companion_shell_open());
+        assert_eq!(
+            st.focus,
+            FocusTarget::Stage(0),
+            "must NOT steal focus while user is actively typing in Stage"
+        );
+        assert_eq!(
+            st.pending_shell_stage
+                .get("acme/watch")
+                .map(|(c, _)| c.as_str()),
+            Some("sudo apt update")
+        );
+        assert!(
+            st.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Alt+l to focus")),
+            "toast should hint Alt+l when focus stayed in Stage"
+        );
+
+        // Same guard when recent input aged out (>5s) but an unsent draft sits in the prompt box.
+        st.last_stage_input = Some((
+            "acme/watch".into(),
+            Instant::now() - Duration::from_secs(10),
+        ));
+        st.typed_draft_streams.insert("acme/watch".into());
+        st.active_shell_banners.remove("acme/watch");
+        st.pending_shell_stage.remove("acme/watch");
+        let draft_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-draft".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: "gh auth login".into(),
+            note: "Login".into(),
+            focus: true,
+            created_at: 102,
+            shell: None,
+            expect: None,
+            on_done: false,
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![draft_req]), &mut st, &workers);
+        assert_eq!(
+            st.focus,
+            FocusTarget::Stage(0),
+            "must NOT steal focus while an unsent draft exists in Stage"
+        );
+        assert_eq!(
+            st.pending_shell_stage
+                .get("acme/watch")
+                .map(|(c, _)| c.as_str()),
+            Some("gh auth login")
+        );
+        st.typed_draft_streams.remove("acme/watch");
+        st.last_stage_input = None;
+        while a_rx.try_recv().is_ok() {}
+
+        // 1b) Request with `--expect` + `--on-done` arms watch, shows badge, and delivers output
+        //     back to the stream once the command runs in the companion shell PTY!
+        let watch_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-watch".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: r"printf '\033]133;C\007booting\nREADY_NOW ok\n\033]133;D;0\007'".into(),
+            note: "Verify service".into(),
+            focus: true,
+            created_at: 102,
+            shell: None,
+            expect: Some("READY_NOW".into()),
+            on_done: true,
+        };
+        st.active_shell_banners.remove("acme/watch");
+        apply_sync(SyncEvent::ShellRequests(vec![watch_req]), &mut st, &workers);
+        assert!(st.pending_shell_watch.contains_key("acme/watch"));
+        // Drain ConsumeShellRequest
+        let _ = a_rx.try_recv();
+
+        // Opening a banner cannot capture unrelated output. Pasting arms the watch.
+        assert!(st.pending_shell_watch["acme/watch"].is_none());
+        assert!(
+            pool.get_existing_shell("acme/watch")
+                .unwrap()
+                .watch_status()
+                .is_none()
+        );
+        paste_active_shell_cmd(&mut st, &pool);
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let buf2 = term.backend().buffer();
+        let mut screen2 = String::new();
+        for y in 0..45 {
+            for x in 0..160 {
+                screen2.push_str(buf2[(x, y)].symbol());
+            }
+            screen2.push('\n');
+        }
+        assert!(
+            screen2.contains("READY_NOW"),
+            "Companion shell title should display watch badge!"
+        );
+        assert!(
+            !st.pending_shell_watch.contains_key("acme/watch"),
+            "paste should arm pending_shell_watch onto live PTY"
+        );
+        let shell_pty = pool
+            .get_existing_shell("acme/watch")
+            .expect("spawned shell");
+        shell_pty.notify_enter();
+        shell_pty.write_bytes(b"\r");
+        let mut delivered = None;
+        for _ in 0..40 {
+            if sync_and_poll_shell_watches(&mut st, &pool, &workers)
+                && let Ok(cmd) = a_rx.try_recv()
+            {
+                delivered = Some(cmd);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match delivered {
+            Some(ActionCmd::DeliverShellOutput {
+                stream_id,
+                launch,
+                text,
+            }) => {
+                assert_eq!(launch.as_deref(), Some("test"));
+                assert_eq!(stream_id, "acme/watch");
+                assert!(text.contains("matched `READY_NOW`, exit 0"));
+                assert!(text.contains("READY_NOW ok"));
+            }
+            other => panic!("expected DeliverShellOutput, got {other:?}"),
+        }
+        assert!(
+            shell_pty.watch_status().is_none(),
+            "watch must disarm after delivery"
+        );
+
+        // 1c) Narrow mobile layout (62x40): companion shell header & banner must NEVER overlap
+        //     left title/badge with right hint or bleed badge background under right hint.
+        let mut mobile_term = Terminal::new(TestBackend::new(62, 40)).unwrap();
+        let mobile_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-mob".into(),
+            stream: "acme/watch".into(),
+            cwd: "/home/devuser/very-long-workspace-name".into(),
+            cmd: "sudo systemctl restart earlyoom".into(),
+            note: "Install Desk MemoryLow & earlyoom".into(),
+            focus: true,
+            created_at: 103,
+            shell: None,
+            expect: None,
+            on_done: false,
+        };
+        apply_sync(
+            SyncEvent::ShellRequests(vec![mobile_req]),
+            &mut st,
+            &workers,
+        );
+        let _ = a_rx.try_recv();
+        mobile_term
+            .draw(|f| {
+                ui::draw(f, &mut st, &mut pool);
+            })
+            .unwrap();
+        let mbuf = mobile_term.backend().buffer();
+        let mut header_row_y = None;
+        let mut mobile_screen = String::new();
+        for y in 0..40 {
+            let mut row_str = String::new();
+            for x in 0..62 {
+                row_str.push_str(mbuf[(x, y)].symbol());
+            }
+            if row_str.contains("Shell") && row_str.contains("Alt+t:hide") {
+                header_row_y = Some(y);
+            }
+            mobile_screen.push_str(&row_str);
+            mobile_screen.push('\n');
+        }
+        let hy = header_row_y.expect("mobile companion shell header row not found");
+        assert!(
+            mobile_screen.contains("⌘ Agent"),
+            "mobile header missing compact Agent badge"
+        );
+        assert!(
+            mobile_screen.contains("[Paste]"),
+            "mobile banner should use compact [Paste]"
+        );
+        assert!(
+            mobile_screen.contains("[Send]"),
+            "mobile banner should use compact [Send]"
+        );
+        assert!(
+            !mobile_screen.contains("[Paste Alt+y]"),
+            "mobile banner should not bloat buttons"
+        );
+        // Verify right-aligned `Alt+t:hide` cells all have GROUND bg (no amber badge bleed!).
+        for x in 50..62 {
+            assert_eq!(
+                mbuf[(x, hy)].bg,
+                theme::GROUND,
+                "amber badge bled into right hint cell ({x}, {hy})!"
+            );
+        }
 
         // Switching to a sibling stream hides acme/watch's companion shell (per-stream scoping!).
         st.open_stream("webapp/build");
@@ -6251,6 +7971,7 @@ mod tests {
         st.set_companion_shell_open("acme/watch", false);
         st.focus = FocusTarget::Stage(0);
         let bg_req = crate::model::ShellRequest {
+            launch: "test".into(),
             id: "req-2".into(),
             stream: "desk/improve".into(),
             cwd: "/tmp".into(),
@@ -6259,10 +7980,18 @@ mod tests {
             focus: true,
             created_at: 101,
             shell: None,
+            expect: None,
+            on_done: false,
         };
         apply_sync(SyncEvent::ShellRequests(vec![bg_req]), &mut st, &workers);
-        assert!(!st.is_companion_shell_open(), "background shell request yanked focus!");
-        assert_eq!(st.fleet.next_urgent(Some("acme/watch")).as_deref(), Some("desk/improve"));
+        assert!(
+            !st.is_companion_shell_open(),
+            "background shell request yanked focus!"
+        );
+        assert_eq!(
+            st.fleet.next_urgent(Some("acme/watch")).as_deref(),
+            Some("desk/improve")
+        );
         let rows = st.fleet.rail_rows("", &st.collapsed_projects);
         assert!(rows.contains(&RailRow::AttentionStream("desk/improve".into())));
 
@@ -6287,19 +8016,43 @@ mod tests {
         );
 
         // Alt+t matches Alt+i: closed -> open+focus; open+unfocused -> focus; open+focused -> hide.
-        handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(st.is_companion_shell_open());
         assert_eq!(st.focus, FocusTarget::CompanionShell);
         // Move focus back to agent via Alt+l (shell stays open).
-        handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(st.is_companion_shell_open());
         assert_eq!(st.focus, FocusTarget::Stage(0));
         // Alt+t while open+unfocused focuses the shell instead of closing it!
-        handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(st.is_companion_shell_open());
         assert_eq!(st.focus, FocusTarget::CompanionShell);
         // Second Alt+t while already focused hides it and returns to Stage!
-        handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(!st.is_companion_shell_open());
         assert_eq!(st.focus, FocusTarget::Stage(0));
     }
@@ -6341,6 +8094,21 @@ mod tests {
                         }),
                     }],
                 },
+                crate::model::UsagePlan {
+                    id: "openrouter".into(),
+                    name: "Desk's OpenRouter key".into(),
+                    read: Some("read 1m ago".into()),
+                    windows: vec![crate::model::UsageWindow {
+                        name: "this month".into(),
+                        used: Some(1),
+                        resets_at: Some("2099-12-31T00:00:00Z".into()),
+                        reset: false,
+                        detail: Some(
+                            "$0.98 of $100 · $0.00 a day · about $1.02 by month end".into(),
+                        ),
+                        pace: None,
+                    }],
+                },
             ],
             alerts: vec![crate::model::UsageAlert {
                 key: "test".into(),
@@ -6359,7 +8127,10 @@ mod tests {
 
         let (a_tx, a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
@@ -6406,23 +8177,56 @@ mod tests {
             }
             screen.push('\n');
         }
-        assert!(screen.contains("Harness Consumption & Limits"), "Usage modal title missing!");
+        assert!(
+            screen.contains("Harness Consumption & Limits"),
+            "Usage modal title missing!"
+        );
         assert!(screen.contains("84%"), "Claude 84% missing!");
         assert!(screen.contains("Gemini (agy)"), "Gemini missing!");
         assert!(screen.contains("Local GPU"), "Local GPU row missing!");
         assert!(screen.contains("OpenCode"), "OpenCode row missing!");
         assert!(screen.contains("Room left: Gemini"), "Alert missing!");
+        // OpenRouter's row keeps the table's columns and its status stops at a whole phrase.
+        let column = |row: &[&str], cell: &str| {
+            let line = screen
+                .lines()
+                .find(|l| row.iter().all(|word| l.contains(word)))
+                .unwrap_or_else(|| panic!("row {row:?} missing"));
+            line[..line.find(cell).unwrap()].chars().count()
+        };
+        assert_eq!(
+            column(&["OpenRouter", "this month"], "this month"),
+            column(&["Claude", "Tight"], "7-day"),
+            "OpenRouter's row is out of line with the table"
+        );
+        assert!(
+            screen.contains("$0.98 of $100 "),
+            "OpenRouter spend missing"
+        );
+        assert!(
+            !screen.contains("$0.00 a"),
+            "OpenRouter status cut mid-phrase"
+        );
 
         // Pressing 'r' inside Usage modal triggers live RefreshUsage!
-        handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(matches!(
             a_rx.try_recv().ok(),
-            Some(ActionCmd::RefreshUsage { force_refresh: true })
+            Some(ActionCmd::RefreshUsage {
+                force_refresh: true
+            })
         ));
     }
 
     #[test]
-    fn rail_skim_previews_running_stream_with_grey_overlay_returns_on_esc_and_stays_off_on_mobile() {
+    fn rail_skim_previews_running_stream_with_grey_overlay_returns_on_esc_and_stays_off_on_mobile()
+    {
         let mut st = sample_state();
         for s in st.fleet.streams.values_mut() {
             s.steerable = true;
@@ -6440,7 +8244,10 @@ mod tests {
 
         let (a_tx, _a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
@@ -6467,7 +8274,9 @@ mod tests {
         assert_eq!(st.active_stream_id(), Some("acme/watch"));
         assert_eq!(st.rail_preview_candidate().as_deref(), Some("desk/improve"));
         assert!(
-            st.fleet.streams["desk/improve"].finished_mins_ago().is_some(),
+            st.fleet.streams["desk/improve"]
+                .finished_mins_ago()
+                .is_some(),
             "skimming must NOT mark the hovered stream seen!"
         );
 
@@ -6482,7 +8291,10 @@ mod tests {
                 desktop_plan = p;
             })
             .unwrap();
-        assert!(desktop_plan.active, "skim preview must poll live pane on desktop");
+        assert!(
+            desktop_plan.active,
+            "skim preview must poll live pane on desktop"
+        );
         assert_eq!(desktop_plan.targets.len(), 1);
         assert_eq!(desktop_plan.targets[0].stream_id, "desk/improve");
         assert!(desktop_plan.targets[0].fast);
@@ -6496,9 +8308,18 @@ mod tests {
             }
             full_text.push('\n');
         }
-        assert!(full_text.contains("SKIM"), "Stage header missing SKIM badge!");
-        assert!(full_text.contains("SKIM_OUTPUT_LINE"), "Skimmed stream terminal output missing!");
-        assert!(full_text.contains("Skimming preview"), "Bottom bar missing skimming hint!");
+        assert!(
+            full_text.contains("SKIM"),
+            "Stage header missing SKIM badge!"
+        );
+        assert!(
+            full_text.contains("SKIM_OUTPUT_LINE"),
+            "Skimmed stream terminal output missing!"
+        );
+        assert!(
+            full_text.contains("Skimming preview"),
+            "Bottom bar missing skimming hint!"
+        );
 
         // Verify frosted grey overlay shifted Stage inner background away from active GROUND (#0F1113).
         let inner_cell = &buf[(stage_rect.x + 2, stage_rect.y + 2)];
@@ -6508,7 +8329,10 @@ mod tests {
             "Skimmed pane must have frosted greyish background overlay!"
         );
         if let ratatui::style::Color::Rgb(r, g, b) = inner_cell.bg {
-            assert!(r > 0x14 && g > 0x17 && b > 0x1B, "expected lifted slate-grey bg, got ({r},{g},{b})");
+            assert!(
+                r > 0x14 && g > 0x17 && b > 0x1B,
+                "expected lifted slate-grey bg, got ({r},{g},{b})"
+            );
         } else {
             panic!("expected Rgb frosted grey bg, got {:?}", inner_cell.bg);
         }
@@ -6525,7 +8349,10 @@ mod tests {
             })
             .unwrap();
         assert!(mobile_areas.as_ref().unwrap().stage_slots.is_empty());
-        assert!(!mobile_plan.active, "skim preview must stay disabled on mobile/narrow widths!");
+        assert!(
+            !mobile_plan.active,
+            "skim preview must stay disabled on mobile/narrow widths!"
+        );
         let mbuf = mobile.backend().buffer();
         let mut mobile_text = String::new();
         for y in 0..30 {
@@ -6534,7 +8361,10 @@ mod tests {
             }
             mobile_text.push('\n');
         }
-        assert!(!mobile_text.contains("Skimming preview"), "mobile must not show skimming bar!");
+        assert!(
+            !mobile_text.contains("Skimming preview"),
+            "mobile must not show skimming bar!"
+        );
 
         // 3) Pressing Esc exits Rail and immediately returns to active acme/watch without overlay!
         handle_input(
@@ -6555,7 +8385,10 @@ mod tests {
                 after_esc_plan = ui::draw(f, &mut st, &mut pool).1;
             })
             .unwrap();
-        assert!(!after_esc_plan.active, "wall poller must return to idle after Esc!");
+        assert!(
+            !after_esc_plan.active,
+            "wall poller must return to idle after Esc!"
+        );
         assert_eq!(
             desktop.backend().buffer()[(stage_rect.x + 2, stage_rect.y + 2)].bg,
             theme::GROUND,
@@ -6599,17 +8432,34 @@ mod tests {
         let mut st = sample_state();
         st.open_stream("acme/watch");
         // In Focus mode, acme/watch is visible while desk/improve and webapp/build are hidden.
-        assert!(handle_pty_notice(PtyNotice::Redraw("acme/watch".into()), &mut st, None));
-        assert!(!handle_pty_notice(PtyNotice::Redraw("desk/improve".into()), &mut st, None));
-        assert!(!handle_pty_notice(PtyNotice::Redraw("webapp/build".into()), &mut st, None));
+        assert!(handle_pty_notice(
+            PtyNotice::Redraw("acme/watch".into()),
+            &mut st,
+            None
+        ));
+        assert!(!handle_pty_notice(
+            PtyNotice::Redraw("desk/improve".into()),
+            &mut st,
+            None
+        ));
+        assert!(!handle_pty_notice(
+            PtyNotice::Redraw("webapp/build".into()),
+            &mut st,
+            None
+        ));
 
         // In Wall mode, PtyPool redraws never trigger UI redraws (Wall uses wall_poller).
         st.mode = WorkspaceMode::Wall;
-        assert!(!handle_pty_notice(PtyNotice::Redraw("acme/watch".into()), &mut st, None));
+        assert!(!handle_pty_notice(
+            PtyNotice::Redraw("acme/watch".into()),
+            &mut st,
+            None
+        ));
     }
 
     #[test]
-    fn closing_active_stream_focuses_next_rail_item_with_frosted_skim_preview_without_marking_read() {
+    fn closing_active_stream_focuses_next_rail_item_with_frosted_skim_preview_without_marking_read()
+    {
         let mut st = sample_state();
         for s in st.fleet.streams.values_mut() {
             s.steerable = true;
@@ -6627,7 +8477,10 @@ mod tests {
 
         let (a_tx, _a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
@@ -6637,12 +8490,27 @@ mod tests {
         assert_eq!(st.focus, FocusTarget::Stage(0));
 
         // Press Alt+x -> d (Remove) while viewing acme/watch.
-        handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
 
         // Focus jumps immediately to Left Rail on desk/improve (right after acme/watch), with frosted skim!
         assert_eq!(st.focus, FocusTarget::Rail);
-        assert_eq!(st.rail_stream_id_at(st.rail_cursor).as_deref(), Some("desk/improve"));
+        assert_eq!(
+            st.rail_stream_id_at(st.rail_cursor).as_deref(),
+            Some("desk/improve")
+        );
         assert_eq!(st.rail_preview_candidate().as_deref(), Some("desk/improve"));
         assert!(
             !st.open_companion_shells.contains("acme/watch"),
@@ -6650,14 +8518,23 @@ mod tests {
         );
 
         // Simulate acme/watch disappearing from fleet & ensure_slot_populated mounting desk/improve into slot 0.
-        apply_sync(SyncEvent::StreamGone("acme/watch".into()), &mut st, &workers);
+        apply_sync(
+            SyncEvent::StreamGone("acme/watch".into()),
+            &mut st,
+            &workers,
+        );
         st.ensure_slot_populated(None);
         assert_eq!(st.active_stream_id(), Some("desk/improve"));
-        assert_eq!(st.rail_stream_id_at(st.rail_cursor).as_deref(), Some("desk/improve"));
+        assert_eq!(
+            st.rail_stream_id_at(st.rail_cursor).as_deref(),
+            Some("desk/improve")
+        );
         // Even though desk/improve is now in slot 0, frosted skim preview stays active AND unread!
         assert_eq!(st.rail_preview_candidate().as_deref(), Some("desk/improve"));
         assert!(
-            st.fleet.streams["desk/improve"].finished_mins_ago().is_some(),
+            st.fleet.streams["desk/improve"]
+                .finished_mins_ago()
+                .is_some(),
             "post-close frosted skim must NOT mark unread next stream as seen!"
         );
 
@@ -6675,8 +8552,14 @@ mod tests {
             }
             screen.push('\n');
         }
-        assert!(screen.contains("👁 SKIM"), "post-close frosted SKIM badge missing!");
-        assert!(screen.contains("NEXT_STREAM_SKIM_PREVIEW"), "post-close preview content missing!");
+        assert!(
+            screen.contains("👁 SKIM"),
+            "post-close frosted SKIM badge missing!"
+        );
+        assert!(
+            screen.contains("NEXT_STREAM_SKIM_PREVIEW"),
+            "post-close preview content missing!"
+        );
 
         // Pressing Enter opens desk/improve live, removes frost, and marks it seen!
         handle_input(
@@ -6697,7 +8580,10 @@ mod tests {
 
         assert_eq!(short_model_name("demo-35b-a3b-ud-q4_k_xl"), "demo-35b-a3b");
         assert_eq!(short_model_name("org/my-coder-q8_0.gguf"), "my-coder");
-        assert_eq!(format_context_len(Some(262_144)).as_deref(), Some("256k ctx"));
+        assert_eq!(
+            format_context_len(Some(262_144)).as_deref(),
+            Some("256k ctx")
+        );
 
         let mut st = sample_state();
         st.fleet.usage.harnesses = vec![HarnessUsageRow {
@@ -6741,8 +8627,14 @@ mod tests {
         // 1) Offline GPU server: top bar shows GPU:off, Alt+u shows offline + server offline.
         st.modal = Some(ModalState::Usage);
         let off_screen = render_screen(&mut st, 160, 40);
-        assert!(off_screen.contains("GPU:off"), "top bar should show GPU:off when offline:\n{off_screen}");
-        assert!(off_screen.contains("server offline"), "Alt+u should show server offline");
+        assert!(
+            off_screen.contains("GPU:off"),
+            "top bar should show GPU:off when offline:\n{off_screen}"
+        );
+        assert!(
+            off_screen.contains("server offline"),
+            "Alt+u should show server offline"
+        );
 
         // 2) Online GPU server with model & 256k context: top bar shows compact model, Alt+u shows full model + 256k ctx.
         st.fleet.usage.harnesses[0].health = Some(HarnessHealth {
@@ -6752,9 +8644,15 @@ mod tests {
             max_context: Some(262_144),
         });
         let on_screen = render_screen(&mut st, 160, 40);
-        assert!(on_screen.contains("GPU:demo-35b-a3b"), "top bar should show compact model name:\n{on_screen}");
+        assert!(
+            on_screen.contains("GPU:demo-35b-a3b"),
+            "top bar should show compact model name:\n{on_screen}"
+        );
         assert!(on_screen.contains("256k ctx"), "Alt+u should show 256k ctx");
-        assert!(on_screen.contains("demo-35b-a3b-ud-q4_k_xl"), "Alt+u should show loaded model name");
+        assert!(
+            on_screen.contains("demo-35b-a3b-ud-q4_k_xl"),
+            "Alt+u should show loaded model name"
+        );
 
         // 3) Alt+n shows live model / offline hint on custom local-gpu agent.
         let mut new_form = NewStreamForm::for_state(&st, None);
@@ -6762,7 +8660,10 @@ mod tests {
         new_form.agent_idx = new_form.agents.len() - 1;
         st.modal = Some(ModalState::NewStream(new_form));
         let new_on = render_screen(&mut st, 140, 40);
-        assert!(new_on.contains("GPU free · demo-35b-a3b"), "Alt+n should show loaded model hint");
+        assert!(
+            new_on.contains("GPU free · demo-35b-a3b"),
+            "Alt+n should show loaded model hint"
+        );
 
         st.fleet.usage.harnesses[0].health = Some(HarnessHealth {
             online: false,
@@ -6771,7 +8672,10 @@ mod tests {
             max_context: None,
         });
         let new_off = render_screen(&mut st, 140, 40);
-        assert!(new_off.contains("⚠ server offline"), "Alt+n should warn when server is offline");
+        assert!(
+            new_off.contains("⚠ server offline"),
+            "Alt+n should warn when server is offline"
+        );
 
         // 4) SwitchForm supports custom claude_like harnesses and blocks busy GPU target.
         let switchable = vec![
@@ -6788,7 +8692,10 @@ mod tests {
 
         st.fleet.usage.gpu_holder = Some("desk/other".into());
         let err = sw.validate(&st).unwrap_err();
-        assert!(err.contains("desk/other"), "SwitchForm should block switching onto busy GPU slot");
+        assert!(
+            err.contains("desk/other"),
+            "SwitchForm should block switching onto busy GPU slot"
+        );
 
         // 5) Server SSE UsageChanged without harness rows preserves probed local health.
         st.fleet.apply_usage(crate::model::UsageState {
@@ -6811,13 +8718,19 @@ mod tests {
         st.open_stream("acme/watch");
         let (a_tx, _a_rx) = bounded(8);
         let (g_tx, _g_rx) = bounded(8);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
 
         // Make desk/improve Working first (transition Idle -> Working produces no bell).
         let mut working = st.fleet.streams["desk/improve"].clone();
         working.state = "busy".into();
         working.state_label = "Working".into();
-        assert_eq!(apply_sync(SyncEvent::StreamChanged(working.clone()), &mut st, &workers), None);
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(working.clone()), &mut st, &workers),
+            None
+        );
 
         // Working -> Idle triggers Done sonar glide.
         let mut done = working.clone();
@@ -6828,7 +8741,10 @@ mod tests {
             Some(BellKind::Done)
         );
         // Staying Idle never chimes again.
-        assert_eq!(apply_sync(SyncEvent::StreamChanged(done), &mut st, &workers), None);
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(done), &mut st, &workers),
+            None
+        );
 
         // Transitioning into Needs you triggers Waiting double-blip.
         let mut waiting = st.fleet.streams["desk/improve"].clone();
@@ -6841,6 +8757,7 @@ mod tests {
 
         // New agent-requested companion shell also triggers Waiting.
         let req = crate::model::ShellRequest {
+            launch: "test".into(),
             id: "bell-shell-1".into(),
             stream: "webapp/build".into(),
             cwd: "/tmp".into(),
@@ -6849,6 +8766,8 @@ mod tests {
             focus: true,
             created_at: 1,
             shell: None,
+            expect: None,
+            on_done: false,
         };
         assert_eq!(
             apply_sync(SyncEvent::ShellRequests(vec![req]), &mut st, &workers),
@@ -6861,11 +8780,18 @@ mod tests {
         let mut active_work = st.fleet.streams["acme/watch"].clone();
         active_work.state = "busy".into();
         active_work.state_label = "Working".into();
-        let _ = apply_sync(SyncEvent::StreamChanged(active_work.clone()), &mut st, &workers);
+        let _ = apply_sync(
+            SyncEvent::StreamChanged(active_work.clone()),
+            &mut st,
+            &workers,
+        );
         let mut active_done = active_work.clone();
         active_done.state = "idle".into();
         active_done.state_label = "Idle".into();
-        assert_eq!(apply_sync(SyncEvent::StreamChanged(active_done), &mut st, &workers), None);
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(active_done), &mut st, &workers),
+            None
+        );
 
         // When terminal window loses focus, even active stream chimes.
         st.terminal_focused = false;
@@ -6874,7 +8800,11 @@ mod tests {
         active_done_away.state = "idle".into();
         active_done_away.state_label = "Idle".into();
         assert_eq!(
-            apply_sync(SyncEvent::StreamChanged(active_done_away), &mut st, &workers),
+            apply_sync(
+                SyncEvent::StreamChanged(active_done_away),
+                &mut st,
+                &workers
+            ),
             Some(BellKind::Done)
         );
 
@@ -6895,7 +8825,11 @@ mod tests {
             inserted_at: None,
         };
         assert_eq!(
-            apply_sync(SyncEvent::RequestChanged(req_new.clone()), &mut st, &workers),
+            apply_sync(
+                SyncEvent::RequestChanged(req_new.clone()),
+                &mut st,
+                &workers
+            ),
             None
         );
 
@@ -6936,7 +8870,11 @@ mod tests {
         let mut active_wait = st.fleet.streams["acme/watch"].clone();
         active_wait.state = "idle".into();
         active_wait.state_label = "Idle".into();
-        let _ = apply_sync(SyncEvent::StreamChanged(active_wait.clone()), &mut st, &workers);
+        let _ = apply_sync(
+            SyncEvent::StreamChanged(active_wait.clone()),
+            &mut st,
+            &workers,
+        );
         active_wait.state = "needs you: edit".into();
         active_wait.state_label = "Needs you".into();
         assert_eq!(
@@ -6960,13 +8898,111 @@ mod tests {
         let mut active_long = st.fleet.streams["acme/watch"].clone();
         active_long.state = "busy".into();
         active_long.state_label = "Working".into();
-        let _ = apply_sync(SyncEvent::StreamChanged(active_long.clone()), &mut st, &workers);
+        let _ = apply_sync(
+            SyncEvent::StreamChanged(active_long.clone()),
+            &mut st,
+            &workers,
+        );
         active_long.state = "idle".into();
         active_long.state_label = "Idle".into();
         assert_eq!(
             apply_sync(SyncEvent::StreamChanged(active_long), &mut st, &workers),
             Some(BellKind::Done)
         );
+        // Manually stopped stream (Esc / Ctrl+C / Park / Reload) must NOT ring a bell even
+        // when the user immediately switches away to another stream.
+        let mut stopped_bg = st.fleet.streams["desk/improve"].clone();
+        stopped_bg.state = "busy".into();
+        stopped_bg.state_label = "Working".into();
+        let _ = apply_sync(
+            SyncEvent::StreamChanged(stopped_bg.clone()),
+            &mut st,
+            &workers,
+        );
+        st.manually_stopped
+            .insert("desk/improve".into(), Instant::now());
+        stopped_bg.state = "idle".into();
+        stopped_bg.state_label = "Idle".into();
+        assert_eq!(
+            apply_sync(SyncEvent::StreamChanged(stopped_bg), &mut st, &workers),
+            None,
+            "manually stopped stream must never ring a done bell"
+        );
+    }
+
+    #[test]
+    fn switching_a_mid_turn_stream_asks_once_then_interrupts_but_background_commands_do_not_ask() {
+        let mut st = sample_state();
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let switchable: Vec<String> = vec!["agy".into(), "claude".into()];
+        let mut working = StreamInfo {
+            id: "acme/gem".into(),
+            project: "acme".into(),
+            name: "gem".into(),
+            agent: "agy".into(),
+            state: "busy".into(),
+            state_label: "Working".into(),
+            in_desk: true,
+            ..Default::default()
+        };
+
+        let form = SwitchForm::from_stream_with_agents(&working, &switchable).unwrap();
+        st.modal = Some(ModalState::SwitchHarness(form));
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        assert!(
+            a_rx.try_recv().is_err(),
+            "first Enter on a mid-turn stream must ask, not fail"
+        );
+        match &st.modal {
+            Some(ModalState::SwitchHarness(f)) => {
+                assert!(f.now, "first Enter ticks Interrupt");
+                let error = f.error.as_deref().unwrap_or("");
+                assert!(error.contains("Enter again interrupts it"), "{error}");
+            }
+            other => panic!("expected the switch form to stay open, got {other:?}"),
+        }
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        match a_rx
+            .try_recv()
+            .expect("second Enter should dispatch SwitchHarness")
+        {
+            ActionCmd::SwitchHarness { id, to, now, .. } => {
+                assert_eq!(
+                    (id.as_str(), to.as_str(), now),
+                    ("acme/gem", "claude", true)
+                );
+            }
+            other => panic!("expected ActionCmd::SwitchHarness, got {other:?}"),
+        }
+
+        working.background = true;
+        let form = SwitchForm::from_stream_with_agents(&working, &switchable).unwrap();
+        st.modal = Some(ModalState::SwitchHarness(form));
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        match a_rx
+            .try_recv()
+            .expect("background commands alone switch on the first Enter")
+        {
+            ActionCmd::SwitchHarness { now, .. } => assert!(!now),
+            other => panic!("expected ActionCmd::SwitchHarness, got {other:?}"),
+        }
     }
 
     #[test]
@@ -6991,7 +9027,10 @@ mod tests {
 
         let (a_tx, a_rx) = bounded(8);
         let (g_tx, _g_rx) = bounded(8);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
@@ -7002,8 +9041,15 @@ mod tests {
         form.agent_idx = form.agents.len() - 1;
         st.modal = Some(ModalState::NewStream(form));
 
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
-        assert!(a_rx.try_recv().is_err(), "first Enter must ask for confirmation, not park immediately");
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        assert!(
+            a_rx.try_recv().is_err(),
+            "first Enter must ask for confirmation, not park immediately"
+        );
         match &st.modal {
             Some(ModalState::NewStream(f)) => {
                 assert_eq!(f.park_holder_confirm.as_deref(), Some("desk/improve"));
@@ -7025,11 +9071,21 @@ mod tests {
             }
             screen.push('\n');
         }
-        assert!(screen.contains("press [Enter] to park & start"), "missing park offer:\n{screen}");
+        assert!(
+            screen.contains("press [Enter] to park & start"),
+            "missing park offer:\n{screen}"
+        );
 
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
         assert!(st.modal.is_none());
-        match a_rx.try_recv().expect("second Enter should dispatch NewStream") {
+        match a_rx
+            .try_recv()
+            .expect("second Enter should dispatch NewStream")
+        {
             ActionCmd::NewStream {
                 project,
                 stream,
@@ -7052,18 +9108,46 @@ mod tests {
             "agy".into(),
             "local-gpu".into(),
         ];
-        let mut sw = SwitchForm::from_stream_with_agents(&st.fleet.streams["acme/watch"], &switchable).unwrap();
+        let mut sw =
+            SwitchForm::from_stream_with_agents(&st.fleet.streams["acme/watch"], &switchable)
+                .unwrap();
         sw.target_idx = sw.targets.iter().position(|t| t == "local-gpu").unwrap();
         st.modal = Some(ModalState::SwitchHarness(sw));
 
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
         assert!(a_rx.try_recv().is_err());
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
-        match a_rx.try_recv().expect("second Enter should dispatch SwitchHarness") {
-            ActionCmd::SwitchHarness { id, to, park_first, .. } => {
+        // acme/watch waits on a question: the second Enter asks before interrupting it,
+        // the third switches.
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        assert!(a_rx.try_recv().is_err());
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        match a_rx
+            .try_recv()
+            .expect("third Enter should dispatch SwitchHarness")
+        {
+            ActionCmd::SwitchHarness {
+                id,
+                to,
+                park_first,
+                now,
+                ..
+            } => {
                 assert_eq!(id, "acme/watch");
                 assert_eq!(to, "local-gpu");
                 assert_eq!(park_first.as_deref(), Some("desk/improve"));
+                assert!(now);
             }
             other => panic!("expected ActionCmd::SwitchHarness, got {other:?}"),
         }
@@ -7085,6 +9169,7 @@ mod tests {
             title: None,
             doing: None,
             limit: None,
+            background: false,
             runner: Some("tmux".into()),
             pane: None,
             steerable: true,
@@ -7094,6 +9179,7 @@ mod tests {
             busy_since: None,
             finished_epoch: None,
             pane_in_mode: false,
+            session_created: None,
         };
         st.fleet.streams.insert(parked_gpu.id.clone(), parked_gpu);
         request_restore_stream("acme/parked-gpu".into(), &mut st, &workers);
@@ -7103,8 +9189,15 @@ mod tests {
             }
             other => panic!("expected ClosePrompt with gpu_conflict, got {other:?}"),
         }
-        handle_modal_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &workers);
-        match a_rx.try_recv().expect("[r] should dispatch RestoreStream with park_first") {
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        match a_rx
+            .try_recv()
+            .expect("[r] should dispatch RestoreStream with park_first")
+        {
             ActionCmd::RestoreStream { id, park_first, .. } => {
                 assert_eq!(id, "acme/parked-gpu");
                 assert_eq!(park_first.as_deref(), Some("desk/improve"));
@@ -7139,6 +9232,7 @@ mod tests {
                 title: None,
                 doing: Some("running tests".into()),
                 limit: None,
+                background: false,
                 runner: Some("tmux".into()),
                 pane: Some("%4".into()),
                 steerable: true,
@@ -7148,6 +9242,7 @@ mod tests {
                 busy_since: None,
                 finished_epoch: None,
                 pane_in_mode: false,
+                session_created: None,
             },
         );
         // Existing Phoenix-synced held request and busy Claude stream must NOT be clobbered.
@@ -7199,14 +9294,22 @@ mod tests {
         // Phoenix requests preserved; non-agy stream was NOT flipped to Needs you; agy stream DID update.
         assert!(st.fleet.requests.contains_key("req-1"));
         assert_eq!(st.fleet.streams["acme/watch"].normalized_label(), "Working");
-        assert_eq!(st.fleet.streams["acme/agy-one"].normalized_label(), "Needs you");
+        assert_eq!(
+            st.fleet.streams["acme/agy-one"].normalized_label(),
+            "Needs you"
+        );
 
         // Pressing `x` in Inspector Overview dismisses the active stream's question.
         st.slots = vec!["acme/watch".into()];
         st.active_slot = 0;
         st.focus = FocusTarget::Inspector;
         st.inspector_tab = InspectorTab::Overview;
-        handle_inspector_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &mut st, &workers, None);
+        handle_inspector_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut st,
+            &workers,
+            None,
+        );
         assert!(st.fleet.request_for_stream("acme/watch").is_none());
         match a_rx.try_recv().expect("x should dispatch DismissRequest") {
             ActionCmd::DismissRequest { req_id, stream_id } => {
@@ -7253,24 +9356,54 @@ mod tests {
             }
             rail_text.push('\n');
         }
-        assert!(rail_text.contains("FLEET ·"), "missing FLEET header:\n{rail_text}");
-        assert!(rail_text.contains("NEEDS YOU · 1"), "missing NEEDS YOU section:\n{rail_text}");
-        assert!(rail_text.contains("+ proj"), "missing + proj control:\n{rail_text}");
-        assert!(rail_text.contains("◌ parked-one"), "missing quiet parked glyph:\n{rail_text}");
-        assert!(rail_text.contains("park"), "missing park label:\n{rail_text}");
-        assert!(!rail_text.contains('⏸'), "color emoji ⏸ leaked into rail:\n{rail_text}");
-        assert!(!rail_text.contains('⚡'), "color emoji ⚡ leaked into rail:\n{rail_text}");
-        assert!(!rail_text.contains('⚠'), "shared-checkout ⚠ spam leaked into rail:\n{rail_text}");
         assert!(
-            st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::RailNewProject)),
+            rail_text.contains("FLEET ·"),
+            "missing FLEET header:\n{rail_text}"
+        );
+        assert!(
+            rail_text.contains("NEEDS YOU · 1"),
+            "missing NEEDS YOU section:\n{rail_text}"
+        );
+        assert!(
+            rail_text.contains("+ proj"),
+            "missing + proj control:\n{rail_text}"
+        );
+        assert!(
+            rail_text.contains("◌ parked-one"),
+            "missing quiet parked glyph:\n{rail_text}"
+        );
+        assert!(
+            rail_text.contains("park"),
+            "missing park label:\n{rail_text}"
+        );
+        assert!(
+            !rail_text.contains('⏸'),
+            "color emoji ⏸ leaked into rail:\n{rail_text}"
+        );
+        assert!(
+            !rail_text.contains('⚡'),
+            "color emoji ⚡ leaked into rail:\n{rail_text}"
+        );
+        assert!(
+            !rail_text.contains('⚠'),
+            "shared-checkout ⚠ spam leaked into rail:\n{rail_text}"
+        );
+        assert!(
+            st.hit_regions
+                .iter()
+                .any(|h| matches!(h.target, ClickTarget::RailNewProject)),
             "RailNewProject hit region missing"
         );
         assert!(
-            st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::RailProjectToggle(_))),
+            st.hit_regions
+                .iter()
+                .any(|h| matches!(h.target, ClickTarget::RailProjectToggle(_))),
             "RailProjectToggle hit region missing"
         );
         assert!(
-            st.hit_regions.iter().any(|h| matches!(h.target, ClickTarget::RailProjectAdd(_))),
+            st.hit_regions
+                .iter()
+                .any(|h| matches!(h.target, ClickTarget::RailProjectAdd(_))),
             "RailProjectAdd hit region missing"
         );
     }
@@ -7418,15 +9551,15 @@ mod tests {
 
     #[test]
     fn inspector_lists_changed_md_docs_as_clickable_links_and_opens_on_click() {
-        let tmp = std::env::temp_dir().join(format!(
-            "desk-insp-md-click-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("desk-insp-md-click-{}", std::process::id()));
         let drafts = tmp.join("drafts");
         let _ = std::fs::create_dir_all(&drafts);
         let doc = drafts.join("2026-12-05-ask.md");
-        std::fs::write(&doc, "# Draft Ask\n\n| File | Status |\n| --- | --- |\n| `a.md` | Done |\n")
-            .unwrap();
+        std::fs::write(
+            &doc,
+            "# Draft Ask\n\n| File | Status |\n| --- | --- |\n| `a.md` | Done |\n",
+        )
+        .unwrap();
 
         let mut st = sample_state();
         st.slots = vec!["acme/watch".into()];
@@ -7441,6 +9574,7 @@ mod tests {
         st.git_cache.insert(
             dir_str.clone(),
             GitSnapshot {
+                refreshed: None,
                 dir: dir_str,
                 is_repo: true,
                 branch: "main".into(),
@@ -7524,7 +9658,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_modal_is_responsive_and_hot_applies_default_harness_sound_bidi_harnesses_and_colors() {
+    fn settings_modal_is_responsive_and_hot_applies_default_harness_sound_bidi_harnesses_and_colors()
+     {
         // Start from a clean in-memory config and always reset afterwards.
         config::apply_in_memory(config::UserConfig::default());
 
@@ -7559,47 +9694,149 @@ mod tests {
         assert!(matches!(st.modal, Some(ModalState::Settings(_))));
 
         // Tab 1 (General): move to row 1 (Default harness), cycle claude -> agy.
-        handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(config::default_agent(), "agy");
         let new_form = NewStreamForm::for_state(&st, None);
         assert_eq!(new_form.selected_agent(), "agy");
 
         // Move to row 4 (Chime volume), decrease volume 100% -> 90%, and trigger [t] test bell.
         for _ in 0..3 {
-            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
-        handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(st.pending_sound_volume, Some(0.9));
-        handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(st.pending_bell, Some(BellKind::Done));
         assert!(st.pending_bell_force);
 
         // Tab 2 (Interface): cycle BiDi auto -> on -> off, and code opener browser -> editor.
-        handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         for _ in 0..3 {
-            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
-        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(config::bidi_mode(), "on");
-        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(config::bidi_mode(), "off");
-        handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(config::code_opener(), "editor");
 
         // Tab 3 (Harnesses): add custom harness `local-ai`, toggle exclusive_slot -> gpu, then delete it.
-        handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         for ch in "local-ai".chars() {
-            handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
-        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(config::configured_agents().contains(&"local-ai".to_string()));
         for _ in 0..8 {
-            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
-        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(config::harness_is_gpu_slot("local-ai"));
 
         // Render all 4 tabs across desktop (160x40), compact (88x26), mobile (44x18), and tiny (36x14)!
@@ -7639,7 +9876,13 @@ mod tests {
         }
 
         // Tab 4 (Projects): cycle acme color -> mint.
-        handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(config::project_color_override("acme"), Some(theme::MINT));
 
         // Mouse interactions: render at 100x28, click Tab 1 pill, click row 2 (Default worktree) to select
@@ -7770,7 +10013,13 @@ mod tests {
         assert!(matches!(st.modal, Some(ModalState::Settings(_))));
 
         // Close Settings cleanly with Esc.
-        handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(st.modal.is_none());
 
         // Restore default in-memory config for sibling unit tests.
@@ -7778,17 +10027,20 @@ mod tests {
     }
 
     #[test]
-    fn settings_modal_preserves_quoted_extra_args_guards_project_delete_and_refuses_corrupt_disk_save() {
-        let dir = std::env::temp_dir().join(format!(
-            "desk-settings-ui-test-{}",
-            std::process::id()
-        ));
+    fn settings_modal_preserves_quoted_extra_args_guards_project_delete_and_refuses_corrupt_disk_save()
+     {
+        let dir =
+            std::env::temp_dir().join(format!("desk-settings-ui-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         let proj_path = dir.join("projects.json");
         std::fs::write(&cfg_path, "{\"owner\": \"Alex\"}\n").unwrap();
-        std::fs::write(&proj_path, "{\"desk\": \"/tmp\", \"empty-proj\": \"/tmp\"}\n").unwrap();
+        std::fs::write(
+            &proj_path,
+            "{\"desk\": \"/tmp\", \"empty-proj\": \"/tmp\"}\n",
+        )
+        .unwrap();
         config::set_test_config_path(Some(cfg_path.clone()));
         config::set_test_projects_path(Some(proj_path.clone()));
         config::reload_from_disk().unwrap();
@@ -7817,38 +10069,124 @@ mod tests {
         let mut pool = PtyPool::new(2, None, p_tx);
 
         // 1) Tab 3: edit extra_args with quoted spaces and verify exact disk persistence.
-        handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         for _ in 0..4 {
-            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
-        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         for ch in "--system \"be terse\"".chars() {
-            handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
-        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        let disk_cfg = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        let disk_cfg =
+            config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(
             disk_cfg.harnesses["claude"].extra_args,
             vec!["--system", "be terse"]
         );
         // Re-opening edit and pressing Enter without changes must NOT split "be terse"!
-        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        let disk_cfg2 = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        let disk_cfg2 =
+            config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(
             disk_cfg2.harnesses["claude"].extra_args,
             vec!["--system", "be terse"]
         );
 
         // 2) Tab 4: deleting "desk" (has a live stream) must be refused; deleting "empty-proj" succeeds on disk.
-        handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(st.fleet.projects.iter().any(|p| p.name == "desk"));
-        handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(!st.fleet.projects.iter().any(|p| p.name == "empty-proj"));
         let disk_projs: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(&proj_path).unwrap()).unwrap();
@@ -7858,13 +10196,34 @@ mod tests {
         // 3) Corrupt config.json on disk: toggling chime mute must fail cleanly without mutating state or clobbering disk!
         let corrupt = "{ \"owner\": \"Alex\", }\n";
         std::fs::write(&cfg_path, corrupt).unwrap();
-        handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         for _ in 0..3 {
-            handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+            handle_key(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &mut st,
+                &mut pool,
+                &workers,
+                None,
+            );
         }
         assert!(!st.sound_muted);
-        handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        assert!(!st.sound_muted, "sound_muted must stay unchanged when save fails");
+        handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(
+            !st.sound_muted,
+            "sound_muted must stay unchanged when save fails"
+        );
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), corrupt);
         assert!(matches!(
             &st.modal,
@@ -7901,6 +10260,7 @@ mod tests {
             title: None,
             doing: None,
             limit: None,
+            background: false,
             runner: Some("tmux".into()),
             pane: None,
             steerable: true,
@@ -7910,16 +10270,27 @@ mod tests {
             busy_since: None,
             finished_epoch: None,
             pane_in_mode: false,
+            session_created: None,
         }
     }
 
     #[test]
     fn open_state_is_live_even_when_phoenix_sent_stopped_label() {
-        let mut s = make_stream("tests/local-test", "tests", "local-test", "local-gpu", "open", false);
+        let mut s = make_stream(
+            "tests/local-test",
+            "tests",
+            "local-test",
+            "local-gpu",
+            "open",
+            false,
+        );
         // Simulate older Phoenix release sending `state_label: "Stopped"` for `"open"`.
         s.state_label = "Stopped".into();
         assert_eq!(s.normalized_label(), "Idle");
-        assert!(s.is_open_live(), "open stream (e.g. Claude trust prompt) must be live");
+        assert!(
+            s.is_open_live(),
+            "open stream (e.g. Claude trust prompt) must be live"
+        );
         assert_eq!(derive_state_label("open"), "Idle");
     }
 
@@ -7952,24 +10323,58 @@ mod tests {
         };
 
         // Press 'r' on billing/a, press 'r' again (deduped!), move down to billing/b, press 'r'.
-        handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        assert_eq!(st.rail_stream_id_at(st.rail_cursor).as_deref(), Some("billing/b"));
-        handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert_eq!(
+            st.rail_stream_id_at(st.rail_cursor).as_deref(),
+            Some("billing/b")
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
 
         let cmd1 = a_rx.try_recv().expect("first restore queued");
         let cmd2 = a_rx.try_recv().expect("second restore queued");
-        assert!(a_rx.try_recv().is_err(), "duplicate 'r' on billing/a must be ignored");
+        assert!(
+            a_rx.try_recv().is_err(),
+            "duplicate 'r' on billing/a must be ignored"
+        );
         match cmd1 {
-            ActionCmd::RestoreStream { id, open_target, .. } => {
+            ActionCmd::RestoreStream {
+                id, open_target, ..
+            } => {
                 assert_eq!(id, "billing/a");
                 assert_eq!(open_target, OpenTarget::Background);
             }
             other => panic!("expected RestoreStream for billing/a, got {other:?}"),
         }
         match cmd2 {
-            ActionCmd::RestoreStream { id, open_target, .. } => {
+            ActionCmd::RestoreStream {
+                id, open_target, ..
+            } => {
                 assert_eq!(id, "billing/b");
                 assert_eq!(open_target, OpenTarget::Background);
             }
@@ -7991,7 +10396,10 @@ mod tests {
             &tmux,
         );
         assert_eq!(st.focus, FocusTarget::Rail);
-        assert_eq!(st.rail_stream_id_at(st.rail_cursor).as_deref(), Some("billing/b"));
+        assert_eq!(
+            st.rail_stream_id_at(st.rail_cursor).as_deref(),
+            Some("billing/b")
+        );
         assert_eq!(st.active_stream_id(), Some("acme/watch"));
         assert!(!st.restoring_streams.contains("billing/a"));
         assert!(st.restoring_streams.contains("billing/b"));
@@ -8024,7 +10432,14 @@ mod tests {
         );
         st.fleet.streams.insert(
             "billing/s2".into(),
-            make_stream("billing/s2", "billing", "s2", "claude", "agent exited", false),
+            make_stream(
+                "billing/s2",
+                "billing",
+                "s2",
+                "claude",
+                "agent exited",
+                false,
+            ),
         );
         st.fleet.streams.insert(
             "billing/p1".into(),
@@ -8044,15 +10459,27 @@ mod tests {
             socket: Some(format!("desk-nonexistent-test2-{}", std::process::id())),
         };
 
-        handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         let ids = match a_rx.try_recv() {
             Ok(ActionCmd::RestoreAllStopped { ids }) => ids,
             other => panic!("expected RestoreAllStopped, got {other:?}"),
         };
-        assert_eq!(ids, vec!["billing/s1".to_string(), "billing/s2".to_string()]);
+        assert_eq!(
+            ids,
+            vec!["billing/s1".to_string(), "billing/s2".to_string()]
+        );
         assert!(st.restoring_streams.contains("billing/s1"));
         assert!(st.restoring_streams.contains("billing/s2"));
-        assert!(!st.restoring_streams.contains("billing/p1"), "parked stream must not be bulk-restored");
+        assert!(
+            !st.restoring_streams.contains("billing/p1"),
+            "parked stream must not be bulk-restored"
+        );
 
         // An unrelated single-stream restore queued after RestoreAllStopped must keep its marker!
         st.restoring_streams.insert("billing/p1".into());
@@ -8069,7 +10496,10 @@ mod tests {
         );
         assert!(!st.restoring_streams.contains("billing/s1"));
         assert!(!st.restoring_streams.contains("billing/s2"));
-        assert!(st.restoring_streams.contains("billing/p1"), "unrelated restore marker must stay intact");
+        assert!(
+            st.restoring_streams.contains("billing/p1"),
+            "unrelated restore marker must stay intact"
+        );
         assert_eq!(st.focus, FocusTarget::Rail);
     }
 
@@ -8091,7 +10521,14 @@ mod tests {
         // Live GPU holder inside Desk + busy outside local-gpu tab.
         st.fleet.streams.insert(
             "acme/gpu-holder".into(),
-            make_stream("acme/gpu-holder", "acme", "gpu-holder", "local-gpu", "idle", false),
+            make_stream(
+                "acme/gpu-holder",
+                "acme",
+                "gpu-holder",
+                "local-gpu",
+                "idle",
+                false,
+            ),
         );
         let mut outside = make_stream("tab-1234", "acme", "tab-1234", "local-gpu", "busy", false);
         outside.in_desk = false;
@@ -8106,7 +10543,11 @@ mod tests {
         st.modal = Some(ModalState::MoveTab(MoveTabForm::from_stream(&st, &outside)));
 
         // First Enter requests confirmation without dispatching.
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
         assert!(a_rx.try_recv().is_err());
         assert!(matches!(
             &st.modal,
@@ -8114,8 +10555,15 @@ mod tests {
         ));
 
         // Second Enter dispatches MoveOutsideTab with now=true and park_first=Some("acme/gpu-holder").
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
-        match a_rx.try_recv().expect("second Enter should dispatch MoveOutsideTab") {
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        match a_rx
+            .try_recv()
+            .expect("second Enter should dispatch MoveOutsideTab")
+        {
             ActionCmd::MoveOutsideTab {
                 session_id,
                 now,
@@ -8131,12 +10579,29 @@ mod tests {
 
         // If the GPU holder was parked elsewhere between Enter 1 and Enter 2, do NOT send a stale park_first.
         st.modal = Some(ModalState::MoveTab(MoveTabForm::from_stream(&st, &outside)));
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
         st.fleet.streams.get_mut("acme/gpu-holder").unwrap().state = "parked".into();
-        st.fleet.streams.get_mut("acme/gpu-holder").unwrap().state_label = "Parked".into();
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
-        match a_rx.try_recv().expect("second Enter should dispatch MoveOutsideTab without stale park_first") {
-            ActionCmd::MoveOutsideTab { now, park_first, .. } => {
+        st.fleet
+            .streams
+            .get_mut("acme/gpu-holder")
+            .unwrap()
+            .state_label = "Parked".into();
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        match a_rx
+            .try_recv()
+            .expect("second Enter should dispatch MoveOutsideTab without stale park_first")
+        {
+            ActionCmd::MoveOutsideTab {
+                now, park_first, ..
+            } => {
                 assert!(now);
                 assert_eq!(park_first, None);
             }
@@ -8172,25 +10637,87 @@ mod tests {
 
         // 1) Rapid Alt+1 then Alt+9 jumps to #19; Alt+1 then Alt+0 jumps to #10 (without resetting sizes).
         st.rail_width = Some(40);
-        handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('9'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(st.active_stream_id(), Some("billing/s19"));
 
-        handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(st.active_stream_id(), Some("billing/s10"));
-        assert_eq!(st.rail_width, Some(40), "Alt+1 Alt+0 must jump to #10, not reset pane sizes");
+        assert_eq!(
+            st.rail_width,
+            Some(40),
+            "Alt+1 Alt+0 must jump to #10, not reset pane sizes"
+        );
 
         // 2) Ctrl+Space then 1 then 4 jumps directly to #14 without transiently opening #1.
-        handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
-        assert_eq!(st.active_stream_id(), Some("billing/s10"), "still on #10 while awaiting 2nd digit");
-        handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert_eq!(
+            st.active_stream_id(),
+            Some("billing/s10"),
+            "still on #10 while awaiting 2nd digit"
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(st.active_stream_id(), Some("billing/s14"));
 
         // 3) Ctrl+Space then 5 jumps immediately to #5 since no #5x stream exists.
-        handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL), &mut st, &mut pool, &workers, None);
-        handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert_eq!(st.active_stream_id(), Some("billing/s5"));
     }
 
@@ -8224,7 +10751,13 @@ mod tests {
         let mut pool = PtyPool::new(2, None, p_tx);
 
         // Pressing x on a ProjectHeader opens RemoveProject (NOT ClosePrompt for active Stage stream!).
-        handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(matches!(
             &st.modal,
             Some(ModalState::RemoveProject(f)) if f.selected().map(|(n, _)| n) == Some("acme")
@@ -8233,8 +10766,15 @@ mod tests {
         // Render blocked state cleanly; pressing Enter must NOT dispatch RemoveProject while acme has streams.
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| ui::modals::render(f, &mut st)).unwrap();
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
-        assert!(a_rx.try_recv().is_err(), "cannot remove project with streams");
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        assert!(
+            a_rx.try_recv().is_err(),
+            "cannot remove project with streams"
+        );
         assert!(matches!(st.modal, Some(ModalState::RemoveProject(_))));
 
         // Cycle to empty-proj, render, and press Enter -> dispatches ActionCmd::RemoveProject.
@@ -8246,10 +10786,18 @@ mod tests {
             if cur.as_deref() == Some("empty-proj") {
                 break;
             }
-            handle_modal_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &mut st, &workers);
+            handle_modal_key(
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                &mut st,
+                &workers,
+            );
         }
         term.draw(|f| ui::modals::render(f, &mut st)).unwrap();
-        handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut st, &workers);
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
         match a_rx.try_recv().expect("RemoveProject dispatched") {
             ActionCmd::RemoveProject { name } => assert_eq!(name, "empty-proj"),
             other => panic!("expected RemoveProject, got {other:?}"),
@@ -8278,9 +10826,18 @@ mod tests {
 
         let mut st = sample_state();
         st.fleet.projects = vec![
-            ProjectInfo { name: "acme".into(), dir: "/tmp/acme".into() },
-            ProjectInfo { name: "beta".into(), dir: "/tmp/beta".into() },
-            ProjectInfo { name: "zeta".into(), dir: "/tmp/zeta".into() },
+            ProjectInfo {
+                name: "acme".into(),
+                dir: "/tmp/acme".into(),
+            },
+            ProjectInfo {
+                name: "beta".into(),
+                dir: "/tmp/beta".into(),
+            },
+            ProjectInfo {
+                name: "zeta".into(),
+                dir: "/tmp/zeta".into(),
+            },
         ];
         let mut beta_s = make_stream("beta/api", "beta", "api", "claude", "idle", false);
         beta_s.number = Some(10);
@@ -8289,7 +10846,10 @@ mod tests {
 
         let (a_tx, _a_rx) = bounded(8);
         let (g_tx, _g_rx) = bounded(8);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
@@ -8300,7 +10860,13 @@ mod tests {
             .position(|r| matches!(r, RailRow::ProjectHeader { name, .. } if name == "beta"))
             .unwrap();
         st.rail_cursor = beta_hdr;
-        handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
 
         // `beta` is now first in Rail, config.json persisted `project_order`, and `beta/api` became #1!
         let next_rows = st.fleet.rail_rows(&st.rail_filter, &st.collapsed_projects);
@@ -8316,8 +10882,12 @@ mod tests {
             next_rows.get(st.rail_cursor),
             Some(RailRow::ProjectHeader { name, .. }) if name == "beta"
         ));
-        assert_eq!(st.fleet.streams.get("beta/api").and_then(|s| s.number), Some(1));
-        let disk_cfg = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            st.fleet.streams.get("beta/api").and_then(|s| s.number),
+            Some(1)
+        );
+        let disk_cfg =
+            config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(disk_cfg.project_order[0], "beta");
 
         // In Settings -> Projects tab, move `zeta` up via Shift+Up and then delete `zeta` (0 streams) ->
@@ -8327,7 +10897,10 @@ mod tests {
         let zeta_row = form.projects.iter().position(|(n, _)| n == "zeta").unwrap();
         form.row = zeta_row;
         assert!(form.move_selected_project(-1).unwrap());
-        assert_eq!(form.selected_project().map(|(n, _)| n.as_str()), Some("zeta"));
+        assert_eq!(
+            form.selected_project().map(|(n, _)| n.as_str()),
+            Some("zeta")
+        );
         let active_projects: Vec<String> = st
             .fleet
             .streams
@@ -8335,14 +10908,18 @@ mod tests {
             .filter(|s| s.in_desk)
             .map(|s| s.project.clone())
             .collect();
-        assert_eq!(form.delete_selected_project(&active_projects).unwrap(), "zeta");
+        assert_eq!(
+            form.delete_selected_project(&active_projects).unwrap(),
+            "zeta"
+        );
         let projects_after: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(&proj_path).unwrap()).unwrap();
         assert!(!projects_after.contains_key("zeta"));
         let runners_after: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(&runners_path).unwrap()).unwrap();
         assert!(!runners_after.contains_key("zeta"));
-        let cfg_after = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let cfg_after =
+            config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert!(!cfg_after.project_colors.contains_key("zeta"));
         assert!(!cfg_after.project_order.iter().any(|p| p == "zeta"));
         // Boundary move on top project is a clean no-op returning Ok(None).
@@ -8379,6 +10956,7 @@ mod tests {
                 inner_lines: 4,
                 cursor_line_in_box: Some(1),
                 content_hash: 111,
+                ..Default::default()
             },
             &mut pending,
         );
@@ -8391,6 +10969,7 @@ mod tests {
                 inner_lines: 4,
                 cursor_line_in_box: Some(3),
                 content_hash: 111,
+                ..Default::default()
             },
             &mut pending,
         );
@@ -8403,6 +10982,7 @@ mod tests {
                 inner_lines: 1,
                 cursor_line_in_box: Some(0),
                 content_hash: 222,
+                ..Default::default()
             },
             &mut pending,
         );
@@ -8415,6 +10995,7 @@ mod tests {
                 inner_lines: 1,
                 cursor_line_in_box: Some(0),
                 content_hash: 0,
+                ..Default::default()
             },
             &mut pending,
         );
@@ -8437,16 +11018,29 @@ mod tests {
             inner_lines: 2,
             cursor_line_in_box: Some(1),
             content_hash: 999,
+            ..Default::default()
         };
-        assert!(matches!(next_prompt_clear_action(stuck, &mut stalled), PromptClearAction::Send(_)));
-        assert!(matches!(next_prompt_clear_action(stuck, &mut stalled), PromptClearAction::Send(_)));
-        assert_eq!(next_prompt_clear_action(stuck, &mut stalled), PromptClearAction::Stalled);
+        assert!(matches!(
+            next_prompt_clear_action(stuck, &mut stalled),
+            PromptClearAction::Send(_)
+        ));
+        assert!(matches!(
+            next_prompt_clear_action(stuck, &mut stalled),
+            PromptClearAction::Send(_)
+        ));
+        assert_eq!(
+            next_prompt_clear_action(stuck, &mut stalled),
+            PromptClearAction::Stalled
+        );
 
         // 6) Alt+c while agent is Working sends safe Ctrl+E+Ctrl+U (never Ctrl+C!),
         //    and refuses while Needs you (waiting on an interactive dialog).
         let mut st = sample_state();
         st.focus = FocusTarget::Stage(0);
-        let active_id = st.active_stream_id().expect("sample_state active stream").to_string();
+        let active_id = st
+            .active_stream_id()
+            .expect("sample_state active stream")
+            .to_string();
         st.fleet.streams.get_mut(&active_id).unwrap().state = "busy".into();
         st.fleet.streams.get_mut(&active_id).unwrap().state_label = "Working".into();
         assert_eq!(
@@ -8457,10 +11051,19 @@ mod tests {
         st.fleet.streams.get_mut(&active_id).unwrap().state_label = "Needs you".into();
         let (a_tx, _a_rx) = bounded(8);
         let (g_tx, _g_rx) = bounded(8);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
-        handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(st.pending_prompt_clear.is_none());
         assert!(
             st.toast
@@ -8473,7 +11076,13 @@ mod tests {
         // 7) Alt+c while focused on Rail does nothing to the Stage stream.
         st.toast = None;
         st.focus = FocusTarget::Rail;
-        handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), &mut st, &mut pool, &workers, None);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
         assert!(st.toast.is_none());
         assert!(st.pending_prompt_clear.is_none());
 
@@ -8490,14 +11099,29 @@ mod tests {
             inner_lines: 1,
             cursor_line_in_box: Some(0),
             content_hash: 0,
+            ..Default::default()
         };
-        assert_eq!(clear_prompt_outcome(&mut st2, false, None, Some(empty_box), true), None);
-        assert!(st2.toast.as_ref().is_some_and(|t| t.text.contains("already empty")));
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, false, None, Some(empty_box), true),
+            None
+        );
+        assert!(
+            st2.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("already empty"))
+        );
 
         // 8b) Unrecognized prompt box (None), EVEN when typed_draft_streams is set -> sends 0 bytes (never blind Ctrl+C!).
         st2.typed_draft_streams.insert(active2.clone());
-        assert_eq!(clear_prompt_outcome(&mut st2, false, None, None, true), None);
-        assert!(st2.toast.as_ref().is_some_and(|t| t.text.contains("not detected")));
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, false, None, None, true),
+            None
+        );
+        assert!(
+            st2.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("not detected"))
+        );
 
         // 8c) Recognized non-empty draft -> sends single Ctrl+C (0x03) and arms pending clear;
         // rapid second Alt+c within cooldown sends 0 bytes (no double-tap exit!).
@@ -8506,6 +11130,7 @@ mod tests {
             inner_lines: 3,
             cursor_line_in_box: Some(1),
             content_hash: 4242,
+            ..Default::default()
         };
         assert_eq!(
             clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true),
@@ -8525,7 +11150,10 @@ mod tests {
         assert!(st2.pending_prompt_clear.is_none());
         assert!(!st2.typed_draft_streams.contains(&active2));
         // Even right after completion, debounce prevents accidental repeat Ctrl+C within 1.2s.
-        assert_eq!(clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true), None);
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true),
+            None
+        );
 
         // 8e) Tick handles vanished prompt box cleanly (clears "Clearing prompt…" toast).
         st2.last_prompt_clear_at = None;
@@ -8541,17 +11169,34 @@ mod tests {
         // 8f) Wall mode refuses Alt+c (never touches hidden active-slot stream).
         st2.last_prompt_clear_at = None;
         st2.mode = WorkspaceMode::Wall;
-        assert_eq!(clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true), None);
-        assert_eq!(clear_prompt_outcome(&mut st2, true, None, Some(draft_box), true), None);
-        assert!(st2.toast.as_ref().is_some_and(|t| t.text.contains("Open a stream first")));
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, false, None, Some(draft_box), true),
+            None
+        );
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, true, None, Some(draft_box), true),
+            None
+        );
+        assert!(
+            st2.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Open a stream first"))
+        );
 
         // 8g) Companion Shell: alt-screen app (vim/nano) refused; normal shell drops pending_shell_stage and sends Ctrl+E+Ctrl+U.
         st2.mode = WorkspaceMode::Focus;
         st2.focus = FocusTarget::CompanionShell;
         let shell_key = st2.active_shell_key();
-        st2.pending_shell_stage.insert(shell_key.clone(), ("sudo ls".into(), Instant::now()));
-        assert_eq!(clear_prompt_outcome(&mut st2, false, Some(true), None, false), None);
-        assert!(st2.pending_shell_stage.contains_key(&shell_key), "alt-screen refusal keeps state");
+        st2.pending_shell_stage
+            .insert(shell_key.clone(), ("sudo ls".into(), Instant::now()));
+        assert_eq!(
+            clear_prompt_outcome(&mut st2, false, Some(true), None, false),
+            None
+        );
+        assert!(
+            st2.pending_shell_stage.contains_key(&shell_key),
+            "alt-screen refusal keeps state"
+        );
         assert_eq!(
             clear_prompt_outcome(&mut st2, true, Some(false), None, false),
             Some(("shell", b"\x05\x15".to_vec()))
@@ -8572,8 +11217,15 @@ mod tests {
         let mut st = sample_state();
         let (a_tx, _a_rx) = bounded(8);
         let (g_tx, _g_rx) = bounded(8);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
-        apply_sync(SyncEvent::UpdateAvailable(Some("0.2.0".into())), &mut st, &workers);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        apply_sync(
+            SyncEvent::UpdateAvailable(Some("0.2.0".into())),
+            &mut st,
+            &workers,
+        );
         assert_eq!(st.fleet.update_available.as_deref(), Some("0.2.0"));
 
         let mut term = Terminal::new(TestBackend::new(130, 1)).unwrap();
@@ -8584,14 +11236,18 @@ mod tests {
         let top_row: String = (0..130)
             .map(|x| term.backend().buffer()[(x, 0)].symbol())
             .collect();
-        assert!(top_row.contains("↑ v0.2.0"), "expected update pill in top bar, got: {top_row}");
+        assert!(
+            top_row.contains("↑ v0.2.0"),
+            "expected update pill in top bar, got: {top_row}"
+        );
 
         // Toggle Update check off in Settings -> General row 6 -> persists false and clears badge.
         let mut form = SettingsForm::for_state(&st);
         form.row = 6;
         adjust_setting_row(&mut form, &mut st, 1);
         assert_eq!(st.fleet.update_available, None);
-        let disk = config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let disk =
+            config::parse_config_strict(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(disk.update_check, Some(false));
 
         config::set_test_config_path(None);
@@ -8604,7 +11260,10 @@ mod tests {
         let mut st = sample_state();
         let (a_tx, a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let (p_tx, _p_rx) = bounded(4);
         let mut pool = PtyPool::new(2, None, p_tx);
 
@@ -8617,7 +11276,8 @@ mod tests {
             read_only: true,
             hop: Some(1),
             summary: "Exact response schema?".into(),
-            text: "(From proj/sender · hop 1/2 · READ-ONLY QUESTION)\nExact response schema?".into(),
+            text: "(From proj/sender · hop 1/2 · READ-ONLY QUESTION)\nExact response schema?"
+                .into(),
             inserted_at: None,
         };
         apply_sync(
@@ -8689,11 +11349,15 @@ mod tests {
     }
 
     #[test]
-    fn phoenix_stream_changed_preserves_pane_and_evict_stale_views_handles_pane_change_and_missing_tmux() {
+    fn phoenix_stream_changed_preserves_pane_and_evict_stale_views_handles_pane_change_and_missing_tmux()
+     {
         let mut st = sample_state();
         let (a_tx, _a_rx) = bounded(4);
         let (g_tx, _g_rx) = bounded(4);
-        let workers = Workers { action_tx: a_tx, git_tx: g_tx };
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
         let stream_id = st.active_stream_id().unwrap().to_string();
         let sess_name = st.fleet.streams[&stream_id].session_target().unwrap();
 
@@ -8714,7 +11378,15 @@ mod tests {
             .args(["-L", &sock, "kill-server"])
             .output();
         let created = std::process::Command::new("tmux")
-            .args(["-L", &sock, "new-session", "-d", "-s", &sess_name, "sleep 30"])
+            .args([
+                "-L",
+                &sock,
+                "new-session",
+                "-d",
+                "-s",
+                &sess_name,
+                "sleep 30",
+            ])
             .output()
             .unwrap();
         assert!(created.status.success());
@@ -8746,7 +11418,861 @@ mod tests {
             .args(["-L", &sock, "kill-server"])
             .output();
 
-        assert!(!kept_after_pane_change, "stale view must be evicted when pane ID changes");
-        assert!(!kept_after_tmux_gone, "stale view must be evicted when session vanishes from TmuxSessions");
+        assert!(
+            !kept_after_pane_change,
+            "stale view must be evicted when pane ID changes"
+        );
+        assert!(
+            !kept_after_tmux_gone,
+            "stale view must be evicted when session vanishes from TmuxSessions"
+        );
+    }
+
+    #[test]
+    fn mobile_borderless_tap_coordinates_and_mid_prompt_cursor_jumps() {
+        use alacritty_terminal::Term;
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::term::{Config as TermConfig, TermMode};
+        use alacritty_terminal::vte::ansi::Processor;
+
+        struct Dims(usize, usize);
+        impl Dimensions for Dims {
+            fn total_lines(&self) -> usize {
+                self.1
+            }
+            fn screen_lines(&self) -> usize {
+                self.1
+            }
+            fn columns(&self) -> usize {
+                self.0
+            }
+        }
+
+        let mk_mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // 1) Render a mobile-width (<85 cols) viewport with `Borders::TOP` and verify clicking
+        //    column 0 (leftmost cell) and mid-prompt produce exact 0-based PTY coords with zero off-by-1 shift!
+        let mut st = sample_state();
+        st.mode = WorkspaceMode::Focus;
+        st.focus = FocusTarget::Stage(0);
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(8);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        let mut backend_term = Terminal::new(TestBackend::new(52, 24)).unwrap();
+        let mut areas_out = None;
+        backend_term
+            .draw(|f| {
+                let (a, _) = ui::draw(f, &mut st, &mut pool);
+                areas_out = Some(a);
+            })
+            .unwrap();
+        let areas = areas_out.expect("layout areas");
+        let slot_rect = areas.stage_slots[0];
+        let pty_rect = stage_slot_pty_rect(&st, 0, slot_rect);
+        assert_eq!(
+            pty_rect.x, 0,
+            "mobile <85 cols uses Borders::TOP (no left border)"
+        );
+        assert_eq!(pty_rect.width, 52, "mobile <85 cols spans full 52 columns");
+        assert_eq!(
+            pty_rect.y,
+            slot_rect.y + 1,
+            "only top border offsets y by +1"
+        );
+
+        // Clicking col 0 inside pty_rect must arm PendingPaneClick::Stage with rx == 0 (not ignored!).
+        handle_mouse(
+            mk_mouse(MouseEventKind::Down(MouseButton::Left), 0, pty_rect.y + 6),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        match st
+            .selection
+            .as_ref()
+            .and_then(|s| s.pending_stage_click.as_ref())
+        {
+            Some(PendingPaneClick::Stage { rx, ry, .. }) => {
+                assert_eq!((*rx, *ry), (0, 6));
+            }
+            other => panic!("expected PendingPaneClick::Stage at (0, 6), got {other:?}"),
+        }
+
+        // 2) `agy` single-row & multiline wrapped tap -> exact arrow bytes + Phase-2 settle on shorter line.
+        let mut p: Processor = Processor::new();
+        let rule = "─".repeat(52);
+        let mut agy_term = Term::new(TermConfig::default(), &Dims(52, 12), VoidListener);
+        let prompt = format!(
+            "\x1b[6;1H{rule}\r\n> tap mod\r\n  second longer prompt line\r\n{rule}\x1b[8;28H"
+        );
+        p.advance(&mut agy_term, prompt.as_bytes());
+        let tmux_mouse_mode = TermMode::SHOW_CURSOR | TermMode::MOUSE_MODE | TermMode::SGR_MOUSE;
+
+        // 2a) Same-row tap on row 7 (second line, cursor at col 27): tap 'l' of "longer" (col 9) -> 18x Left.
+        let down_same = mk_mouse(MouseEventKind::Down(MouseButton::Left), 9, 8);
+        let up_same = mk_mouse(MouseEventKind::Up(MouseButton::Left), 9, 8);
+        let (bytes_same, settle_same) = resolve_stage_tap_bytes(
+            "agy",
+            false,
+            &agy_term,
+            tmux_mouse_mode,
+            (9, 7),
+            down_same,
+            up_same,
+        );
+        assert_eq!(settle_same, None);
+        assert_eq!(bytes_same, b"\x1b[D".repeat(18));
+
+        // 2b) Cross-row tap onto shorter row 6 (`> tap mod`, tapping 'o' at col 7 -> box line 0):
+        //     Phase 1 sends 1x Up and requests settle to (7, box_line 0).
+        let down_up = mk_mouse(MouseEventKind::Down(MouseButton::Left), 7, 7);
+        let up_up = mk_mouse(MouseEventKind::Up(MouseButton::Left), 7, 7);
+        let (bytes_up, settle_up) = resolve_stage_tap_bytes(
+            "agy",
+            false,
+            &agy_term,
+            tmux_mouse_mode,
+            (7, 6),
+            down_up,
+            up_up,
+        );
+        assert_eq!(bytes_up, b"\x1b[A");
+        assert_eq!(settle_up, Some((7, 0)));
+
+        // Arm pending_tap_cursor; before redraw lands on box line 0, tick waits cleanly.
+        let sess = st.active_stream().unwrap().session_target().unwrap();
+        st.pending_tap_cursor = Some(PendingTapCursor {
+            session_key: sess.clone(),
+            target_col: 7,
+            target_box_line: 0,
+            deadline: Instant::now() + Duration::from_millis(300),
+        });
+        let (d0, b0) = tick_pending_tap_cursor_with_settle(&mut st, None, tmux_mouse_mode);
+        assert!(!d0 && b0.is_empty() && st.pending_tap_cursor.is_some());
+
+        // Simulate agy redraw moving cursor up onto shorter row 6 (clamped at end col 9):
+        // Phase 2 settles Left 2 to col 7 ('o' of "mod") and disarms!
+        p.advance(&mut agy_term, b"\x1b[7;10H");
+        let delta = vt_render::plan_prompt_horizontal_settle(&agy_term, 7, 0);
+        assert_eq!(delta, Some(-2));
+        let (d1, b1) = tick_pending_tap_cursor_with_settle(&mut st, delta, tmux_mouse_mode);
+        assert!(d1);
+        assert_eq!(b1, b"\x1b[D\x1b[D");
+        assert!(st.pending_tap_cursor.is_none());
+
+        // Key press cancels any in-flight pending tap settle.
+        st.pending_tap_cursor = Some(PendingTapCursor {
+            session_key: sess,
+            target_col: 7,
+            target_box_line: 0,
+            deadline: Instant::now() + Duration::from_millis(300),
+        });
+        handle_key(
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(st.pending_tap_cursor.is_none());
+
+        // 3) `claude` mobile tap forwards exact 1-based SGR mouse coords (rx+1, ry+1) with zero offset.
+        let (claude_bytes, claude_settle) = resolve_stage_tap_bytes(
+            "claude",
+            false,
+            &agy_term,
+            tmux_mouse_mode,
+            (7, 6),
+            down_up,
+            up_up,
+        );
+        assert_eq!(claude_settle, None);
+        assert_eq!(claude_bytes, b"\x1b[<0;8;7M\x1b[<0;8;7m");
+
+        // 4) Companion shell: plain prompt emits horizontal Left arrows; mouse-tracking app (`vim`) gets SGR.
+        let mut sh_term = Term::new(TermConfig::default(), &Dims(52, 6), VoidListener);
+        p.advance(&mut sh_term, "\u{276f} echo mod".as_bytes());
+        let sh_down = mk_mouse(MouseEventKind::Down(MouseButton::Left), 8, 1);
+        let sh_up = mk_mouse(MouseEventKind::Up(MouseButton::Left), 8, 1);
+        let sh_bytes =
+            resolve_shell_tap_bytes(&sh_term, TermMode::SHOW_CURSOR, 8, 0, sh_down, sh_up);
+        assert_eq!(sh_bytes, b"\x1b[D\x1b[D");
+        let vim_bytes = resolve_shell_tap_bytes(&sh_term, tmux_mouse_mode, 8, 0, sh_down, sh_up);
+        assert_eq!(vim_bytes, b"\x1b[<0;9;1M\x1b[<0;9;1m");
+    }
+
+    #[test]
+    fn mobile_directives_queue_pill_stage_badge_rail_entry_and_modal_actions() {
+        let mk_mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        let mut st = sample_state();
+        st.mode = WorkspaceMode::Focus;
+        st.focus = FocusTarget::Stage(0);
+        let active_id = st.active_stream_id().unwrap().to_string();
+        let other_id = st
+            .fleet
+            .streams
+            .keys()
+            .find(|k| k.as_str() != active_id.as_str())
+            .cloned()
+            .unwrap();
+
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(8);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        // 1) Push 2 queued directives (oldest on `other_id`, second on `active_id`).
+        let q1 = crate::model::QueuedDirective {
+            id: "del-1".into(),
+            directive_id: "dir-1".into(),
+            stream_id: other_id.clone(),
+            from: Some("desk/investigate".into()),
+            read_only: true,
+            hop: Some(1),
+            summary: "Check status of other stream".into(),
+            text: "(From desk/investigate · ask · hop 1/2)\nPlease verify the build status.".into(),
+            inserted_at: Some("2026-12-09T22:50:00Z".into()),
+        };
+        let q2 = crate::model::QueuedDirective {
+            id: "del-2".into(),
+            directive_id: "dir-2".into(),
+            stream_id: active_id.clone(),
+            from: None,
+            read_only: false,
+            hop: None,
+            summary: "Run final mobile check".into(),
+            text: "Run final mobile check after pause.".into(),
+            inserted_at: Some("2026-12-09T22:55:00Z".into()),
+        };
+        apply_sync(
+            SyncEvent::DirectivesChanged {
+                open: 12,
+                queued: Some(vec![q1, q2]),
+            },
+            &mut st,
+            &workers,
+        );
+
+        // 2) Render on narrow mobile viewport (52x24): TopBar has tappable `✉ 2` pill AND
+        //    Stage top border has tappable `✉ 1` pill for `active_id` — zero overflow!
+        let mut term = Terminal::new(TestBackend::new(52, 24)).unwrap();
+        let mut areas_out = None;
+        term.draw(|f| {
+            let (a, _) = ui::draw(f, &mut st, &mut pool);
+            areas_out = Some(a);
+        })
+        .unwrap();
+        let areas = areas_out.take().expect("mobile layout areas");
+        let top_bar_row: String = (0..52)
+            .map(|x| term.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(
+            top_bar_row.contains("✉ 2"),
+            "expected mobile top bar queue pill `✉ 2`, got: {top_bar_row:?}"
+        );
+        let top_q_hit = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::TopBarQueue))
+            .expect("TopBarQueue hit region");
+        assert!(
+            top_q_hit.rect.x + top_q_hit.rect.width <= 52,
+            "TopBarQueue pill must fit inside 52-col mobile width: {:?}",
+            top_q_hit.rect
+        );
+
+        let stage_q_hit = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(&r.target, ClickTarget::StageQueue(id) if id == &active_id))
+            .expect("StageQueue hit region for active stream")
+            .rect;
+
+        // 3) Tapping Stage header `✉ 1` opens DirectiveQueue pre-selected on `active_id` (index 1)!
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                stage_q_hit.x,
+                stage_q_hit.y,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        match &st.modal {
+            Some(ModalState::DirectiveQueue(f)) => {
+                assert_eq!(
+                    f.selected, 1,
+                    "StageQueue tap should pre-select active stream's queued item"
+                );
+            }
+            other => panic!("expected DirectiveQueue modal, got {other:?}"),
+        }
+
+        // 4) Render DirectiveQueue modal on 52x24 mobile and verify list, preview, and tappable buttons.
+        term.draw(|f| {
+            let _ = ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let screen: String = (0..24)
+            .map(|y| {
+                (0..52)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("Directives Queue · 2 pending"),
+            "missing modal title:\n{screen}"
+        );
+        assert!(
+            screen.contains("Run final mobile check"),
+            "missing selected summary:\n{screen}"
+        );
+        assert!(
+            screen.contains("Cancel"),
+            "missing Cancel button:\n{screen}"
+        );
+        assert!(screen.contains("+ New"), "missing + New button:\n{screen}");
+
+        // 5) Tap row 0 (`other_id`) -> switches selection to 0 and shows its preview.
+        let row0_rect = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::QueueRow(0)))
+            .expect("QueueRow(0) hit region")
+            .rect;
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                row0_rect.x + 1,
+                row0_rect.y,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(matches!(&st.modal, Some(ModalState::DirectiveQueue(f)) if f.selected == 0));
+
+        // 6) Tap `[Cancel]` -> dispatches CancelDirective for `del-1` and prevents double-tap duplicate.
+        let cancel_rect = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::QueueCancel))
+            .expect("QueueCancel hit region")
+            .rect;
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                cancel_rect.x + 1,
+                cancel_rect.y,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        match a_rx.try_recv().expect("CancelDirective dispatched") {
+            ActionCmd::CancelDirective { id, stream_id } => {
+                assert_eq!(id, "del-1");
+                assert_eq!(stream_id, other_id);
+            }
+            other => panic!("expected CancelDirective, got {other:?}"),
+        }
+        // Duplicate tap while cancelling_id matches must be ignored.
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                cancel_rect.x + 1,
+                cancel_rect.y,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(
+            a_rx.try_recv().is_err(),
+            "duplicate cancel tap must be debounced"
+        );
+
+        // 7) Tap `[Open stream]` -> closes modal and mounts `other_id` in Stage!
+        let open_rect = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::QueueOpen))
+            .expect("QueueOpen hit region")
+            .rect;
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                open_rect.x + 1,
+                open_rect.y,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(st.modal.is_none());
+        assert_eq!(st.active_stream_id(), Some(other_id.as_str()));
+
+        // 8) Empty queue state: Rail header still provides tappable `✉ Queue` entry on mobile!
+        apply_sync(
+            SyncEvent::DirectivesChanged {
+                open: 12,
+                queued: Some(vec![]),
+            },
+            &mut st,
+            &workers,
+        );
+        st.focus_rail();
+        term.draw(|f| {
+            let (a, _) = ui::draw(f, &mut st, &mut pool);
+            areas_out = Some(a);
+        })
+        .unwrap();
+        let areas_rail = areas_out.expect("rail layout areas");
+        let rail_q_hit = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::TopBarQueue))
+            .expect("Rail header Queue hit region when empty")
+            .rect;
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                rail_q_hit.x + 1,
+                rail_q_hit.y,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas_rail),
+        );
+        assert!(matches!(st.modal, Some(ModalState::DirectiveQueue(_))));
+
+        // Empty queue modal renders clean empty copy + tappable `+ Send directive`.
+        term.draw(|f| {
+            let _ = ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let empty_screen: String = (0..24)
+            .map(|y| {
+                (0..52)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            empty_screen.contains("No directives queued."),
+            "missing empty copy:\n{empty_screen}"
+        );
+        let new_rect = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::QueueNew))
+            .expect("QueueNew button in empty state")
+            .rect;
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                new_rect.x + 1,
+                new_rect.y,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas_rail),
+        );
+        assert!(matches!(st.modal, Some(ModalState::Directive(_))));
+    }
+
+    #[test]
+    fn sidebar_scroll_moves_viewport_immediately_and_f7_pulls_screenshot() {
+        let mk_mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        let mut st = sample_state();
+        // Add enough streams so the Fleet Rail overflows a 14-row viewport.
+        let template = st.fleet.streams.values().next().unwrap().clone();
+        for i in 0..16 {
+            let id = format!("extra/s{i:02}");
+            let mut s = template.clone();
+            s.id = id.clone();
+            s.project = "extra".into();
+            s.name = format!("s{i:02}");
+            s.number = Some(20 + i);
+            s.state = "idle".into();
+            s.state_label = "Idle".into();
+            s.steerable = true;
+            st.fleet.streams.insert(id, s);
+        }
+        st.mode = WorkspaceMode::Focus;
+        st.focus = FocusTarget::Stage(0);
+
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(8);
+        let mut pool = PtyPool::new(2, None, p_tx);
+
+        let mut term = Terminal::new(TestBackend::new(120, 14)).unwrap();
+        let mut areas_out = None;
+        term.draw(|f| {
+            let (a, _) = ui::draw(f, &mut st, &mut pool);
+            areas_out = Some(a);
+        })
+        .unwrap();
+        let areas = areas_out.take().expect("areas");
+        let rail = areas.rail.expect("rail visible at 120 cols");
+        let initial_cursor = st.rail_cursor;
+        assert_eq!(st.rail_scroll, 0);
+
+        // 1) First ScrollDown over Rail immediately scrolls viewport by 3 rows without moving cursor!
+        handle_mouse(
+            mk_mouse(MouseEventKind::ScrollDown, rail.x + 2, rail.y + 4),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert_eq!(st.rail_scroll, 3);
+        assert_eq!(st.rail_cursor, initial_cursor);
+        assert!(!st.rail_follow_cursor);
+
+        // Re-drawing MUST NOT snap rail_scroll back to 0 when rail_follow_cursor is false.
+        term.draw(|f| {
+            let _ = ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        assert_eq!(st.rail_scroll, 3);
+
+        // ScrollUp immediately scrolls back up to 0.
+        handle_mouse(
+            mk_mouse(MouseEventKind::ScrollUp, rail.x + 2, rail.y + 4),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert_eq!(st.rail_scroll, 0);
+
+        // 2) Keyboard navigation re-enables rail_follow_cursor cleanly.
+        st.focus_rail();
+        assert!(st.rail_follow_cursor);
+        st.scroll_rail(6, 10);
+        assert!(!st.rail_follow_cursor);
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(st.rail_follow_cursor);
+
+        // 3) F7 and Alt+Space v trigger PullMobileScreenshot (bypass Android/HyperOS Alt+v & Ctrl+Space);
+        //    Alt+Space m toggles voice dictation on compact keyboards with no F6/F7 row;
+        //    Ctrl+] is NOT captured as a leader.
+        st.focus = FocusTarget::Stage(0);
+        handle_key(
+            KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(matches!(
+            a_rx.try_recv(),
+            Ok(ActionCmd::PullMobileScreenshot)
+        ));
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(st.leader_since.is_none());
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(st.leader_since.is_some());
+        handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(st.leader_since.is_none());
+        assert!(matches!(
+            a_rx.try_recv(),
+            Ok(ActionCmd::PullMobileScreenshot)
+        ));
+
+        handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert!(st.pending_voice_toggle);
+
+        // 4) On non-SSH desktop, Alt+v must pass through to the agent (for agy/claude clipboard
+        //    image paste) instead of hijacking it for the mobile screenshot bridge.
+        if !links::is_ssh_session() {
+            handle_key(
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT),
+                &mut st,
+                &mut pool,
+                &workers,
+                Some(&areas),
+            );
+            assert!(
+                a_rx.try_recv().is_err(),
+                "Alt+v on desktop must pass through to the focused agent"
+            );
+        }
+    }
+
+    fn sample_switch_proposal() -> crate::model::SwitchProposal {
+        crate::model::SwitchProposal {
+            stream_id: "webapp/build".into(),
+            from: "agy".into(),
+            to: "claude".into(),
+            why: "Individual quota reached. Resets in 47h.".into(),
+            fable_exhausted: true,
+            models: vec!["opus".into(), "sonnet".into()],
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn switch_proposal_joins_attention_asks_once_per_visit_and_sends_the_chosen_model() {
+        let mut st = sample_state();
+        st.fleet.streams.get_mut("webapp/build").unwrap().agent = "agy".into();
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let proposal = sample_switch_proposal();
+        let press = |st: &mut AppState, code| {
+            handle_modal_key(KeyEvent::new(code, KeyModifiers::NONE), st, &workers)
+        };
+
+        apply_sync(
+            SyncEvent::SwitchProposals(vec![proposal.clone()]),
+            &mut st,
+            &workers,
+        );
+        let rows = st.fleet.rail_rows("", &std::collections::HashSet::new());
+        assert!(rows.contains(&RailRow::AttentionStream("webapp/build".into())));
+        assert_eq!(st.fleet.next_urgent(None).as_deref(), Some("webapp/build"));
+
+        // Another stream is active: nothing pops up.
+        maybe_offer_switch_proposal(&mut st);
+        assert!(st.modal.is_none());
+
+        st.open_stream("webapp/build");
+        maybe_offer_switch_proposal(&mut st);
+        assert!(matches!(st.modal, Some(ModalState::SwitchProposal(_))));
+
+        // Esc means later: the next sync does not ask again while the stream stays active.
+        press(&mut st, KeyCode::Esc);
+        apply_sync(
+            SyncEvent::SwitchProposals(vec![proposal.clone()]),
+            &mut st,
+            &workers,
+        );
+        maybe_offer_switch_proposal(&mut st);
+        assert!(st.modal.is_none());
+
+        // Coming back to the stream asks again.
+        st.open_stream("acme/watch");
+        maybe_offer_switch_proposal(&mut st);
+        assert!(st.modal.is_none());
+        st.open_stream("webapp/build");
+        maybe_offer_switch_proposal(&mut st);
+        assert!(matches!(st.modal, Some(ModalState::SwitchProposal(_))));
+
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
+        assert!(st.modal.is_none());
+        assert!(!st.fleet.switch_proposals.contains_key("webapp/build"));
+        match a_rx.try_recv().expect("Enter should approve the switch") {
+            ActionCmd::ApproveSwitch { stream_id, model } => {
+                assert_eq!(stream_id, "webapp/build");
+                assert_eq!(model.as_deref(), Some("sonnet"));
+            }
+            other => panic!("expected ActionCmd::ApproveSwitch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_proposal_closes_when_answered_elsewhere_asks_again_and_d_keeps_the_stream() {
+        let mut st = sample_state();
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let proposal = sample_switch_proposal();
+
+        st.open_stream("webapp/build");
+        apply_sync(
+            SyncEvent::SwitchProposals(vec![proposal.clone()]),
+            &mut st,
+            &workers,
+        );
+        maybe_offer_switch_proposal(&mut st);
+        assert!(matches!(st.modal, Some(ModalState::SwitchProposal(_))));
+
+        // Approved from Decide on the phone: the question here goes away.
+        apply_sync(SyncEvent::SwitchProposals(vec![]), &mut st, &workers);
+        assert!(st.modal.is_none());
+        maybe_offer_switch_proposal(&mut st);
+
+        // A later proposal for the same, still active stream asks again.
+        let later = crate::model::SwitchProposal {
+            created_at: 2,
+            ..proposal
+        };
+        apply_sync(SyncEvent::SwitchProposals(vec![later]), &mut st, &workers);
+        maybe_offer_switch_proposal(&mut st);
+        assert!(matches!(st.modal, Some(ModalState::SwitchProposal(_))));
+
+        handle_modal_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut st,
+            &workers,
+        );
+        assert!(st.modal.is_none());
+        match a_rx.try_recv().expect("d should dismiss the proposal") {
+            ActionCmd::DismissSwitch { stream_id } => assert_eq!(stream_id, "webapp/build"),
+            other => panic!("expected ActionCmd::DismissSwitch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_proposal_modal_renders_choices_and_taps_pick_one() {
+        let mut st = sample_state();
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        st.modal = Some(ModalState::SwitchProposal(SwitchProposalForm::new(
+            sample_switch_proposal(),
+        )));
+
+        for (w, h) in [(120u16, 30u16), (40, 24)] {
+            st.hit_regions.clear();
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| {
+                ui::draw(f, &mut st, &mut pool);
+            })
+            .unwrap();
+            let buf = term.backend().buffer().clone();
+            let mut screen = String::new();
+            for y in 0..h {
+                for x in 0..w {
+                    screen.push_str(buf[(x, y)].symbol());
+                }
+                screen.push('\n');
+            }
+            assert!(
+                screen.contains("ran out."),
+                "{w}x{h} missing header:\n{screen}"
+            );
+            assert!(
+                screen.contains("Opus"),
+                "{w}x{h} missing Opus choice:\n{screen}"
+            );
+            assert!(
+                screen.contains("Sonnet"),
+                "{w}x{h} missing Sonnet choice:\n{screen}"
+            );
+        }
+
+        let sonnet = st
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.target, ClickTarget::SwitchChoice(1)))
+            .map(|r| r.rect)
+            .expect("Sonnet row should be tappable");
+        handle_modal_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: sonnet.x + 2,
+                row: sonnet.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut st,
+            &workers,
+        );
+        assert!(st.modal.is_none());
+        match a_rx
+            .try_recv()
+            .expect("tapping Sonnet should approve the switch")
+        {
+            ActionCmd::ApproveSwitch { model, .. } => assert_eq!(model.as_deref(), Some("sonnet")),
+            other => panic!("expected ActionCmd::ApproveSwitch, got {other:?}"),
+        }
     }
 }

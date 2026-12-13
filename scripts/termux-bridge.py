@@ -20,6 +20,7 @@ import math
 import mimetypes
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -32,9 +33,15 @@ from pathlib import Path
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("DESK_BRIDGE_PORT", "19876"))
 TOKEN = os.environ.get("DESK_BRIDGE_TOKEN", "").strip()
+TOKEN_FILE = Path.home() / ".config/desk/bridge-token"
+if not TOKEN and TOKEN_FILE.is_file():
+    TOKEN = TOKEN_FILE.read_text().strip()
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 BELL_SAMPLE_RATE = 44100
+VOICE_SAMPLE_RATE = int(os.environ.get("DESK_VOICE_RATE", "44100"))
+VOICE_BITRATE_KBPS = int(os.environ.get("DESK_VOICE_BITRATE_KBPS", "96"))
+VOICE_STOP_DRAIN_SECS = 0.18
 _VOICE_LOCK = threading.Lock()
 _VOICE_PATH: Path | None = None
 
@@ -69,7 +76,9 @@ def voice_start(max_seconds: int) -> tuple[int, dict]:
                     "-e",
                     "aac",
                     "-r",
-                    "16000",
+                    str(VOICE_SAMPLE_RATE),
+                    "-b",
+                    str(VOICE_BITRATE_KBPS),
                     "-c",
                     "1",
                     "-l",
@@ -121,6 +130,8 @@ def voice_stop() -> tuple[int, bytes, str]:
     if path is None:
         return 404, b'{"error":"no active recording"}', "application/json"
     if shutil.which("termux-microphone-record"):
+        # Brief tail drain so tapping MIC right at the end of a sentence doesn't clip the final syllable.
+        time.sleep(VOICE_STOP_DRAIN_SECS)
         try:
             subprocess.run(
                 ["termux-microphone-record", "-q"],
@@ -132,17 +143,28 @@ def voice_stop() -> tuple[int, bytes, str]:
             )
         except subprocess.TimeoutExpired:
             return 503, b'{"error":"Termux:API app timed out stopping mic"}', "application/json"
-    # Wait briefly for Android MediaRecorder to flush the final m4a header/moov atom.
+    # Wait for Android MediaRecorder to flush the final m4a header/moov atom (size stable across
+    # consecutive polls + moov present, with a bounded fallback for exotic containers).
     last_size = -1
-    for _ in range(20):
-        time.sleep(0.08)
+    stable_polls = 0
+    for _ in range(35):
+        time.sleep(0.06)
         try:
             sz = path.stat().st_size
         except OSError:
             continue
         if sz > 0 and sz == last_size:
-            break
-        last_size = sz
+            stable_polls += 1
+            if stable_polls >= 2:
+                try:
+                    raw_probe = path.read_bytes()
+                except OSError:
+                    raw_probe = b""
+                if b"moov" in raw_probe or stable_polls >= 5:
+                    break
+        else:
+            stable_polls = 0
+            last_size = sz
     try:
         data = path.read_bytes()
     except OSError as exc:
@@ -269,10 +291,81 @@ def find_latest_screenshot() -> Path | None:
     return best_path
 
 
+def detect_device_name() -> str:
+    explicit = os.environ.get("DESK_BRIDGE_DEVICE", "").strip()
+    if explicit:
+        return explicit
+    if shutil.which("getprop"):
+        try:
+            proc = subprocess.run(
+                ["getprop", "ro.product.model"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            model = proc.stdout.strip()
+            if model:
+                return model
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        return socket.gethostname()
+    except OSError:
+        return "android"
+
+
+DEVICE_NAME = detect_device_name()
+
+
+def open_url_on_android(url: str) -> tuple[bool, str]:
+    """Open an http(s) URL on Android via termux-open-url, falling back to termux-open."""
+    commands = [
+        ["termux-open-url", url],
+        ["termux-open", "--view", url],
+    ]
+    last_err = "no Termux URL opener installed"
+    for cmd in commands:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            # Activity launch can still complete after am takes >2s on cold ART startup.
+            return True, ""
+        except OSError as exc:
+            last_err = f"{cmd[0]} failed: {exc}"
+            continue
+        combined = f"{proc.stdout}\n{proc.stderr}".strip()
+        lower = combined.lower()
+        has_am_error = (
+            "error:" in lower
+            or "exception" in lower
+            or "permission denial" in lower
+            or "activity not started" in lower
+        )
+        if proc.returncode == 0 and not has_am_error:
+            return True, ""
+        last_err = f"{cmd[0]} exited {proc.returncode}: {combined or 'unknown error'}"
+    return False, last_err
+
+
+class _ReuseThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
 class BridgeHandler(http.server.BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         if not TOKEN:
-            return True
+            return os.environ.get("DESK_BRIDGE_ALLOW_UNPAIRED") == "1"
         got = self.headers.get("X-Desk-Token", "")
         return hmac.compare_digest(got, TOKEN)
 
@@ -289,7 +382,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(403, {"error": "unauthorized"})
             return
         if self.path == "/health":
-            self._send_json(200, {"ok": True})
+            self._send_json(200, {"ok": True, "device": DEVICE_NAME})
             return
         if self.path == "/latest-screenshot":
             shot = find_latest_screenshot()
@@ -354,6 +447,9 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             code, data, mime = voice_stop()
             self.send_response(code)
             self.send_header("Content-Type", mime)
+            if code == 200:
+                self.send_header("X-Voice-Sample-Rate", str(VOICE_SAMPLE_RATE))
+                self.send_header("X-Voice-Bitrate-Kbps", str(VOICE_BITRATE_KBPS))
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -378,25 +474,22 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         ):
             self._send_json(400, {"error": "only http(s) URLs are allowed"})
             return
-        try:
-            subprocess.Popen(
-                ["termux-open-url", url],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError as exc:
-            self._send_json(500, {"error": f"termux-open-url failed: {exc}"})
+        ok, err = open_url_on_android(url)
+        if not ok:
+            self._send_json(500, {"error": err})
             return
-        self._send_json(200, {"ok": True})
+        self._send_json(200, {"ok": True, "device": DEVICE_NAME})
 
     def log_message(self, fmt: str, *args: object) -> None:
         sys.stderr.write(f"[desk-bridge] {fmt % args}\n")
 
 
 def main() -> int:
-    srv = http.server.ThreadingHTTPServer((HOST, PORT), BridgeHandler)
-    sys.stderr.write(f"[desk-bridge] listening on http://{HOST}:{PORT}\n")
+    if not TOKEN and os.environ.get("DESK_BRIDGE_ALLOW_UNPAIRED") != "1":
+        sys.stderr.write("Run termux-setup.sh or set DESK_BRIDGE_TOKEN before starting the bridge.\n")
+        return 1
+    srv = _ReuseThreadingHTTPServer((HOST, PORT), BridgeHandler)
+    sys.stderr.write(f"[desk-bridge] listening on http://{HOST}:{PORT} (device={DEVICE_NAME})\n")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

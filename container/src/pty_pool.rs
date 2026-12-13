@@ -20,6 +20,7 @@ pub enum PtyNotice {
     Redraw(String),
     Clipboard(String),
     Exited(String),
+    ShellWatchReady,
 }
 
 struct GridSize {
@@ -61,10 +62,26 @@ impl EventListener for PtyEventProxy {
             TermEvent::ColorRequest(index, formatter) => {
                 // Reply immediately with Desk's dark theme palette so agents skip light/dark probing delays.
                 let rgb = match index {
-                    256 => Rgb { r: 0xED, g: 0xEF, b: 0xF2 }, // Foreground
-                    257 => Rgb { r: 0x0F, g: 0x11, b: 0x13 }, // Background
-                    258 => Rgb { r: 0xF4, g: 0xB7, b: 0x40 }, // Cursor
-                    _ => Rgb { r: 0xED, g: 0xEF, b: 0xF2 },
+                    256 => Rgb {
+                        r: 0xED,
+                        g: 0xEF,
+                        b: 0xF2,
+                    }, // Foreground
+                    257 => Rgb {
+                        r: 0x0F,
+                        g: 0x11,
+                        b: 0x13,
+                    }, // Background
+                    258 => Rgb {
+                        r: 0xF4,
+                        g: 0xB7,
+                        b: 0x40,
+                    }, // Cursor
+                    _ => Rgb {
+                        r: 0xED,
+                        g: 0xEF,
+                        b: 0xF2,
+                    },
                 };
                 let reply = formatter(rgb);
                 if let Ok(mut w) = self.writer.lock() {
@@ -93,6 +110,7 @@ pub struct LivePty {
     created_at: Instant,
     last_used: Mutex<Instant>,
     sync_deadline: Arc<Mutex<Option<Instant>>>,
+    shell_tracker: Option<Arc<Mutex<crate::shell_watch::ShellStreamTracker>>>,
 }
 
 impl LivePty {
@@ -164,7 +182,20 @@ impl LivePty {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
-        Self::spawn(key, cmd, cols, rows, notify)
+        Self::spawn(key, cmd, cols, rows, notify, false)
+    }
+
+    /// Resolve `powershell.exe` on `PATH` or via standard WSL2 Windows mount paths (needed in SSH
+    /// sessions where `sshd` strips `/mnt/c/Windows/...` from `PATH`).
+    pub(crate) fn resolve_powershell_exe() -> String {
+        resolve_powershell_exe_from(
+            std::env::var_os("PATH").as_deref(),
+            &[
+                "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+                "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe",
+                "/mnt/c/Program Files/PowerShell/7/pwsh.exe",
+            ],
+        )
     }
 
     /// Spawn a per-stream companion interactive shell inside the stream's exact working folder/worktree.
@@ -178,9 +209,19 @@ impl LivePty {
         notify: Sender<PtyNotice>,
     ) -> Result<Self, String> {
         let mut cmd = if shell_kind == Some("powershell") {
-            let mut c = CommandBuilder::new("powershell.exe");
+            let ps_exe = Self::resolve_powershell_exe();
+            let mut c = CommandBuilder::new(&ps_exe);
             c.arg("-NoLogo");
             c.arg("-NoProfile");
+            c.arg("-NoExit");
+            c.arg("-Command");
+            c.arg(crate::shell_watch::POWERSHELL_OSC133_INIT);
+            let needs_interop = std::env::var("WSL_INTEROP")
+                .map(|v| v.is_empty() || !std::path::Path::new(&v).exists())
+                .unwrap_or(true);
+            if needs_interop && let Some(sock) = find_wsl_interop_socket() {
+                c.env("WSL_INTEROP", sock);
+            }
             if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
                 c.cwd(cwd);
             } else if std::path::Path::new("/mnt/c").is_dir() {
@@ -192,8 +233,32 @@ impl LivePty {
             let shell = "/bin/sh".to_string();
             #[cfg(not(test))]
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-            let mut c = CommandBuilder::new(shell);
-            c.arg("-i");
+            let shell_base = std::path::Path::new(&shell)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let mut c = CommandBuilder::new(&shell);
+            if !cfg!(test)
+                && shell_base == "bash"
+                && let Some(rc) = crate::shell_watch::ensure_bash_init_file()
+            {
+                c.arg("--rcfile");
+                c.arg(rc);
+                c.arg("-i");
+            } else if !cfg!(test)
+                && shell_base == "zsh"
+                && let Some(zdir) = crate::shell_watch::ensure_zsh_init_dir()
+            {
+                if let Ok(orig) = std::env::var("ZDOTDIR")
+                    && !orig.is_empty()
+                {
+                    c.env("DESK_ORIG_ZDOTDIR", orig);
+                }
+                c.env("ZDOTDIR", zdir);
+                c.arg("-i");
+            } else {
+                c.arg("-i");
+            }
             if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
                 c.cwd(cwd);
             }
@@ -204,8 +269,9 @@ impl LivePty {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("DISABLE_AUTO_UPDATE", "true");
+        cmd.env("DESK_UI", "1");
 
-        Self::spawn(key, cmd, cols, rows, notify)
+        Self::spawn(key, cmd, cols, rows, notify, true)
     }
 
     fn spawn(
@@ -214,6 +280,7 @@ impl LivePty {
         cols: u16,
         rows: u16,
         notify: Sender<PtyNotice>,
+        track_shell_output: bool,
     ) -> Result<Self, String> {
         let cols = cols.max(20);
         let rows = rows.max(5);
@@ -265,10 +332,18 @@ impl LivePty {
         let alive = Arc::new(AtomicBool::new(true));
         let parser: Arc<Mutex<Processor>> = Arc::new(Mutex::new(Processor::new()));
         let sync_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let shell_tracker = if track_shell_output {
+            Some(Arc::new(Mutex::new(
+                crate::shell_watch::ShellStreamTracker::default(),
+            )))
+        } else {
+            None
+        };
         let term_reader = Arc::clone(&term);
         let parser_reader = Arc::clone(&parser);
         let alive_reader = Arc::clone(&alive);
         let sync_deadline_reader = Arc::clone(&sync_deadline);
+        let shell_tracker_reader = shell_tracker.clone();
         let key_reader = key.clone();
 
         thread::Builder::new()
@@ -308,6 +383,12 @@ impl LivePty {
                             if should_redraw {
                                 let _ = notify.try_send(PtyNotice::Redraw(key_reader.clone()));
                             }
+                            if let Some(ref tracker) = shell_tracker_reader
+                                && let Ok(mut tr) = tracker.lock()
+                                && tr.feed(&buf[..n], now)
+                            {
+                                let _ = notify.try_send(PtyNotice::ShellWatchReady);
+                            }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
@@ -337,7 +418,50 @@ impl LivePty {
             created_at: Instant::now(),
             last_used: Mutex::new(Instant::now()),
             sync_deadline,
+            shell_tracker,
         })
+    }
+
+    pub fn arm_watch(&self, spec: crate::shell_watch::ShellWatchSpec) {
+        if let Some(ref tracker) = self.shell_tracker
+            && let Ok(mut tr) = tracker.lock()
+        {
+            tr.arm_watch(spec);
+        }
+    }
+
+    pub fn disarm_watch(&self) {
+        if let Some(ref tracker) = self.shell_tracker
+            && let Ok(mut tr) = tracker.lock()
+        {
+            tr.disarm_watch();
+        }
+    }
+
+    pub fn watch_status(&self) -> Option<crate::shell_watch::ShellWatchStatus> {
+        let tracker = self.shell_tracker.as_ref()?;
+        tracker.lock().ok()?.watch_status()
+    }
+
+    pub fn notify_enter(&self) {
+        if let Some(ref tracker) = self.shell_tracker
+            && let Ok(mut tr) = tracker.lock()
+        {
+            tr.notify_enter();
+        }
+    }
+
+    pub fn take_ready_watch_delivery(
+        &self,
+        now: Instant,
+    ) -> Option<crate::shell_watch::ShellWatchDelivery> {
+        let tracker = self.shell_tracker.as_ref()?;
+        tracker.lock().ok()?.take_ready_delivery(now)
+    }
+
+    pub fn manual_shell_snapshot(&self) -> Option<(String, Option<i32>)> {
+        let tracker = self.shell_tracker.as_ref()?;
+        tracker.lock().ok()?.manual_snapshot()
     }
 
     pub fn touch(&self) {
@@ -347,7 +471,10 @@ impl LivePty {
     }
 
     pub fn last_used(&self) -> Instant {
-        self.last_used.lock().map(|t| *t).unwrap_or_else(|_| Instant::now())
+        self.last_used
+            .lock()
+            .map(|t| *t)
+            .unwrap_or_else(|_| Instant::now())
     }
 
     pub fn is_alive(&self) -> bool {
@@ -375,6 +502,11 @@ impl LivePty {
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) {
+        if let Some(ref tracker) = self.shell_tracker
+            && let Ok(mut tr) = tracker.lock()
+        {
+            tr.before_input();
+        }
         self.touch();
         // Jump back to live bottom when typing.
         self.scroll_bottom();
@@ -508,9 +640,7 @@ impl PtyPool {
             }
         }
 
-        if !armed_backoff
-            && let Some(&until) = self.attach_backoff.get(session_name)
-        {
+        if !armed_backoff && let Some(&until) = self.attach_backoff.get(session_name) {
             if now < until {
                 return Err(format!("tmux session '{session_name}' is not running"));
             }
@@ -545,12 +675,16 @@ impl PtyPool {
             self.attach_backoff
                 .insert(session_name.to_string(), now + Duration::from_millis(1500));
         }
-        self.views.insert(session_name.to_string(), Arc::clone(&live));
+        self.views
+            .insert(session_name.to_string(), Arc::clone(&live));
         Ok(live)
     }
 
     pub fn get_existing(&self, session_name: &str) -> Option<Arc<LivePty>> {
-        self.views.get(session_name).filter(|v| v.is_alive()).cloned()
+        self.views
+            .get(session_name)
+            .filter(|v| v.is_alive())
+            .cloned()
     }
 
     pub fn get_existing_shell(&self, stream_id: &str) -> Option<Arc<LivePty>> {
@@ -558,6 +692,20 @@ impl PtyPool {
             .get(stream_id)
             .filter(|(_, v)| v.is_alive())
             .map(|(_, v)| Arc::clone(v))
+    }
+
+    pub fn shell_entries(&self) -> Vec<(String, Arc<LivePty>)> {
+        self.shells
+            .iter()
+            .filter(|(_, (_, v))| v.is_alive())
+            .map(|(k, (_, v))| (k.clone(), Arc::clone(v)))
+            .collect()
+    }
+
+    pub fn rename_shell(&mut self, old_id: &str, new_id: &str) {
+        if let Some(entry) = self.shells.remove(old_id) {
+            self.shells.insert(new_id.to_string(), entry);
+        }
     }
 
     pub fn detach(&mut self, session_name: &str) {
@@ -649,6 +797,43 @@ impl PtyPool {
     }
 }
 
+fn resolve_powershell_exe_from(path_env: Option<&std::ffi::OsStr>, fallbacks: &[&str]) -> String {
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join("powershell.exe");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().to_string();
+            }
+        }
+    }
+    for fb in fallbacks {
+        if std::path::Path::new(fb).is_file() {
+            return (*fb).to_string();
+        }
+    }
+    "powershell.exe".to_string()
+}
+
+fn find_wsl_interop_socket() -> Option<String> {
+    let entries = std::fs::read_dir("/run/WSL").ok()?;
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with("_interop") {
+            continue;
+        }
+        let path = entry.path();
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+            best = Some((mtime, path.to_string_lossy().to_string()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,7 +922,10 @@ mod tests {
                 }
             }
         }
-        assert!(saw_hello, "typed bytes did not roundtrip through grouped view PTY");
+        assert!(
+            saw_hello,
+            "typed bytes did not roundtrip through grouped view PTY"
+        );
 
         // Drop view and verify tmux auto-destroys _desk_v_* while keeping t/proto alive.
         drop(pty);
@@ -756,7 +944,10 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         let _ = tmux(&sock, &["kill-server"]);
-        assert!(clean, "ephemeral _desk_v_* view was not auto-cleaned on drop");
+        assert!(
+            clean,
+            "ephemeral _desk_v_* view was not auto-cleaned on drop"
+        );
     }
 
     #[test]
@@ -793,18 +984,15 @@ mod tests {
     fn sigkill_of_view_client_cleans_up_ephemeral_view_and_keeps_stream_alive() {
         let sock = format!("desk-vt-kill-{}", std::process::id());
         let _ = tmux(&sock, &["kill-server"]);
-        assert!(tmux(&sock, &["new-session", "-d", "-s", "t/keep", "sleep 30"]).status.success());
+        assert!(
+            tmux(&sock, &["new-session", "-d", "-s", "t/keep", "sleep 30"])
+                .status
+                .success()
+        );
 
         let (tx, _rx) = crossbeam_channel::bounded(32);
-        let pty = LivePty::attach_tmux_view(
-            "t/keep".into(),
-            "t/keep",
-            Some(&sock),
-            80,
-            24,
-            tx,
-        )
-        .expect("attach");
+        let pty = LivePty::attach_tmux_view("t/keep".into(), "t/keep", Some(&sock), 80, 24, tx)
+            .expect("attach");
 
         // Wait until the grouped view exists on the server.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -848,10 +1036,42 @@ mod tests {
     fn attaching_to_manual_window_size_stream_auto_fits_and_restores_latest() {
         let sock = format!("desk-vt-fit-{}", std::process::id());
         let _ = tmux(&sock, &["kill-server"]);
-        assert!(tmux(&sock, &["new-session", "-d", "-s", "t/fitted", "sleep 30"]).status.success());
-        assert!(tmux(&sock, &["set-option", "-t", "t/fitted", "-w", "window-size", "manual"]).status.success());
-        assert!(tmux(&sock, &["set-option", "-t", "t/fitted", "-w", "@desk_fit", "1"]).status.success());
-        assert!(tmux(&sock, &["resize-window", "-t", "t/fitted", "-x", "300", "-y", "55"]).status.success());
+        assert!(
+            tmux(&sock, &["new-session", "-d", "-s", "t/fitted", "sleep 30"])
+                .status
+                .success()
+        );
+        assert!(
+            tmux(
+                &sock,
+                &[
+                    "set-option",
+                    "-t",
+                    "t/fitted",
+                    "-w",
+                    "window-size",
+                    "manual"
+                ]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            tmux(
+                &sock,
+                &["set-option", "-t", "t/fitted", "-w", "@desk_fit", "1"]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            tmux(
+                &sock,
+                &["resize-window", "-t", "t/fitted", "-x", "300", "-y", "55"]
+            )
+            .status
+            .success()
+        );
 
         let (tx, _rx) = crossbeam_channel::bounded(32);
         let mut pool = PtyPool::new(2, Some(sock.clone()), tx);
@@ -893,7 +1113,13 @@ mod tests {
             let info = String::from_utf8_lossy(
                 &tmux(
                     &sock,
-                    &["display-message", "-t", "t/fitted", "-p", "#{window_width}x#{window_height}"],
+                    &[
+                        "display-message",
+                        "-t",
+                        "t/fitted",
+                        "-p",
+                        "#{window_width}x#{window_height}",
+                    ],
                 )
                 .stdout,
             )
@@ -908,7 +1134,10 @@ mod tests {
         drop(pty);
         pool.clear_all();
         let _ = tmux(&sock, &["kill-server"]);
-        assert!(resized, "subsequent PTY resize did not propagate after attach");
+        assert!(
+            resized,
+            "subsequent PTY resize did not propagate after attach"
+        );
     }
 
     #[test]
@@ -924,8 +1153,7 @@ mod tests {
         thread::sleep(Duration::from_millis(250));
 
         let listed = String::from_utf8_lossy(
-            &tmux(&sock, &["list-sessions", "-F", "#{session_name}"])
-                .stdout,
+            &tmux(&sock, &["list-sessions", "-F", "#{session_name}"]).stdout,
         )
         .to_string();
         pool.clear_all();
@@ -942,10 +1170,22 @@ mod tests {
     fn grouped_view_detaches_instead_of_migrating_when_detach_on_destroy_is_off() {
         let sock = format!("desk-dod-test-{}", std::process::id());
         let _ = tmux(&sock, &["kill-server"]);
-        assert!(tmux(&sock, &["new-session", "-d", "-s", "t/other", "sleep 30"]).status.success());
+        assert!(
+            tmux(&sock, &["new-session", "-d", "-s", "t/other", "sleep 30"])
+                .status
+                .success()
+        );
         // Reproduce user tmux.conf setting `detach-on-destroy off`.
-        assert!(tmux(&sock, &["set-option", "-g", "detach-on-destroy", "off"]).status.success());
-        assert!(tmux(&sock, &["new-session", "-d", "-s", "t/victim", "sleep 30"]).status.success());
+        assert!(
+            tmux(&sock, &["set-option", "-g", "detach-on-destroy", "off"])
+                .status
+                .success()
+        );
+        assert!(
+            tmux(&sock, &["new-session", "-d", "-s", "t/victim", "sleep 30"])
+                .status
+                .success()
+        );
 
         let (tx, _rx) = crossbeam_channel::bounded(32);
         let mut pool = PtyPool::new(4, Some(sock.clone()), tx);
@@ -985,8 +1225,9 @@ mod tests {
         .to_string();
 
         // Recreate t/victim and verify get_or_attach binds to the new t/victim (not t/other).
-        let recreate_ok =
-            tmux(&sock, &["new-session", "-d", "-s", "t/victim", "sleep 30"]).status.success();
+        let recreate_ok = tmux(&sock, &["new-session", "-d", "-s", "t/victim", "sleep 30"])
+            .status
+            .success();
         let pty2 = pool.get_or_attach("t/victim", 80, 24, &["t/victim".to_string()]);
         let re_deadline = Instant::now() + Duration::from_secs(3);
         let mut reattached_group = String::new();
@@ -1018,7 +1259,11 @@ mod tests {
             "tmux migrated the Desk view client onto another session: {clients:?}"
         );
         assert!(recreate_ok);
-        assert!(pty2_alive, "re-attach recreated victim failed: {:?}", pty2.err());
+        assert!(
+            pty2_alive,
+            "re-attach recreated victim failed: {:?}",
+            pty2.err()
+        );
         assert_eq!(reattached_group, "t/victim");
     }
 
@@ -1032,7 +1277,9 @@ mod tests {
         let mut pool = PtyPool::new(4, Some(sock.clone()), tx);
 
         // First attach to missing session spawns tmux which exits immediately (<500ms).
-        let p1 = pool.get_or_attach("t/missing", 80, 24, &[]).expect("spawn 1");
+        let p1 = pool
+            .get_or_attach("t/missing", 80, 24, &[])
+            .expect("spawn 1");
         let dl1 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < dl1 && p1.is_alive() {
             thread::sleep(Duration::from_millis(20));
@@ -1040,7 +1287,9 @@ mod tests {
         assert!(!p1.is_alive());
 
         // Second rapid attach is allowed once and arms the 1.5s backoff window.
-        let p2 = pool.get_or_attach("t/missing", 80, 24, &[]).expect("spawn 2");
+        let p2 = pool
+            .get_or_attach("t/missing", 80, 24, &[])
+            .expect("spawn 2");
         let dl2 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < dl2 && p2.is_alive() {
             thread::sleep(Duration::from_millis(20));
@@ -1060,8 +1309,14 @@ mod tests {
         pool.clear_all();
         let _ = tmux(&sock, &["kill-server"]);
 
-        assert!(blocked.is_err(), "consecutive rapid exit must be throttled by attach_backoff");
-        assert!(recovered_ok, "clear_backoff must allow immediate re-attach once session exists");
+        assert!(
+            blocked.is_err(),
+            "consecutive rapid exit must be throttled by attach_backoff"
+        );
+        assert!(
+            recovered_ok,
+            "clear_backoff must allow immediate re-attach once session exists"
+        );
     }
 
     #[test]
@@ -1089,17 +1344,35 @@ mod tests {
         // Simulating the 50ms stall fallback via `stop_sync` flushes buffered bytes into Term.
         parser.stop_sync(&mut term);
         assert!(parser.sync_timeout().sync_timeout().is_none());
-        let row0: String = (0..5)
-            .map(|c| term.grid()[Line(0)][Column(c)].c)
-            .collect();
+        let row0: String = (0..5).map(|c| term.grid()[Line(0)][Column(c)].c).collect();
         assert_eq!(row0, "hello");
 
         // Normal `\x1b[?2026l` closes sync and applies the new frame atomically.
         parser.advance(&mut term, b"\x1b[?2026h\rworld\x1b[?2026l");
         assert!(parser.sync_timeout().sync_timeout().is_none());
-        let row0_after: String = (0..5)
-            .map(|c| term.grid()[Line(0)][Column(c)].c)
-            .collect();
+        let row0_after: String = (0..5).map(|c| term.grid()[Line(0)][Column(c)].c).collect();
         assert_eq!(row0_after, "world");
+    }
+
+    #[test]
+    fn resolve_powershell_falls_back_when_windows_not_in_path() {
+        let tmp = std::env::temp_dir().join(format!("desk-ps-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fallback_ps = tmp.join("powershell.exe");
+        std::fs::write(&fallback_ps, b"").unwrap();
+
+        let fallback_str = fallback_ps.to_string_lossy().to_string();
+        let resolved = resolve_powershell_exe_from(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            &["/nonexistent/powershell.exe", &fallback_str],
+        );
+        assert_eq!(resolved, fallback_str);
+
+        let via_path =
+            resolve_powershell_exe_from(Some(tmp.as_os_str()), &["/nonexistent/powershell.exe"]);
+        assert_eq!(via_path, fallback_str);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

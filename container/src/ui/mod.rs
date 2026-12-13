@@ -14,7 +14,7 @@ use ratatui::widgets::Block;
 
 use crate::layout::{LayoutPrefs, ShellAreas, compute_shell};
 use crate::links;
-use crate::model::{AppState, ClickTarget, HitRegion, ResizeDrag, TextSelection};
+use crate::model::{AppState, ResizeDrag, TextSelection};
 use crate::pty_pool::PtyPool;
 use crate::theme;
 use crate::wall_poller::WallPlan;
@@ -22,12 +22,19 @@ use crate::wall_poller::WallPlan;
 const SEL_BG: Color = Color::Rgb(0x2B, 0x4C, 0x7E);
 const SEL_FG: Color = Color::Rgb(0xFF, 0xFF, 0xFF);
 
-pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> (ShellAreas, WallPlan) {
+pub fn draw(
+    frame: &mut Frame,
+    state: &mut AppState,
+    pty_pool: &mut PtyPool,
+) -> (ShellAreas, WallPlan) {
     let area = frame.area();
     state.hit_regions.clear();
     state.link_hits.clear();
 
-    frame.render_widget(Block::default().style(Style::default().bg(theme::GROUND)), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme::GROUND)),
+        area,
+    );
 
     let compact_mobile = matches!(
         crate::layout::Breakpoint::from_width(area.width),
@@ -73,7 +80,13 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
     };
 
     let stage_out = if !areas.stage_slots.is_empty() {
-        stage::render(frame, &areas.stage_slots, state, pty_pool, skim_id.as_deref())
+        stage::render(
+            frame,
+            &areas.stage_slots,
+            state,
+            pty_pool,
+            skim_id.as_deref(),
+        )
     } else {
         stage::StageRenderOut::default()
     };
@@ -84,11 +97,9 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
     let skim_poll_target = stage_out.skim_poll_target;
 
     if let Some(shell_area) = areas.companion_shell {
-        state.hit_regions.push(HitRegion {
-            rect: shell_area,
-            target: ClickTarget::CompanionShell,
-        });
-        osc8_links.extend(stage::render_companion_shell(frame, shell_area, state, pty_pool));
+        osc8_links.extend(stage::render_companion_shell(
+            frame, shell_area, state, pty_pool,
+        ));
         let inner_rect = if compact_mobile && shell_area.height > 1 {
             Some(Rect::new(
                 shell_area.x,
@@ -180,14 +191,9 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
     // on the final visual buffer (only when no modal covers panes).
     if state.modal.is_none() {
         let pane_rects: Vec<Rect> = link_panes.iter().map(|(r, _)| *r).collect();
-        let project_dirs: Vec<String> = state
-            .fleet
-            .projects
-            .iter()
-            .map(|p| p.dir.clone())
-            .collect();
-        let mut hits =
-            links::detect_and_style_links(frame.buffer_mut(), &pane_rects, osc8_links);
+        let project_dirs: Vec<String> =
+            state.fleet.projects.iter().map(|p| p.dir.clone()).collect();
+        let mut hits = links::detect_and_style_links(frame.buffer_mut(), &pane_rects, osc8_links);
         let file_hits = links::detect_and_style_file_links(
             frame.buffer_mut(),
             &link_panes,
@@ -195,6 +201,15 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, pty_pool: &mut PtyPool) -> 
             &hits,
         );
         hits.extend(file_hits);
+        if !stage_out.codex_link_panes.is_empty() {
+            let codex_hits = links::detect_and_style_codex_markdown_links(
+                frame.buffer_mut(),
+                &stage_out.codex_link_panes,
+                &project_dirs,
+                &hits,
+            );
+            hits.extend(codex_hits);
+        }
         state.link_hits = hits;
     }
     if let Some(drag) = state.resize_drag {
@@ -223,19 +238,21 @@ fn highlight_resize_border(buf: &mut Buffer, areas: &ShellAreas, drag: ResizeDra
         }
         ResizeDrag::InspectorBorder => {
             if let Some(insp) = areas.inspector
-                && insp.x < x_end {
-                    for y in insp.y..insp.y.saturating_add(insp.height).min(y_end) {
-                        buf[(insp.x, y)].set_fg(theme::AMBER);
-                    }
+                && insp.x < x_end
+            {
+                for y in insp.y..insp.y.saturating_add(insp.height).min(y_end) {
+                    buf[(insp.x, y)].set_fg(theme::AMBER);
                 }
+            }
         }
         ResizeDrag::ShellBorder => {
             if let Some(sh) = areas.companion_shell
-                && sh.y < y_end {
-                    for x in sh.x..sh.x.saturating_add(sh.width).min(x_end) {
-                        buf[(x, sh.y)].set_fg(theme::AMBER);
-                    }
+                && sh.y < y_end
+            {
+                for x in sh.x..sh.x.saturating_add(sh.width).min(x_end) {
+                    buf[(x, sh.y)].set_fg(theme::AMBER);
                 }
+            }
         }
     }
 }
@@ -274,8 +291,14 @@ fn apply_skim_overlay(buf: &mut Buffer, rect: Rect) {
     let area = buf.area;
     let x0 = rect.x.max(area.x);
     let y0 = rect.y.max(area.y);
-    let x1 = rect.x.saturating_add(rect.width).min(area.x.saturating_add(area.width));
-    let y1 = rect.y.saturating_add(rect.height).min(area.y.saturating_add(area.height));
+    let x1 = rect
+        .x
+        .saturating_add(rect.width)
+        .min(area.x.saturating_add(area.width));
+    let y1 = rect
+        .y
+        .saturating_add(rect.height)
+        .min(area.y.saturating_add(area.height));
 
     for y in y0..y1 {
         for x in x0..x1 {
@@ -304,9 +327,8 @@ fn apply_skim_overlay(buf: &mut Buffer, rect: Rect) {
 fn desaturate((r, g, b): (u8, u8, u8), amount_pct: u16) -> (u8, u8, u8) {
     let lum = (299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32) / 1000;
     let keep = 100 - amount_pct.min(100);
-    let mix = |c: u8| -> u8 {
-        ((c as u32 * keep as u32 + lum * amount_pct as u32) / 100).min(255) as u8
-    };
+    let mix =
+        |c: u8| -> u8 { ((c as u32 * keep as u32 + lum * amount_pct as u32) / 100).min(255) as u8 };
     (mix(r), mix(g), mix(b))
 }
 

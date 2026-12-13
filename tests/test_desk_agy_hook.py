@@ -331,6 +331,7 @@ class InitAndUninstallSafety(unittest.TestCase):
                     "history": [
                         {
                             "agent": "agy",
+                            "launch": "first",
                             "conversation": None,
                             "started": 1000,
                             "ended": None,
@@ -406,10 +407,157 @@ class InitAndUninstallSafety(unittest.TestCase):
             saved = desk.read_json(self.state / "streams.json")
             self.assertEqual(saved["desk/help"]["history"][-1]["conversation"], "root-conv-1")
 
-            # 2) A subagent Stop event must NOT replace root-conv-1 with sub-conv-1.
-            hook.handle_event(
-                {"hookEventName": "Stop", "conversationId": "sub-conv-1", "fullyIdle": True}
-            )
+            # 2) A subagent Stop event must NOT replace root-conv-1, must NOT mark the parent
+            #    stream finished, and must NOT steal directives.
+            tmux_calls: list[tuple[str, ...]] = []
+
+            def record_tmux(*args: str):
+                tmux_calls.append(args)
+                return subprocess.CompletedProcess(list(args), 0, "", "")
+
+            with (
+                mock.patch.object(hook, "tmux_run", side_effect=record_tmux),
+                mock.patch.object(hook, "fetch_directive", return_value="parent directive") as fetch_mock,
+            ):
+                # Subagent identified via SQLite parent_conversation_id:
+                sub_res = hook.handle_event(
+                    {"hookEventName": "Stop", "conversationId": "sub-conv-1", "fullyIdle": True}
+                )
+                self.assertEqual(sub_res, {"decision": "stop"})
+                # Subagent identified via rootConversationId even before DB row is flushed:
+                sub_res2 = hook.handle_event(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "unflushed-sub-2",
+                        "rootConversationId": "root-conv-1",
+                        "fullyIdle": True,
+                    }
+                )
+                self.assertEqual(sub_res2, {"decision": "stop"})
+                fetch_mock.assert_not_called()
+                self.assertFalse(
+                    any("@desk" in call and "finished" in call for call in tmux_calls),
+                    msg=f"subagent Stop must not mark parent finished: {tmux_calls}",
+                )
+
+                # If BOTH parent and subagent have active ask_question files, subagent's
+                # PostToolUse or Stop clears ONLY subagent's file and preserves parent's
+                # file AND keeps `@desk = "needs you"` (never downgrades to `working`!).
+                hook.write_status("root-conv-1", {"state": "needs you: question", "stream": "desk/help"})
+                hook.write_status("sub-conv-1", {"state": "needs you: question", "stream": "desk/help"})
+                tmux_calls.clear()
+                hook.handle_event(
+                    {
+                        "hookEventName": "PostToolUse",
+                        "conversationId": "sub-conv-1",
+                        "rootConversationId": "root-conv-1",
+                        "toolCall": {"id": "t2", "name": "ask_question", "args": {}},
+                    }
+                )
+                self.assertFalse(hook.status_file("sub-conv-1").exists())
+                self.assertTrue(hook.status_file("root-conv-1").exists())
+                self.assertFalse(
+                    any("@desk" in call for call in tmux_calls),
+                    msg=f"parent still waiting; must not overwrite @desk: {tmux_calls}",
+                )
+
+                hook.write_status("sub-conv-1", {"state": "needs you: question", "stream": "desk/help"})
+                tmux_calls.clear()
+                hook.handle_event(
+                    {"hookEventName": "Stop", "conversationId": "sub-conv-1", "fullyIdle": True}
+                )
+                self.assertFalse(hook.status_file("sub-conv-1").exists())
+                self.assertTrue(hook.status_file("root-conv-1").exists())
+                self.assertFalse(
+                    any("@desk" in call for call in tmux_calls),
+                    msg=f"parent still waiting; subagent Stop must not overwrite @desk: {tmux_calls}",
+                )
+
+                # Once parent has NO remaining question file, subagent Stop (even an unflushed
+                # subagent whose DB row isn't written yet!) clears its own status file and
+                # sets `@desk = "working"` (never `finished`).
+                hook.clear_status(["root-conv-1"])
+                hook.write_status("unflushed-sub-q", {"state": "needs you: question", "stream": "desk/help"})
+                tmux_calls.clear()
+                hook.handle_event(
+                    {
+                        "hookEventName": "Stop",
+                        "conversationId": "unflushed-sub-q",
+                        "rootConversationId": "root-conv-1",
+                        "fullyIdle": True,
+                    }
+                )
+                self.assertFalse(hook.status_file("unflushed-sub-q").exists())
+                self.assertIn(
+                    ("set-option", "-t", "=desk/help:", "@desk", "working"),
+                    tmux_calls,
+                )
+                self.assertFalse(
+                    any("@desk" in call and "finished" in call for call in tmux_calls),
+                )
+
+                # Fallback resolve_context without DESK_STREAM/TMUX_PANE resolves via rootConversationId
+                # AND via SQLite parent_conversation_id when rootConversationId is absent.
+                with mock.patch.dict(os.environ, {"DESK_STREAM": "", "TMUX_PANE": ""}):
+                    sid, sess, _pane, _auth = hook.resolve_context(
+                        "unflushed-sub-q", root_conversation_id="root-conv-1"
+                    )
+                    self.assertEqual(sid, "desk/help")
+                    self.assertEqual(sess, "desk/help")
+                    sid2, sess2, _pane2, _auth2 = hook.resolve_context("sub-conv-1")
+                    self.assertEqual(sid2, "desk/help")
+                    self.assertEqual(sess2, "desk/help")
+
+                # Parent Stop must NOT overwrite `@desk = "needs you"` when a subagent still
+                # has an open ask_question status file on disk!
+                hook.write_status("sub-conv-1", {"state": "needs you: question", "stream": "desk/help"})
+                tmux_calls.clear()
+                hook.handle_event(
+                    {"hookEventName": "Stop", "conversationId": "root-conv-1", "fullyIdle": True}
+                )
+                self.assertTrue(hook.status_file("sub-conv-1").exists())
+                self.assertFalse(
+                    any("@desk" in call for call in tmux_calls),
+                    msg=f"subagent still waiting; parent Stop must not overwrite @desk: {tmux_calls}",
+                )
+                hook.clear_status(["sub-conv-1"])
+
+                # Unflushed subagent with existing brain/<id> dir still resolves root_from_event's
+                # workspace guard instead of bypassing it with empty workspaces.
+                other_root = self.root / "other"
+                other_root.mkdir(exist_ok=True)
+                (agy_dir / "brain" / "unflushed-other-sub").mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(agy_dir / "conversation_summaries.db"))
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES ('other-ws-root', ?, '', 0)",
+                    (json.dumps([f"file://{other_root}"]),),
+                )
+                conn.commit()
+                conn.close()
+                desk.write_json(
+                    self.state / "streams.json",
+                    {
+                        **desk.read_json(self.state / "streams.json"),
+                        "desk/fresh": {
+                            "id": "desk/fresh",
+                            "project": "desk",
+                            "stream": "fresh",
+                            "dir": str(self.root),
+                            "history": [{"agent": "agy", "conversation": None, "started": 1000}],
+                        },
+                    },
+                )
+                with mock.patch.dict(os.environ, {"DESK_STREAM": "desk/fresh"}):
+                    hook.handle_event(
+                        {
+                            "hookEventName": "SessionStart",
+                            "conversationId": "unflushed-other-sub",
+                            "rootConversationId": "other-ws-root",
+                        }
+                    )
+                fresh_saved = desk.read_json(self.state / "streams.json")["desk/fresh"]
+                self.assertIsNone(fresh_saved["history"][-1]["conversation"])
+
             saved = desk.read_json(self.state / "streams.json")
             self.assertEqual(saved["desk/help"]["history"][-1]["conversation"], "root-conv-1")
 
@@ -419,6 +567,8 @@ class InitAndUninstallSafety(unittest.TestCase):
             )
             saved = desk.read_json(self.state / "streams.json")
             self.assertEqual(saved["desk/help"]["history"][-1]["conversation"], "resumed-conv-2")
+            self.assertNotEqual(desk.launch_key(saved["desk/help"]), "first")
+            desk.check_owner(saved["desk/help"], {"owner": "desk/help", "launch": "first"})
 
             # 4) Must never steal a conversation already active on another stream.
             hook.handle_event(

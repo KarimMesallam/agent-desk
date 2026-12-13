@@ -31,13 +31,21 @@ const DRAFT_FG: Color = Color::Rgb(0xE5, 0xAA, 0x3E);
 
 pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let focused = state.focus == FocusTarget::Rail;
-    let divider_color = if focused { theme::AMBER } else { theme::RAIL_RULE };
+    let divider_color = if focused {
+        theme::AMBER
+    } else {
+        theme::RAIL_RULE
+    };
 
     // Frameless dark sidebar separated from Stage by a single right hairline divider
     // (on full-width narrow/mobile screens, drop the right divider for edge-to-edge width).
     let full_width = area.width >= frame.area().width;
     let block = Block::default()
-        .borders(if full_width { Borders::NONE } else { Borders::RIGHT })
+        .borders(if full_width {
+            Borders::NONE
+        } else {
+            Borders::RIGHT
+        })
         .border_style(Style::default().fg(divider_color))
         .style(Style::default().bg(theme::RAIL_BG));
     let inner = block.inner(area);
@@ -74,7 +82,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             vec![
                 Span::styled(
                     "  FLEET",
-                    Style::default().fg(fleet_color).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(fleet_color)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(count_s, Style::default().fg(HEADER_COUNT)),
             ],
@@ -83,9 +93,38 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     };
 
     let mut hdr_spans = left_spans;
+    let queued_count = state.fleet.queued_directives.len();
+    let queue_label = if queued_count > 0 {
+        format!("✉ {queued_count}  ")
+    } else if w > left_len + 9 + add_proj_w {
+        "✉ Queue  ".to_string()
+    } else {
+        "✉  ".to_string()
+    };
+    let queue_w = queue_label.chars().count();
+    let show_queue = show_add && w > left_len + queue_w + add_proj_w;
+
     if show_add {
-        let pad = w.saturating_sub(left_len + add_proj_w);
+        let right_w = add_proj_w + if show_queue { queue_w } else { 0 };
+        let pad = w.saturating_sub(left_len + right_w);
         hdr_spans.push(Span::raw(" ".repeat(pad)));
+        if show_queue {
+            let q_style = if queued_count > 0 {
+                Style::default()
+                    .fg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(ADD_PROJ_FG)
+            };
+            hdr_spans.push(Span::styled(queue_label, q_style));
+            let qx = inner
+                .x
+                .saturating_add(inner.width.saturating_sub(right_w as u16));
+            state.hit_regions.push(HitRegion {
+                rect: Rect::new(qx, inner.y, queue_w as u16, 1),
+                target: ClickTarget::TopBarQueue,
+            });
+        }
         hdr_spans.push(Span::styled(
             add_proj_label,
             Style::default().fg(if focused { theme::MINT } else { ADD_PROJ_FG }),
@@ -124,7 +163,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         .rail_rows(&state.rail_filter, &state.collapsed_projects);
     if rows.is_empty() {
         let msg = if state.rail_filter.is_empty() {
-            "  No streams yet. Press Alt+n."
+            if state.fleet.projects.is_empty() {
+                " Alt+n Add project"
+            } else {
+                " Alt+n New stream"
+            }
         } else {
             "  No matches. Press Esc."
         };
@@ -141,18 +184,22 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
 
     let visible_h = list_area.height as usize;
-    if state.rail_cursor <= 1 {
-        state.rail_scroll = 0;
-    } else if state.rail_cursor < state.rail_scroll {
-        // Keep the section header directly above the cursor visible when scrolling up.
-        state.rail_scroll = if !is_selectable_rail_row(&rows[state.rail_cursor - 1]) {
-            state.rail_cursor - 1
-        } else {
-            state.rail_cursor
-        };
-    } else if state.rail_cursor >= state.rail_scroll + visible_h {
-        state.rail_scroll = state.rail_cursor + 1 - visible_h;
+    let max_scroll = rows.len().saturating_sub(visible_h);
+    if state.rail_follow_cursor {
+        if state.rail_cursor <= 1 {
+            state.rail_scroll = 0;
+        } else if state.rail_cursor < state.rail_scroll {
+            // Keep the section header directly above the cursor visible when scrolling up.
+            state.rail_scroll = if !is_selectable_rail_row(&rows[state.rail_cursor - 1]) {
+                state.rail_cursor - 1
+            } else {
+                state.rail_cursor
+            };
+        } else if state.rail_cursor >= state.rail_scroll + visible_h {
+            state.rail_scroll = state.rail_cursor + 1 - visible_h;
+        }
     }
+    state.rail_scroll = state.rail_scroll.min(max_scroll);
 
     let active_id = state.active_stream_id().map(str::to_string);
     let mounted_ids = state.slots.clone();
@@ -195,14 +242,29 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         theme::RAIL_ATT_BG
                     };
                     let has_shell_req = state.fleet.pending_shell_requests.contains_key(id);
+                    let has_switch = state.fleet.switch_proposals.contains_key(id);
                     let lbl = s.normalized_label();
                     let fin_mins = s.finished_mins_ago();
 
                     let (dot, dot_style, pill_text, pill_style) = if lbl == "Needs you" {
                         (
                             "● ",
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
                             " ask ".to_string(),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .bg(theme::RAIL_ATT_PILL_BG)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else if has_switch {
+                        (
+                            "⇄ ",
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
+                            " switch ".to_string(),
                             Style::default()
                                 .fg(theme::AMBER)
                                 .bg(theme::RAIL_ATT_PILL_BG)
@@ -211,7 +273,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     } else if has_shell_req {
                         (
                             "⌘ ",
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
                             " cmd ".to_string(),
                             Style::default()
                                 .fg(theme::AMBER)
@@ -219,10 +283,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                                 .add_modifier(Modifier::BOLD),
                         )
                     } else {
-                        let age = fin_mins.map(short_duration).unwrap_or_else(|| "done".into());
+                        let age = fin_mins
+                            .map(short_duration)
+                            .unwrap_or_else(|| "done".into());
                         (
                             "✓ ",
-                            Style::default().fg(theme::MINT).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::MINT)
+                                .add_modifier(Modifier::BOLD),
                             format!(" {age} "),
                             Style::default()
                                 .fg(theme::MINT)
@@ -231,7 +299,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         )
                     };
 
-                    let bar_color = if lbl == "Needs you" || has_shell_req {
+                    let bar_color = if lbl == "Needs you" || has_shell_req || has_switch {
                         theme::AMBER
                     } else {
                         theme::MINT
@@ -323,7 +391,11 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     Span::raw(" ".repeat(pad)),
                     Span::styled(
                         "+ ",
-                        Style::default().fg(if is_cursor { HEADER_LABEL } else { PROJ_PLUS_FG }),
+                        Style::default().fg(if is_cursor {
+                            HEADER_LABEL
+                        } else {
+                            PROJ_PLUS_FG
+                        }),
                     ),
                 ]);
                 frame.render_widget(
@@ -354,12 +426,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     let bar = if is_cursor {
                         Span::styled(
                             "▎",
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
                         )
                     } else if is_active {
                         Span::styled(
                             "▎",
-                            Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::BLUE)
+                                .add_modifier(Modifier::BOLD),
                         )
                     } else if is_mounted {
                         Span::styled("▪", Style::default().fg(MOUNTED_PIP_FG))
@@ -382,7 +458,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     let (dot_text, dot_style) = if is_restoring && !s.is_open_live() {
                         (
                             format!("{} ", theme::spinner(state.spinner_frame)),
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
                         )
                     } else {
                         left_status_dot(lbl, fin_mins, state.spinner_frame)
@@ -392,17 +470,41 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     let mut right_spans: Vec<Span<'static>> = Vec::new();
                     let mut right_w = 0usize;
 
+                    let is_interrupted =
+                        state.fleet.interrupted_streams.contains_key(id) && lbl != "Working";
+                    if is_interrupted {
+                        right_spans.push(Span::styled(
+                            "↺ ",
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        right_w += 2;
+                    }
+                    if state.fleet.switch_proposals.contains_key(id) {
+                        right_spans.push(Span::styled(
+                            "⇄ ",
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        right_w += 2;
+                    }
                     if state.fleet.pending_shell_requests.contains_key(id) {
                         right_spans.push(Span::styled(
                             "⌘ ",
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
                         ));
                         right_w += 2;
                     }
                     if state.fleet.has_queued_directive(id) {
                         right_spans.push(Span::styled(
                             "✉ ",
-                            Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::BLUE)
+                                .add_modifier(Modifier::BOLD),
                         ));
                         right_w += 2;
                     }
@@ -417,7 +519,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     if is_restoring && !s.is_open_live() && w >= 26 {
                         right_spans.push(Span::styled(
                             "rest ",
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        right_w += 5;
+                    } else if is_interrupted && w >= 26 {
+                        right_spans.push(Span::styled(
+                            "cont ",
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
                         ));
                         right_w += 5;
                     } else if lbl == "Needs you" {
@@ -518,34 +630,38 @@ fn render_hairline(frame: &mut Frame, rect: Rect, width: usize) {
     );
 }
 
-fn left_status_dot(
-    state_label: &str,
-    finished_mins: Option<i64>,
-    spin: usize,
-) -> (String, Style) {
+fn left_status_dot(state_label: &str, finished_mins: Option<i64>, spin: usize) -> (String, Style) {
     if state_label == "Needs you" {
         return (
             "● ".to_string(),
-            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
         );
     }
     if state_label == "Working" {
         return (
             format!("{} ", theme::spinner(spin)),
-            Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::BLUE)
+                .add_modifier(Modifier::BOLD),
         );
     }
     if finished_mins.is_some() {
         return (
             "✓ ".to_string(),
-            Style::default().fg(theme::MINT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::MINT)
+                .add_modifier(Modifier::BOLD),
         );
     }
     match state_label {
         "Parked" => ("◌ ".to_string(), Style::default().fg(DOT_PARKED_FG)),
         "Stopped" => (
             "✕ ".to_string(),
-            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
         ),
         _ => ("· ".to_string(), Style::default().fg(DOT_IDLE_FG)),
     }

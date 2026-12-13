@@ -6,12 +6,13 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::config;
 use crate::modals::{
-    ClosePrompt, DirectiveForm, ModalState, MoveTabForm, NewProjectForm, NewStreamForm,
-    PaletteState, RemoveProjectForm, RenameForm, ResumeChatForm, SettingsForm, SettingsTab,
-    SwitchForm,
+    ClosePrompt, DirectiveForm, DirectiveQueueState, ModalState, MoveTabForm, NewProjectForm,
+    NewStreamForm, PaletteState, RemoveProjectForm, RenameForm, ResumeChatForm, SettingsForm,
+    SettingsTab, SwitchChoice, SwitchForm, SwitchProposalForm,
 };
 use crate::model::{
-    AppState, ClickTarget, HitRegion, format_context_len, format_reset_countdown, short_model_name,
+    AppState, ClickTarget, HitRegion, QueuedDirective, format_context_len, format_elapsed_short,
+    format_reset_countdown, short_model_name,
 };
 use crate::theme;
 
@@ -31,7 +32,13 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
             }
             ModalState::MoveTab(f) => render_move_tab(frame, area, f),
             ModalState::SwitchHarness(f) => render_switch(frame, area, state, f),
+            ModalState::SwitchProposal(f) => {
+                render_switch_proposal(frame, area, f, &mut modal_hits)
+            }
             ModalState::Directive(f) => render_directive(frame, area, state, f),
+            ModalState::DirectiveQueue(f) => {
+                render_directive_queue(frame, area, state, f, &mut modal_hits)
+            }
             ModalState::Usage => render_usage(frame, area, state),
             ModalState::Settings(f) => render_settings(frame, area, state, f, &mut modal_hits),
             ModalState::Palette(p) => render_palette(frame, area, state, p),
@@ -85,7 +92,10 @@ fn field_line(label: &str, value: String, focused: bool, hint: &str) -> Line<'st
         Span::styled(format!(" {value}{cursor} "), val_style),
     ];
     if !hint.is_empty() {
-        spans.push(Span::styled(format!("  {hint}"), Style::default().fg(theme::MUTED)));
+        spans.push(Span::styled(
+            format!("  {hint}"),
+            Style::default().fg(theme::MUTED),
+        ));
     }
     Line::from(spans)
 }
@@ -113,7 +123,11 @@ fn agent_status_hint(state: &AppState, agent: &str, self_stream: Option<&str>) -
             let prefix = if is_gpu { "GPU free" } else { "online" };
             return format!("{prefix} · {}", short_model_name(model));
         }
-        return if is_gpu { "GPU free".into() } else { "online".into() };
+        return if is_gpu {
+            "GPU free".into()
+        } else {
+            "online".into()
+        };
     }
     if is_gpu {
         return "GPU free".into();
@@ -149,7 +163,8 @@ fn park_confirm_line(state: &AppState, holder: &str, verb: &str) -> Line<'static
 fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStreamForm) {
     let rect = centered(area, 80, 17);
     frame.render_widget(Clear, rect);
-    let block = modal_block("New Stream (Tab/↑↓: field · ←→/Space: pick · Enter: start · Esc: cancel)");
+    let block =
+        modal_block("New Stream (Tab/↑↓: field · ←→/Space: pick · Enter: start · Esc: cancel)");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
@@ -181,7 +196,10 @@ fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStr
     let selected_agent = f.selected_agent();
     let is_default_agent = selected_agent == config::default_agent();
     let agent_label = if is_default_agent {
-        format!("{}  ★ default", config::harness_display_label(selected_agent))
+        format!(
+            "{}  ★ default",
+            config::harness_display_label(selected_agent)
+        )
     } else {
         config::harness_display_label(selected_agent)
     };
@@ -198,17 +216,24 @@ fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStr
 
     let mut lines = vec![
         Line::from(""),
-        field_line("Project", proj.to_string(), f.field == 0, "←/→ cycle · Alt+N new project"),
-        field_line("Name", f.name.clone(), f.field == 1, "lowercase, digits, .- _"),
         field_line(
-            "Agent",
-            agent_label,
-            f.field == 2,
-            agent_hint.as_str(),
+            "Project",
+            proj.to_string(),
+            f.field == 0,
+            "←/→ cycle · Alt+N new project",
         ),
         field_line(
+            "Name",
+            f.name.clone(),
+            f.field == 1,
+            "lowercase, digits, .- _",
+        ),
+        field_line("Agent", agent_label, f.field == 2, agent_hint.as_str()),
+        field_line(
             "Worktree",
-            if !config::harness_supports_worktree(selected_agent) {
+            if f.worktree && !config::harness_supports_worktree(selected_agent) {
+                "[x] unsupported · Space to disable".to_string()
+            } else if !config::harness_supports_worktree(selected_agent) {
                 "[ ] project folder (worktree: claude/gemini harnesses only)".to_string()
             } else if f.worktree {
                 "[x] isolated git worktree".to_string()
@@ -222,7 +247,12 @@ fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStr
                 ""
             },
         ),
-        field_line("Brief", f.prompt.clone(), f.field == 4, "(optional first prompt)"),
+        field_line(
+            "Brief",
+            f.prompt.clone(),
+            f.field == 4,
+            "(optional first prompt)",
+        ),
         field_line("Open in", open_label.to_string(), f.field == 5, "←/→ cycle"),
     ];
 
@@ -240,7 +270,9 @@ fn render_new_stream(frame: &mut Frame, area: Rect, state: &AppState, f: &NewStr
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!(" ✕ {err}"),
-            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
         )));
     }
 
@@ -286,7 +318,9 @@ fn render_remove_project(frame: &mut Frame, area: Rect, state: &AppState, f: &Re
                 " ✕ Cannot remove '{name}' while it has {} stream(s): {preview}",
                 blocking.len()
             ),
-            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
             " Remove its streams first (x → d), then remove the project.  [Esc] Close",
@@ -296,7 +330,9 @@ fn render_remove_project(frame: &mut Frame, area: Rect, state: &AppState, f: &Re
         lines.push(Line::from(vec![
             Span::styled(
                 "  [Enter / d] ",
-                Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::CORAL)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("Unregister '{name}' from Desk"),
@@ -312,15 +348,15 @@ fn render_remove_project(frame: &mut Frame, area: Rect, state: &AppState, f: &Re
 fn render_new_project(frame: &mut Frame, area: Rect, state: &AppState, f: &NewProjectForm) {
     let rect = centered(area, 78, 15);
     frame.render_widget(Clear, rect);
-    let block = modal_block("New Project (Tab/↑↓: field · Alt+m: mkdir · Enter: register · Esc: cancel)");
+    let block = if rect.width < 75 {
+        modal_block("New Project · Enter save · Esc back")
+    } else {
+        modal_block("New Project (Tab/↑↓: field · Alt+m: mkdir · Enter: register · Esc: cancel)")
+    };
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let existing = state
-        .fleet
-        .projects
-        .iter()
-        .find(|p| p.name == f.name);
+    let existing = state.fleet.projects.iter().find(|p| p.name == f.name);
     let expanded = f.expanded_dir();
     let dir_hint = if expanded.is_empty() {
         "e.g. ~/my-project (supports ~)"
@@ -334,7 +370,12 @@ fn render_new_project(frame: &mut Frame, area: Rect, state: &AppState, f: &NewPr
 
     let mut lines = vec![
         Line::from(""),
-        field_line("Name", f.name.clone(), f.field == 0, "lowercase, digits, .- _"),
+        field_line(
+            "Name",
+            f.name.clone(),
+            f.field == 0,
+            "lowercase, digits, .- _",
+        ),
         field_line("Folder", f.dir.clone(), f.field == 1, dir_hint),
         field_line(
             "Create dir",
@@ -357,7 +398,10 @@ fn render_new_project(frame: &mut Frame, area: Rect, state: &AppState, f: &NewPr
     if let Some(proj) = existing {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!(" ℹ Project '{}' already points to {} — Enter updates its folder.", proj.name, proj.dir),
+            format!(
+                " ℹ Project '{}' already points to {} — Enter updates its folder.",
+                proj.name, proj.dir
+            ),
             Style::default().fg(theme::AMBER),
         )));
     }
@@ -365,13 +409,20 @@ fn render_new_project(frame: &mut Frame, area: Rect, state: &AppState, f: &NewPr
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!(" ✕ {err}"),
-            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
         )));
     } else if f.confirm_create_dir && !f.dir_exists() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!(" ℹ {} does not exist — press Enter again to create it (mkdir -p), or edit Folder.", expanded),
-            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+            format!(
+                " ℹ {} does not exist — press Enter again to create it (mkdir -p), or edit Folder.",
+                expanded
+            ),
+            Style::default()
+                .fg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
         )));
     } else {
         lines.push(Line::from(""));
@@ -390,7 +441,11 @@ fn usage_bar(pct: Option<i64>, width: usize) -> String {
     };
     let clamped = p.clamp(0, 100) as usize;
     let filled = (clamped * width + 50) / 100;
-    format!("{}{}", "█".repeat(filled), "░".repeat(width.saturating_sub(filled)))
+    format!(
+        "{}{}",
+        "█".repeat(filled),
+        "░".repeat(width.saturating_sub(filled))
+    )
 }
 
 fn pct_color(pct: Option<i64>, pace_word: Option<&str>) -> ratatui::style::Color {
@@ -405,6 +460,18 @@ fn pct_color(pct: Option<i64>, pace_word: Option<&str>) -> ratatui::style::Color
     }
 }
 
+/// Cuts a status to `width` columns at a " · " break when one fits, so it never stops mid-word.
+fn fit_status(text: &str, width: usize) -> String {
+    let mut cut = text;
+    while cut.chars().count() > width {
+        match cut.rsplit_once(" · ") {
+            Some((head, _)) => cut = head,
+            None => return cut.chars().take(width).collect(),
+        }
+    }
+    cut.to_string()
+}
+
 fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
     let rect = centered(area, 106, 26);
     frame.render_widget(Clear, rect);
@@ -414,8 +481,16 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
         .source
         .as_deref()
         .map(|s| format!(" [{s}]"))
-        .unwrap_or_else(|| if state.fleet.desk_connected { " [live]".into() } else { String::new() });
-    let title = format!("Harness Consumption & Limits{src_tag}  (r: live refresh · s: switch · Esc: close)");
+        .unwrap_or_else(|| {
+            if state.fleet.desk_connected {
+                " [live]".into()
+            } else {
+                String::new()
+            }
+        });
+    let title = format!(
+        "Harness Consumption & Limits{src_tag}  (r: live refresh · s: switch · Esc: close)"
+    );
     let block = modal_block(&title);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -423,13 +498,48 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled(format!(" {:<16}", "HARNESS"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" {:<11}", "WINDOW"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" {:>5}", "USED"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {:<12}", "METER"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" {:<12}", "RESETS"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" {:<24}", "PACE / STATUS"), Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
-        Span::styled(" STREAMS", Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" {:<17}", "HARNESS"),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {:<11}", "WINDOW"),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {:>5}", "USED"),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {:<12}", "METER"),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {:<12}", "RESETS"),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {:<24}", "PACE / STATUS"),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " STREAMS",
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
+        ),
     ]));
     lines.push(Line::from(Span::styled(
         " ".to_string() + &"─".repeat(inner.width.saturating_sub(2) as usize),
@@ -480,13 +590,30 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
                 "openrouter" => "(Desk key)".to_string(),
                 _ => "—".to_string(),
             };
+            // Desk's own name for its OpenRouter key is too wide for this column; STREAMS says "(Desk key)".
+            let plan_name: String = if plan.id == "openrouter" {
+                "OpenRouter".into()
+            } else {
+                plan.name.chars().take(17).collect()
+            };
             if plan.windows.is_empty() {
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" {:<16}", plan.name), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!(" {:<17}", plan_name),
+                        Style::default()
+                            .fg(theme::TEXT)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(format!(" {:<11}", "—"), Style::default().fg(theme::MUTED)),
                     Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
-                    Span::styled(format!("  {:<12}", usage_bar(None, 10)), Style::default().fg(theme::MUTED)),
-                    Span::styled(format!(" {:<12}", "no reading"), Style::default().fg(theme::MUTED)),
+                    Span::styled(
+                        format!("  {:<12}", usage_bar(None, 10)),
+                        Style::default().fg(theme::MUTED),
+                    ),
+                    Span::styled(
+                        format!(" {:<12}", "no reading"),
+                        Style::default().fg(theme::MUTED),
+                    ),
                     Span::styled(format!(" {:<24}", "—"), Style::default().fg(theme::MUTED)),
                     Span::styled(format!(" {streams_col}"), Style::default().fg(theme::QUIET)),
                 ]));
@@ -504,14 +631,10 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
                     .map(|u| format!("{u:>4}%"))
                     .unwrap_or_else(|| "    —".into());
                 let resets_txt = format_reset_countdown(w.resets_at.as_deref(), w.reset);
-                let status_txt = w
-                    .detail
-                    .as_deref()
-                    .or(pace_word)
-                    .unwrap_or("—");
-                let status_short: String = status_txt.chars().take(24).collect();
+                let status_txt = w.detail.as_deref().or(pace_word).unwrap_or("—");
+                let status_short = fit_status(status_txt, 24);
                 let name_col = if idx == 0 {
-                    plan.name.clone()
+                    plan_name.clone()
                 } else {
                     String::new()
                 };
@@ -522,16 +645,27 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!(" {:<16}", name_col),
-                        Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                        format!(" {:<17}", name_col),
+                        Style::default()
+                            .fg(theme::TEXT)
+                            .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!(" {:<11}", w.name), Style::default().fg(theme::QUIET)),
+                    Span::styled(
+                        format!(" {:<11}", w.name),
+                        Style::default().fg(theme::QUIET),
+                    ),
                     Span::styled(
                         format!(" {pct_txt}"),
                         Style::default().fg(color).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("  {:<12}", usage_bar(effective_used, 10)), Style::default().fg(color)),
-                    Span::styled(format!(" {:<12}", resets_txt), Style::default().fg(theme::TEXT)),
+                    Span::styled(
+                        format!("  {:<12}", usage_bar(effective_used, 10)),
+                        Style::default().fg(color),
+                    ),
+                    Span::styled(
+                        format!(" {:<12}", resets_txt),
+                        Style::default().fg(theme::TEXT),
+                    ),
                     Span::styled(format!(" {:<24}", status_short), Style::default().fg(color)),
                     Span::styled(format!(" {sc_col}"), Style::default().fg(theme::QUIET)),
                 ]));
@@ -546,8 +680,7 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
         .or(state.fleet.usage.gpu_holder.as_deref());
     let mut gpu_rows = config::gpu_harnesses();
     for h in &state.fleet.usage.harnesses {
-        if h.exclusive_slot.as_deref() == Some("gpu")
-            && !gpu_rows.iter().any(|(id, _)| id == &h.id)
+        if h.exclusive_slot.as_deref() == Some("gpu") && !gpu_rows.iter().any(|(id, _)| id == &h.id)
         {
             gpu_rows.push((h.id.clone(), h.name.clone()));
         }
@@ -591,33 +724,52 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
             };
             let ctx = format_context_len(health.and_then(|h| h.max_context))
                 .unwrap_or_else(|| "—".into());
-            let status = health
-                .and_then(|h| h.model.clone())
-                .unwrap_or_else(|| {
-                    if health.is_some() {
-                        "online".into()
-                    } else if gpu_holder.is_some() {
-                        "1-slot lock".into()
-                    } else {
-                        "Slot available".into()
-                    }
-                });
+            let status = health.and_then(|h| h.model.clone()).unwrap_or_else(|| {
+                if health.is_some() {
+                    "online".into()
+                } else if gpu_holder.is_some() {
+                    "1-slot lock".into()
+                } else {
+                    "Slot available".into()
+                }
+            });
             (bar, color, ctx, status)
         };
         let gpu_bar_short: String = gpu_bar.chars().take(12).collect();
-        let label_short: String = label.chars().take(16).collect();
+        let label_short: String = label.chars().take(17).collect();
         let status_short: String = gpu_status.chars().take(24).collect();
         lines.push(Line::from(vec![
-            Span::styled(format!(" {:<16}", label_short), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" {:<11}", "local GPU"), Style::default().fg(theme::QUIET)),
+            Span::styled(
+                format!(" {:<17}", label_short),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {:<11}", "local GPU"),
+                Style::default().fg(theme::QUIET),
+            ),
             Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
-            Span::styled(format!("  {:<12}", gpu_bar_short), Style::default().fg(gpu_color)),
+            Span::styled(
+                format!("  {:<12}", gpu_bar_short),
+                Style::default().fg(gpu_color),
+            ),
             Span::styled(
                 format!(" {:<12}", gpu_resets),
-                Style::default().fg(if gpu_resets == "—" { theme::MUTED } else { theme::TEXT }),
+                Style::default().fg(if gpu_resets == "—" {
+                    theme::MUTED
+                } else {
+                    theme::TEXT
+                }),
             ),
-            Span::styled(format!(" {:<24}", status_short), Style::default().fg(gpu_color)),
-            Span::styled(format!(" {}", stream_summary(agent_id)), Style::default().fg(theme::QUIET)),
+            Span::styled(
+                format!(" {:<24}", status_short),
+                Style::default().fg(gpu_color),
+            ),
+            Span::styled(
+                format!(" {}", stream_summary(agent_id)),
+                Style::default().fg(theme::QUIET),
+            ),
         ]));
     }
     for h in &state.fleet.usage.harnesses {
@@ -658,29 +810,58 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
                 "no plan meter".to_string(),
             ),
         };
-        let label_short: String = h.name.chars().take(16).collect();
+        let label_short: String = h.name.chars().take(17).collect();
         let status_short: String = status.chars().take(24).collect();
         lines.push(Line::from(vec![
-            Span::styled(format!(" {:<16}", label_short), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" {:<11}", window), Style::default().fg(theme::QUIET)),
+            Span::styled(
+                format!(" {:<17}", label_short),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {:<11}", window),
+                Style::default().fg(theme::QUIET),
+            ),
             Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
             Span::styled(format!("  {:<12}", meter), Style::default().fg(color)),
             Span::styled(
                 format!(" {:<12}", resets),
-                Style::default().fg(if resets == "—" { theme::MUTED } else { theme::TEXT }),
+                Style::default().fg(if resets == "—" {
+                    theme::MUTED
+                } else {
+                    theme::TEXT
+                }),
             ),
             Span::styled(format!(" {:<24}", status_short), Style::default().fg(color)),
-            Span::styled(format!(" {}", stream_summary(&h.id)), Style::default().fg(theme::QUIET)),
+            Span::styled(
+                format!(" {}", stream_summary(&h.id)),
+                Style::default().fg(theme::QUIET),
+            ),
         ]));
     }
     lines.push(Line::from(vec![
-        Span::styled(format!(" {:<16}", "OpenCode"), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" {:<17}", "OpenCode"),
+            Style::default()
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!(" {:<11}", "—"), Style::default().fg(theme::MUTED)),
         Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
-        Span::styled(format!("  {:<12}", usage_bar(None, 10)), Style::default().fg(theme::MUTED)),
+        Span::styled(
+            format!("  {:<12}", usage_bar(None, 10)),
+            Style::default().fg(theme::MUTED),
+        ),
         Span::styled(format!(" {:<12}", "—"), Style::default().fg(theme::MUTED)),
-        Span::styled(format!(" {:<24}", "no plan meter"), Style::default().fg(theme::MUTED)),
-        Span::styled(format!(" {}", stream_summary("opencode")), Style::default().fg(theme::QUIET)),
+        Span::styled(
+            format!(" {:<24}", "no plan meter"),
+            Style::default().fg(theme::MUTED),
+        ),
+        Span::styled(
+            format!(" {}", stream_summary("opencode")),
+            Style::default().fg(theme::QUIET),
+        ),
     ]));
 
     if !state.fleet.usage.alerts.is_empty() {
@@ -688,7 +869,9 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
         for alert in &state.fleet.usage.alerts {
             lines.push(Line::from(Span::styled(
                 format!(" ⚠ {}", alert.text),
-                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
             )));
         }
     }
@@ -717,23 +900,173 @@ fn render_rename(frame: &mut Frame, area: Rect, f: &RenameForm) {
         ]),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" New name: ", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{}/", f.project), Style::default().fg(theme::project_color(&f.project))),
+            Span::styled(
+                " New name: ",
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}/", f.project),
+                Style::default().fg(theme::project_color(&f.project)),
+            ),
             Span::styled(
                 format!("{}█", f.new_name),
-                Style::default().fg(theme::TEXT).bg(theme::RAISED).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .bg(theme::RAISED)
+                    .add_modifier(Modifier::BOLD),
             ),
         ]),
     ];
     if let Some(err) = &f.error {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(format!(" ✕ {err}"), Style::default().fg(theme::CORAL))));
+        lines.push(Line::from(Span::styled(
+            format!(" ✕ {err}"),
+            Style::default().fg(theme::CORAL),
+        )));
     } else {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             " Enter: rename live · Esc: cancel",
             Style::default().fg(theme::MUTED),
         )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Greedy word wrap by character count; a word longer than `width` gets a line of its own.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn switch_choice_label(f: &SwitchProposalForm, idx: usize, choice: &SwitchChoice) -> String {
+    let p = &f.proposal;
+    let to = config::harness_display_label(&p.to);
+    match choice {
+        SwitchChoice::Approve(Some(model)) => {
+            let verb = if p.from == p.to {
+                "Reload on"
+            } else {
+                "Switch to"
+            };
+            let mut name = model.clone();
+            if let Some(first) = name.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            let hint = if idx == 0 { "  (recommended)" } else { "" };
+            format!("{verb} {to} · {name}{hint}")
+        }
+        SwitchChoice::Approve(None) => format!("Switch to {to}"),
+        SwitchChoice::Dismiss => format!(
+            "Stay on {} (don't ask for 6 hours)",
+            config::harness_display_label(&p.from)
+        ),
+    }
+}
+
+fn render_switch_proposal(
+    frame: &mut Frame,
+    area: Rect,
+    f: &SwitchProposalForm,
+    hits: &mut Vec<HitRegion>,
+) {
+    let p = &f.proposal;
+    let choices = f.choices();
+    let max_w: u16 = 70;
+    let text_w = usize::from(max_w.min(area.width.saturating_sub(4)).saturating_sub(6)).max(16);
+    let amber = Style::default()
+        .fg(theme::AMBER)
+        .add_modifier(Modifier::BOLD);
+
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  ⚠ ", amber),
+            Span::styled(
+                format!("{} ran out.", config::harness_display_label(&p.from)),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    for row in wrap_words(&p.why, text_w).into_iter().take(4) {
+        lines.push(Line::from(Span::styled(
+            format!("    {row}"),
+            Style::default().fg(theme::QUIET),
+        )));
+    }
+    if p.fable_exhausted {
+        lines.push(Line::from(Span::styled(
+            "    Fable is used up too, so pick a Claude model.",
+            Style::default().fg(theme::AMBER),
+        )));
+    }
+    lines.push(Line::from(""));
+    let first_choice = lines.len();
+    for (idx, choice) in choices.iter().enumerate() {
+        let selected = idx == f.selected;
+        let (marker, label_style) = if selected {
+            (
+                "›",
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (" ", Style::default().fg(theme::QUIET))
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {marker} {} ", idx + 1),
+                if selected {
+                    amber
+                } else {
+                    Style::default().fg(theme::MUTED)
+                },
+            ),
+            Span::styled(switch_choice_label(f, idx, choice), label_style),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Enter choose · ↑↓ move · d stay · Esc later",
+        Style::default().fg(theme::MUTED),
+    )));
+
+    let rect = centered(area, max_w, lines.len() as u16 + 2);
+    frame.render_widget(Clear, rect);
+    let title = format!("Plan limit — {}", p.stream_id);
+    let block = modal_block(&title);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    hits.push(HitRegion {
+        rect,
+        target: ClickTarget::SwitchModal,
+    });
+    for idx in 0..choices.len() {
+        let y = inner.y + (first_choice + idx) as u16;
+        if y < inner.y + inner.height {
+            hits.push(HitRegion {
+                rect: Rect::new(inner.x, y, inner.width, 1),
+                target: ClickTarget::SwitchChoice(idx),
+            });
+        }
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -750,10 +1083,17 @@ fn render_confirm_reload(frame: &mut Frame, area: Rect, stream_id: &str, agent: 
     let lines = vec![
         Line::from(""),
         Line::from(vec![
-            Span::styled("  ⚠ ", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "  ⚠ ",
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("{label} is currently working in {stream_id}."),
-                Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(Span::styled(
@@ -762,9 +1102,19 @@ fn render_confirm_reload(frame: &mut Frame, area: Rect, stream_id: &str, agent: 
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("  Enter / y ", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "  Enter / y ",
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled("Force reload    ", Style::default().fg(theme::TEXT)),
-            Span::styled("Esc / n ", Style::default().fg(theme::MUTED).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Esc / n ",
+                Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled("Cancel", Style::default().fg(theme::QUIET)),
         ]),
     ];
@@ -784,16 +1134,24 @@ fn render_close(frame: &mut Frame, area: Rect, c: &ClosePrompt) {
             Span::styled(" Target: ", Style::default().fg(theme::QUIET)),
             Span::styled(
                 c.stream_id.clone(),
-                Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("  [{}]", c.state_label), Style::default().fg(theme::QUIET)),
+            Span::styled(
+                format!("  [{}]", c.state_label),
+                Style::default().fg(theme::QUIET),
+            ),
         ]),
     ];
 
     if c.is_busy {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!(" ⚠ Agent is currently {}! Closing stops its active turn.", c.state_label),
+            format!(
+                " ⚠ Agent is currently {}! Closing stops its active turn.",
+                c.state_label
+            ),
             Style::default()
                 .fg(theme::GROUND)
                 .bg(theme::CORAL)
@@ -805,12 +1163,28 @@ fn render_close(frame: &mut Frame, area: Rect, c: &ClosePrompt) {
     if c.in_desk {
         if c.is_live {
             lines.push(Line::from(vec![
-                Span::styled("  [p] ", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
-                Span::styled("Park — stop agent, keep in Desk to restore later", Style::default().fg(theme::TEXT)),
+                Span::styled(
+                    "  [p] ",
+                    Style::default()
+                        .fg(theme::AMBER)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Park — stop agent, keep in Desk to restore later",
+                    Style::default().fg(theme::TEXT),
+                ),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("  [d] ", Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD)),
-                Span::styled("Remove from Desk — stop & forget (conversation + files stay)", Style::default().fg(theme::TEXT)),
+                Span::styled(
+                    "  [d] ",
+                    Style::default()
+                        .fg(theme::CORAL)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Remove from Desk — stop & forget (conversation + files stay)",
+                    Style::default().fg(theme::TEXT),
+                ),
             ]));
         } else {
             let restore_desc = match &c.gpu_conflict {
@@ -821,31 +1195,62 @@ fn render_close(frame: &mut Frame, area: Rect, c: &ClosePrompt) {
                 Span::styled(
                     "  [r] ",
                     Style::default()
-                        .fg(if c.gpu_conflict.is_some() { theme::AMBER } else { theme::MINT })
+                        .fg(if c.gpu_conflict.is_some() {
+                            theme::AMBER
+                        } else {
+                            theme::MINT
+                        })
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(restore_desc, Style::default().fg(theme::TEXT)),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("  [d] ", Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD)),
-                Span::styled("Remove from Desk — forget parked stream (files stay)", Style::default().fg(theme::TEXT)),
+                Span::styled(
+                    "  [d] ",
+                    Style::default()
+                        .fg(theme::CORAL)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Remove from Desk — forget parked stream (files stay)",
+                    Style::default().fg(theme::TEXT),
+                ),
             ]));
         }
     } else {
         lines.push(Line::from(vec![
-            Span::styled("  [m] ", Style::default().fg(theme::MINT).add_modifier(Modifier::BOLD)),
-            Span::styled("Move into Desk — adopt into a managed Desk stream", Style::default().fg(theme::TEXT)),
+            Span::styled(
+                "  [m] ",
+                Style::default()
+                    .fg(theme::MINT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Move into Desk — adopt into a managed Desk stream",
+                Style::default().fg(theme::TEXT),
+            ),
         ]));
         lines.push(Line::from(vec![
-            Span::styled("  [e] ", Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD)),
             Span::styled(
-                format!("End outside session ({}) — conversation stays on disk", c.heading),
+                "  [e] ",
+                Style::default()
+                    .fg(theme::CORAL)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "End outside session ({}) — conversation stays on disk",
+                    c.heading
+                ),
                 Style::default().fg(theme::TEXT),
             ),
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("  [Esc] Cancel", Style::default().fg(theme::MUTED))));
+    lines.push(Line::from(Span::styled(
+        "  [Esc] Cancel",
+        Style::default().fg(theme::MUTED),
+    )));
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
@@ -865,15 +1270,31 @@ fn render_move_tab(frame: &mut Frame, area: Rect, f: &MoveTabForm) {
             Style::default().fg(theme::QUIET),
         )),
         Line::from(""),
-        field_line("Project", f.selected_project().to_string(), f.field == 0, "←/→ cycle"),
-        field_line("Name", f.name.clone(), f.field == 1, "(blank: derive from title)"),
+        field_line(
+            "Project",
+            f.selected_project().to_string(),
+            f.field == 0,
+            "←/→ cycle",
+        ),
+        field_line(
+            "Name",
+            f.name.clone(),
+            f.field == 1,
+            "(blank: derive from title)",
+        ),
     ];
     if let Some(holder) = &f.park_holder_confirm {
-        let extra = if f.is_busy { " & force move (--now)" } else { " & move" };
+        let extra = if f.is_busy {
+            " & force move (--now)"
+        } else {
+            " & move"
+        };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!(" ⚠ Local GPU held by {holder}. Press Enter again to park {holder}{extra}."),
-            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
         )));
     } else if f.confirm_force {
         lines.push(Line::from(""));
@@ -906,7 +1327,9 @@ fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm
                 f.stream_id,
                 config::harness_display_label(&f.from_agent)
             ),
-            Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         field_line(
@@ -915,16 +1338,31 @@ fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm
             f.field == 0,
             &target_hint,
         ),
-        field_line("Note", f.note.clone(), f.field == 1, "(optional note in handoff)"),
+        field_line(
+            "Note",
+            f.note.clone(),
+            f.field == 1,
+            "(optional note in handoff)",
+        ),
         field_line(
             "Interrupt",
-            if f.now { "[x] interrupt if mid-turn (--now)" } else { "[ ] wait for idle" }.into(),
+            if f.now {
+                "[x] interrupt if mid-turn (--now)"
+            } else {
+                "[ ] wait for idle"
+            }
+            .into(),
             f.field == 2,
             "Space",
         ),
         field_line(
             "Mode",
-            if f.wait_only { "[x] read handoff only then park (--wait)" } else { "[ ] carry on with work (--carry-on)" }.into(),
+            if f.wait_only {
+                "[x] read handoff only then park (--wait)"
+            } else {
+                "[ ] carry on with work (--carry-on)"
+            }
+            .into(),
             f.field == 3,
             "Space",
         ),
@@ -936,7 +1374,9 @@ fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!(" ✕ {err}"),
-            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
         )));
     } else {
         lines.push(Line::from(""));
@@ -983,7 +1423,12 @@ fn render_directive(frame: &mut Frame, area: Rect, state: &AppState, f: &Directi
         Line::from(""),
         field_line(
             "Delivery",
-            if f.immediate { "Interrupt now" } else { "At next pause (Stop hook)" }.into(),
+            if f.immediate {
+                "Interrupt now"
+            } else {
+                "At next pause (Stop hook)"
+            }
+            .into(),
             f.field == 1,
             "Space toggle",
         ),
@@ -995,6 +1440,424 @@ fn render_directive(frame: &mut Frame, area: Rect, state: &AppState, f: &Directi
         )),
     ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn clean_directive_body(q: &QueuedDirective) -> String {
+    let mut lines = q.text.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("(From ") || t.starts_with("(Reply from ") {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let body: Vec<&str> = lines.collect();
+    if body.is_empty() {
+        q.summary.trim().to_string()
+    } else {
+        body.join("\n").trim().to_string()
+    }
+}
+
+fn render_directive_queue(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    f: &DirectiveQueueState,
+    hits: &mut Vec<HitRegion>,
+) {
+    let queued = &state.fleet.queued_directives;
+    let is_narrow = area.width < 64;
+    let rect = if is_narrow {
+        let w = area.width.saturating_sub(2).max(28).min(area.width);
+        let h = area.height.saturating_sub(2).clamp(10, 24).min(area.height);
+        let x = area.x + area.width.saturating_sub(w) / 2;
+        let y = area.y + area.height.saturating_sub(h) / 2;
+        Rect::new(x, y, w, h)
+    } else {
+        centered(area, 78, 24)
+    };
+
+    frame.render_widget(Clear, rect);
+    hits.push(HitRegion {
+        rect,
+        target: ClickTarget::QueueModal,
+    });
+
+    let title = if queued.is_empty() {
+        " Directives Queue ".to_string()
+    } else {
+        format!(" Directives Queue · {} pending ", queued.len())
+    };
+    let close_lbl = " [×] ";
+    let close_w = close_lbl.chars().count() as u16;
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
+            Line::from(Span::styled(
+                close_lbl,
+                Style::default()
+                    .fg(theme::QUIET)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BLUE))
+        .style(Style::default().bg(theme::CARD));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if rect.width >= close_w + 2 {
+        hits.push(HitRegion {
+            rect: Rect::new(
+                rect.x
+                    .saturating_add(rect.width)
+                    .saturating_sub(close_w + 1),
+                rect.y,
+                close_w,
+                1,
+            ),
+            target: ClickTarget::QueueClose,
+        });
+    }
+
+    if inner.width < 12 || inner.height < 4 {
+        return;
+    }
+
+    let w = inner.width as usize;
+    let bar_y = inner.y.saturating_add(inner.height.saturating_sub(1));
+
+    if queued.is_empty() {
+        let mut lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                " No directives queued.",
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                " Pending directives wait here until their target stream pauses, then deliver in order.",
+                Style::default().fg(theme::QUIET),
+            )),
+        ];
+        if state.fleet.directives_open > 0 {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " ({} already-delivered directive{} open in Desk history)",
+                    state.fleet.directives_open,
+                    if state.fleet.directives_open == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ),
+                Style::default().fg(theme::MUTED),
+            )));
+        }
+        let body_area = Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body_area);
+
+        let new_btn = " + Send directive ";
+        let close_btn = " Close ";
+        let new_w = new_btn.chars().count() as u16;
+        let close_btn_w = close_btn.chars().count() as u16;
+        let pad = inner.width.saturating_sub(2 + new_w + close_btn_w);
+        let bar_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                new_btn,
+                Style::default()
+                    .fg(theme::GROUND)
+                    .bg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" ".repeat(pad as usize)),
+            Span::styled(
+                close_btn,
+                Style::default().fg(theme::TEXT).bg(theme::RAISED),
+            ),
+            Span::raw(" "),
+        ]);
+        frame.render_widget(
+            Paragraph::new(bar_line),
+            Rect::new(inner.x, bar_y, inner.width, 1),
+        );
+        hits.push(HitRegion {
+            rect: Rect::new(inner.x + 1, bar_y, new_w, 1),
+            target: ClickTarget::QueueNew,
+        });
+        hits.push(HitRegion {
+            rect: Rect::new(inner.x + 1 + new_w + pad, bar_y, close_btn_w, 1),
+            target: ClickTarget::QueueClose,
+        });
+        return;
+    }
+
+    let selected = f.clamped_selected(queued.len());
+    let max_list_rows = ((inner.height.saturating_sub(4)) / 2).clamp(1, 6) as usize;
+    let list_rows = queued.len().min(max_list_rows);
+    let list_scroll = if selected >= list_rows {
+        selected + 1 - list_rows
+    } else {
+        0
+    };
+
+    // 1) Scrollable FIFO queue rows
+    for (row_offset, (idx, q)) in queued
+        .iter()
+        .enumerate()
+        .skip(list_scroll)
+        .take(list_rows)
+        .enumerate()
+    {
+        let is_sel = idx == selected;
+        let row_y = inner.y.saturating_add(row_offset as u16);
+        let bg = if is_sel { theme::WARM_BG } else { theme::CARD };
+        let marker = if is_sel { "▸ " } else { "  " };
+        let pos = format!("#{} ", idx + 1);
+        let age = format_elapsed_short(q.inserted_at.as_deref());
+        let mut right_meta = String::new();
+        if q.read_only {
+            right_meta.push_str("ask ");
+        }
+        if let Some(hop) = q.hop {
+            right_meta.push_str(&format!("h{hop} "));
+        }
+        if !age.is_empty() {
+            right_meta.push_str(&age);
+            right_meta.push(' ');
+        }
+        let right_w = right_meta.chars().count();
+
+        let from_suffix = if w >= 54 {
+            q.from
+                .as_deref()
+                .map(|src| format!(" ← {src}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let prefix_w = marker.chars().count() + pos.chars().count();
+        let avail_mid = w.saturating_sub(prefix_w + right_w + 1);
+        let target_and_from = fit_head(&format!("{}{}", q.stream_id, from_suffix), avail_mid);
+        let mid_w = target_and_from.chars().count();
+        let pad = w.saturating_sub(prefix_w + mid_w + right_w);
+
+        let row_line = Line::from(vec![
+            Span::styled(
+                marker,
+                Style::default()
+                    .fg(if is_sel { theme::AMBER } else { theme::MUTED })
+                    .bg(bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(pos, Style::default().fg(theme::MUTED).bg(bg)),
+            Span::styled(
+                target_and_from,
+                Style::default()
+                    .fg(if is_sel { theme::TEXT } else { theme::QUIET })
+                    .bg(bg)
+                    .add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+            Span::styled(
+                right_meta,
+                Style::default()
+                    .fg(if q.read_only {
+                        theme::MINT
+                    } else {
+                        theme::MUTED
+                    })
+                    .bg(bg),
+            ),
+        ]);
+        let row_rect = Rect::new(inner.x, row_y, inner.width, 1);
+        frame.render_widget(Paragraph::new(row_line), row_rect);
+        hits.push(HitRegion {
+            rect: row_rect,
+            target: ClickTarget::QueueRow(idx),
+        });
+    }
+
+    // 2) Divider rule between queue list and detail preview
+    let div_y = inner.y.saturating_add(list_rows as u16);
+    if div_y < bar_y {
+        let div_label = if queued.len() > 1 {
+            format!(" {}/{} · ↑↓ select ", selected + 1, queued.len())
+        } else {
+            " preview ".to_string()
+        };
+        let dl_w = div_label.chars().count();
+        let left_rule = "─".repeat(w.saturating_sub(dl_w + 2).max(2));
+        let div_line = Line::from(vec![
+            Span::styled(left_rule, Style::default().fg(theme::LINE)),
+            Span::styled(div_label, Style::default().fg(theme::MUTED)),
+            Span::styled("──", Style::default().fg(theme::LINE)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(div_line),
+            Rect::new(inner.x, div_y, inner.width, 1),
+        );
+    }
+
+    // 3) Selected directive preview (scrollable)
+    let sel_q = &queued[selected];
+    let preview_y = div_y.saturating_add(1);
+    let preview_h = bar_y.saturating_sub(preview_y);
+    if preview_h > 0 {
+        let preview_area = Rect::new(inner.x, preview_y, inner.width, preview_h);
+        hits.push(HitRegion {
+            rect: preview_area,
+            target: ClickTarget::QueuePreview,
+        });
+
+        let proj = sel_q
+            .stream_id
+            .split('/')
+            .next()
+            .unwrap_or(&sel_q.stream_id);
+        let mut meta_spans = vec![
+            Span::styled(" To ", Style::default().fg(theme::MUTED)),
+            Span::styled(
+                sel_q.stream_id.clone(),
+                Style::default()
+                    .fg(theme::project_color(proj))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · From ", Style::default().fg(theme::MUTED)),
+            Span::styled(
+                sel_q.from.clone().unwrap_or_else(|| "You".to_string()),
+                Style::default().fg(theme::AMBER),
+            ),
+        ];
+        if sel_q.read_only {
+            meta_spans.push(Span::styled(" · ask", Style::default().fg(theme::MINT)));
+        }
+        if let Some(hop) = sel_q.hop {
+            meta_spans.push(Span::styled(
+                format!(" · hop {hop}/2"),
+                Style::default().fg(theme::MUTED),
+            ));
+        }
+        let age = format_elapsed_short(sel_q.inserted_at.as_deref());
+        if !age.is_empty() {
+            meta_spans.push(Span::styled(
+                format!(" · {age}"),
+                Style::default().fg(theme::MUTED),
+            ));
+        }
+
+        let body = clean_directive_body(sel_q);
+        let summary = sel_q.summary.trim();
+        let mut detail_lines: Vec<Line<'static>> = vec![Line::from(meta_spans)];
+        if !summary.is_empty() && !body.starts_with(summary) {
+            detail_lines.push(Line::from(Span::styled(
+                format!(" {summary}"),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        for bl in body.lines() {
+            detail_lines.push(Line::from(Span::styled(
+                format!(" {bl}"),
+                Style::default().fg(theme::QUIET),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(detail_lines)
+                .wrap(Wrap { trim: false })
+                .scroll((f.detail_scroll, 0)),
+            preview_area,
+        );
+    }
+
+    // 4) Bottom touch-friendly action bar: [Open stream]  [Cancel]         [+ New]
+    let open_lbl = if w >= 42 { " Open stream " } else { " Open " };
+    let cancelling = f.cancelling_id.as_deref() == Some(sel_q.id.as_str());
+    let cancel_lbl = if cancelling {
+        " Cancelling… "
+    } else {
+        " Cancel "
+    };
+    let new_lbl = " + New ";
+
+    let open_w = open_lbl.chars().count() as u16;
+    let cancel_w = cancel_lbl.chars().count() as u16;
+    let new_w = new_lbl.chars().count() as u16;
+    let used = 1 + open_w + 2 + cancel_w + new_w + 1;
+    let pad = inner.width.saturating_sub(used);
+
+    let bar_line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            open_lbl,
+            Style::default()
+                .fg(theme::AMBER_INK)
+                .bg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            cancel_lbl,
+            Style::default()
+                .fg(theme::GROUND)
+                .bg(if cancelling {
+                    theme::MUTED
+                } else {
+                    theme::CORAL
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(pad as usize)),
+        Span::styled(new_lbl, Style::default().fg(theme::TEXT).bg(theme::RAISED)),
+        Span::raw(" "),
+    ]);
+    frame.render_widget(
+        Paragraph::new(bar_line),
+        Rect::new(inner.x, bar_y, inner.width, 1),
+    );
+
+    let open_x = inner.x + 1;
+    let cancel_x = open_x + open_w + 2;
+    let new_x = cancel_x + cancel_w + pad;
+    hits.push(HitRegion {
+        rect: Rect::new(open_x, bar_y, open_w, 1),
+        target: ClickTarget::QueueOpen,
+    });
+    hits.push(HitRegion {
+        rect: Rect::new(cancel_x, bar_y, cancel_w, 1),
+        target: ClickTarget::QueueCancel,
+    });
+    hits.push(HitRegion {
+        rect: Rect::new(new_x, bar_y, new_w, 1),
+        target: ClickTarget::QueueNew,
+    });
 }
 
 fn render_palette(frame: &mut Frame, area: Rect, state: &AppState, p: &PaletteState) {
@@ -1015,11 +1878,19 @@ fn render_palette(frame: &mut Frame, area: Rect, state: &AppState, p: &PaletteSt
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(" > ", Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " > ",
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(p.query.clone(), Style::default().fg(theme::TEXT)),
             Span::styled("█", Style::default().fg(theme::AMBER)),
         ]),
-        Line::from(Span::styled("─".repeat(inner.width as usize), Style::default().fg(theme::LINE))),
+        Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(theme::LINE),
+        )),
     ];
 
     let w = inner.width as usize;
@@ -1032,7 +1903,14 @@ fn render_palette(frame: &mut Frame, area: Rect, state: &AppState, p: &PaletteSt
         let pad = w.saturating_sub(left.chars().count() + right.chars().count());
         lines.push(
             Line::from(vec![
-                Span::styled(left, Style::default().fg(fg).add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() })),
+                Span::styled(
+                    left,
+                    Style::default().fg(fg).add_modifier(if sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
                 Span::raw(" ".repeat(pad)),
                 Span::styled(right, Style::default().fg(theme::QUIET)),
             ])
@@ -1040,7 +1918,10 @@ fn render_palette(frame: &mut Frame, area: Rect, state: &AppState, p: &PaletteSt
         );
     }
     if items.is_empty() {
-        lines.push(Line::from(Span::styled("  No matching streams or commands.", Style::default().fg(theme::MUTED))));
+        lines.push(Line::from(Span::styled(
+            "  No matching streams or commands.",
+            Style::default().fg(theme::MUTED),
+        )));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1101,8 +1982,16 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
         Span::styled(
             " Project: ",
             Style::default()
-                .fg(if f.field == 0 { theme::AMBER } else { theme::QUIET })
-                .add_modifier(if f.field == 0 { Modifier::BOLD } else { Modifier::empty() }),
+                .fg(if f.field == 0 {
+                    theme::AMBER
+                } else {
+                    theme::QUIET
+                })
+                .add_modifier(if f.field == 0 {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         ),
         Span::styled(
             format!(" {proj_filter} "),
@@ -1111,15 +2000,20 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
                 .bg(theme::RAISED)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" {proj_hint}   "), Style::default().fg(theme::MUTED)),
+        Span::styled(
+            format!(" {proj_hint}   "),
+            Style::default().fg(theme::MUTED),
+        ),
         Span::styled("Filter: ", Style::default().fg(theme::QUIET)),
         Span::styled(
             format!("{}{cursor_q}", f.query),
-            Style::default().fg(theme::TEXT).add_modifier(if f.field == 0 {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            }),
+            Style::default()
+                .fg(theme::TEXT)
+                .add_modifier(if f.field == 0 {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         ),
         Span::styled(
             format!("  ({}/{total_all})", items.len()),
@@ -1154,11 +2048,16 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
             let live_tag = if chat.live { " ●live" } else { "" };
             let right = format!("{live_tag} {:>4} ", age_str);
             let prefix_w = 3 + badge_w + proj_w + 1;
-            let title_w = w.saturating_sub(prefix_w + right.chars().count() + 1).max(12);
+            let title_w = w
+                .saturating_sub(prefix_w + right.chars().count() + 1)
+                .max(12);
             let title_trim: String = if chat.title.chars().count() > title_w {
                 format!(
                     "{}…",
-                    chat.title.chars().take(title_w.saturating_sub(1)).collect::<String>()
+                    chat.title
+                        .chars()
+                        .take(title_w.saturating_sub(1))
+                        .collect::<String>()
                 )
             } else {
                 chat.title.clone()
@@ -1166,7 +2065,10 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
             let proj_trim: String = if chat.project.chars().count() > proj_w {
                 format!(
                     "{}…",
-                    chat.project.chars().take(proj_w.saturating_sub(1)).collect::<String>()
+                    chat.project
+                        .chars()
+                        .take(proj_w.saturating_sub(1))
+                        .collect::<String>()
                 )
             } else {
                 chat.project.clone()
@@ -1189,22 +2091,23 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
                         if sel { " ▸ " } else { "   " },
                         Style::default().fg(if sel { theme::AMBER } else { theme::MUTED }),
                     ),
+                    Span::styled(badge_txt, Style::default().fg(agent_col)),
                     Span::styled(
-                        badge_txt,
-                        Style::default().fg(agent_col),
+                        format!("{:<width$} ", proj_trim, width = proj_w),
+                        Style::default().fg(pcol),
                     ),
-                    Span::styled(format!("{:<width$} ", proj_trim, width = proj_w), Style::default().fg(pcol)),
                     Span::styled(
                         title_trim,
                         Style::default()
                             .fg(if sel { theme::TEXT } else { theme::QUIET })
-                            .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
+                            .add_modifier(if sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                     ),
                     Span::raw(" ".repeat(pad)),
-                    Span::styled(
-                        live_tag.to_string(),
-                        Style::default().fg(theme::MINT),
-                    ),
+                    Span::styled(live_tag.to_string(), Style::default().fg(theme::MINT)),
                     Span::styled(
                         format!(" {:>4} ", age_str),
                         Style::default().fg(theme::MUTED),
@@ -1270,7 +2173,12 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
             status
         }
     };
-    lines.push(field_line("Harness", agent.into(), f.field == 2, &agent_hint));
+    lines.push(field_line(
+        "Harness",
+        agent.into(),
+        f.field == 2,
+        &agent_hint,
+    ));
 
     if let Some(err) = &f.error {
         lines.push(Line::from(Span::styled(
@@ -1279,8 +2187,12 @@ fn render_resume_chat(frame: &mut Frame, area: Rect, state: &AppState, f: &Resum
         )));
     } else if let Some(holder) = &f.park_holder_confirm {
         lines.push(Line::from(Span::styled(
-            format!(" ⚠ Local GPU held by {holder}. Press Enter again to park it & resume, or Esc."),
-            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+            format!(
+                " ⚠ Local GPU held by {holder}. Press Enter again to park it & resume, or Esc."
+            ),
+            Style::default()
+                .fg(theme::AMBER)
+                .add_modifier(Modifier::BOLD),
         )));
     } else {
         lines.push(Line::from(Span::styled(
@@ -1352,13 +2264,22 @@ fn render_settings(
         Rect::new(x, y, w, h)
     } else if area.width < 104 {
         let w = area.width.saturating_sub(4).clamp(24, 96).min(area.width);
-        let h = 21u16.min(area.height.saturating_sub(2)).max(10).min(area.height);
+        let h = 21u16
+            .min(area.height.saturating_sub(2))
+            .max(10)
+            .min(area.height);
         let x = area.x + area.width.saturating_sub(w) / 2;
         let y = area.y + area.height.saturating_sub(h) / 2;
         Rect::new(x, y, w, h)
     } else {
-        let w = 96u16.min(area.width.saturating_sub(4)).max(24).min(area.width);
-        let h = 21u16.min(area.height.saturating_sub(2)).max(10).min(area.height);
+        let w = 96u16
+            .min(area.width.saturating_sub(4))
+            .max(24)
+            .min(area.width);
+        let h = 21u16
+            .min(area.height.saturating_sub(2))
+            .max(10)
+            .min(area.height);
         let x = area.x + area.width.saturating_sub(w) / 2;
         let y = area.y + area.height.saturating_sub(h) / 2;
         Rect::new(x, y, w, h)
@@ -1465,7 +2386,11 @@ fn render_settings(
                 SettingRow {
                     label: "Owner name".into(),
                     value: owner.into(),
-                    value_color: if f.cfg.owner.is_some() { theme::TEXT } else { theme::MUTED },
+                    value_color: if f.cfg.owner.is_some() {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    },
                     hint: "Enter to edit · used in handoff notes".into(),
                     swatch: None,
                 },
@@ -1473,34 +2398,65 @@ fn render_settings(
                     label: "Default harness".into(),
                     value: def_agent,
                     value_color: theme::MINT,
-                    hint: format!("←/→ ({} available) · Alt+n & `desk new`", f.harness_names.len()),
+                    hint: format!(
+                        "←/→ ({} available) · Alt+n & `desk new`",
+                        f.harness_names.len()
+                    ),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Default worktree".into(),
-                    value: if f.cfg.default_worktree { "On".into() } else { "Off".into() },
-                    value_color: if f.cfg.default_worktree { theme::MINT } else { theme::QUIET },
+                    value: if f.cfg.default_worktree {
+                        "On".into()
+                    } else {
+                        "Off".into()
+                    },
+                    value_color: if f.cfg.default_worktree {
+                        theme::MINT
+                    } else {
+                        theme::QUIET
+                    },
                     hint: "Space/←→ · Claude-like streams in Alt+n".into(),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Notification chime".into(),
-                    value: if f.cfg.sound.enabled { "On".into() } else { "Muted".into() },
-                    value_color: if f.cfg.sound.enabled { theme::MINT } else { theme::CORAL },
+                    value: if f.cfg.sound.enabled {
+                        "On".into()
+                    } else {
+                        "Muted".into()
+                    },
+                    value_color: if f.cfg.sound.enabled {
+                        theme::MINT
+                    } else {
+                        theme::CORAL
+                    },
                     hint: "Space/←→ · sonar chime on done/waiting".into(),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Chime volume".into(),
                     value: vol_bar,
-                    value_color: if f.cfg.sound.enabled { theme::AMBER } else { theme::MUTED },
+                    value_color: if f.cfg.sound.enabled {
+                        theme::AMBER
+                    } else {
+                        theme::MUTED
+                    },
                     hint: "←/→ 10% · [t] test Done · [T] test Wait".into(),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Background only".into(),
-                    value: if f.cfg.sound.background_only { "On".into() } else { "Off".into() },
-                    value_color: if f.cfg.sound.background_only { theme::MINT } else { theme::QUIET },
+                    value: if f.cfg.sound.background_only {
+                        "On".into()
+                    } else {
+                        "Off".into()
+                    },
+                    value_color: if f.cfg.sound.background_only {
+                        theme::MINT
+                    } else {
+                        theme::QUIET
+                    },
                     hint: "Space/←→ · silence active stream chime".into(),
                     swatch: None,
                 },
@@ -1565,15 +2521,31 @@ fn render_settings(
             vec![
                 SettingRow {
                     label: "Show left rail".into(),
-                    value: if f.show_rail { "Shown".into() } else { "Hidden".into() },
-                    value_color: if f.show_rail { theme::MINT } else { theme::QUIET },
+                    value: if f.show_rail {
+                        "Shown".into()
+                    } else {
+                        "Hidden".into()
+                    },
+                    value_color: if f.show_rail {
+                        theme::MINT
+                    } else {
+                        theme::QUIET
+                    },
                     hint: "Space/←→ · fleet sidebar".into(),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Show inspector".into(),
-                    value: if f.show_inspector { "Shown".into() } else { "Hidden".into() },
-                    value_color: if f.show_inspector { theme::MINT } else { theme::QUIET },
+                    value: if f.show_inspector {
+                        "Shown".into()
+                    } else {
+                        "Hidden".into()
+                    },
+                    value_color: if f.show_inspector {
+                        theme::MINT
+                    } else {
+                        theme::QUIET
+                    },
                     hint: "Space/←→ · right Overview & Git Diff".into(),
                     swatch: None,
                 },
@@ -1622,7 +2594,11 @@ fn render_settings(
                 },
                 SettingRow {
                     label: "Reset pane sizes".into(),
-                    value: if is_narrow { "[Enter]".into() } else { "[Enter to reset]".into() },
+                    value: if is_narrow {
+                        "[Enter]".into()
+                    } else {
+                        "[Enter to reset]".into()
+                    },
                     value_color: theme::AMBER,
                     hint: "Restores default rail/inspector/shell sizes".into(),
                     swatch: None,
@@ -1680,7 +2656,11 @@ fn render_settings(
                         .binary
                         .clone()
                         .unwrap_or_else(|| format!("(default: {name})")),
-                    value_color: if h.binary.is_some() { theme::TEXT } else { theme::MUTED },
+                    value_color: if h.binary.is_some() {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    },
                     hint: "Enter edit · executable on PATH".into(),
                     swatch: None,
                 },
@@ -1694,7 +2674,11 @@ fn render_settings(
                 SettingRow {
                     label: "Display label".into(),
                     value: h.label.clone().unwrap_or_else(|| "(auto)".into()),
-                    value_color: if h.label.is_some() { theme::TEXT } else { theme::MUTED },
+                    value_color: if h.label.is_some() {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    },
                     hint: "Enter edit · shown in Alt+u Usage".into(),
                     swatch: None,
                 },
@@ -1705,14 +2689,26 @@ fn render_settings(
                     } else {
                         config::join_shell_words(&h.extra_args)
                     },
-                    value_color: if h.extra_args.is_empty() { theme::MUTED } else { theme::TEXT },
+                    value_color: if h.extra_args.is_empty() {
+                        theme::MUTED
+                    } else {
+                        theme::TEXT
+                    },
                     hint: "Enter edit · shell-quoted CLI flags".into(),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Claude-like".into(),
-                    value: if claude_eff { "Yes".into() } else { "No".into() },
-                    value_color: if claude_eff { theme::MINT } else { theme::QUIET },
+                    value: if claude_eff {
+                        "Yes".into()
+                    } else {
+                        "No".into()
+                    },
+                    value_color: if claude_eff {
+                        theme::MINT
+                    } else {
+                        theme::QUIET
+                    },
                     hint: "Space/←→ · shares Claude resume/handoff".into(),
                     swatch: None,
                 },
@@ -1733,14 +2729,22 @@ fn render_settings(
                 SettingRow {
                     label: "Exclusive slot".into(),
                     value: slot_val.into(),
-                    value_color: if slot_val == "gpu" { theme::AMBER } else { theme::QUIET },
+                    value_color: if slot_val == "gpu" {
+                        theme::AMBER
+                    } else {
+                        theme::QUIET
+                    },
                     hint: "←/→ · none / gpu (1 live stream lock)".into(),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Health URL".into(),
                     value: h.health_url.clone().unwrap_or_else(|| "(none)".into()),
-                    value_color: if h.health_url.is_some() { theme::BLUE } else { theme::MUTED },
+                    value_color: if h.health_url.is_some() {
+                        theme::BLUE
+                    } else {
+                        theme::MUTED
+                    },
                     hint: health_hint,
                     swatch: None,
                 },
@@ -1802,14 +2806,18 @@ fn render_settings(
                     label: "Voice notes".into(),
                     value: if v.enabled { "On" } else { "Off" }.into(),
                     value_color: if v.enabled { theme::MINT } else { theme::MUTED },
-                    hint: "F6 / Ctrl+Space m (desktop & Oppo MIC button)".into(),
+                    hint: format!(
+                        "F6 records · save samples: {} · auto vocabulary: {}",
+                        v.enabled_option("save_samples"),
+                        v.enabled_option("auto_vocab")
+                    ),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Provider".into(),
                     value: prov_label.into(),
                     value_color: theme::BLUE,
-                    hint: "OpenRouter (default) or direct Google Gemini API".into(),
+                    hint: "Switching providers clears the saved API key".into(),
                     swatch: None,
                 },
                 SettingRow {
@@ -1852,14 +2860,21 @@ fn render_settings(
                     hint: if f.voice_devices.is_empty() {
                         "Enter device name (or auto)".into()
                     } else {
-                        format!("←→ cycle {} detected mics · Enter custom", f.voice_devices.len())
+                        format!(
+                            "←→ cycle {} detected mics · Enter custom",
+                            f.voice_devices.len()
+                        )
                     },
                     swatch: None,
                 },
                 SettingRow {
                     label: "Auto-send".into(),
                     value: if v.auto_send { "On" } else { "Off" }.into(),
-                    value_color: if v.auto_send { theme::AMBER } else { theme::QUIET },
+                    value_color: if v.auto_send {
+                        theme::AMBER
+                    } else {
+                        theme::QUIET
+                    },
                     hint: "Off = paste into prompt for review (recommended)".into(),
                     swatch: None,
                 },
@@ -1891,7 +2906,9 @@ fn render_settings(
     // Compute visible scroll window around `f.row` and persist scroll smoothly via Cell.
     let total_rows = rows.len();
     let cur_row = f.row.min(total_rows.saturating_sub(1));
-    let take_n = body_budget.saturating_sub(usize::from(f.adding_harness.is_some())).max(1);
+    let take_n = body_budget
+        .saturating_sub(usize::from(f.adding_harness.is_some()))
+        .max(1);
     let prev_scroll = f.scroll.get();
     let scroll = if total_rows <= take_n {
         0
@@ -1907,8 +2924,21 @@ fn render_settings(
     // Top divider with subtle scroll indicator when rows overflow vertically
     let top_divider = if total_rows > take_n {
         let up = if scroll > 0 { "▲" } else { "─" };
-        let dn = if scroll + take_n < total_rows { "▼" } else { "─" };
-        let badge = format!(" {}/{}{} ", cur_row + 1, total_rows, if up == "▲" || dn == "▼" { format!(" {up}{dn}") } else { String::new() });
+        let dn = if scroll + take_n < total_rows {
+            "▼"
+        } else {
+            "─"
+        };
+        let badge = format!(
+            " {}/{}{} ",
+            cur_row + 1,
+            total_rows,
+            if up == "▲" || dn == "▼" {
+                format!(" {up}{dn}")
+            } else {
+                String::new()
+            }
+        );
         let badge_w = badge.chars().count();
         let dash_w = w.saturating_sub(badge_w);
         Line::from(vec![
@@ -1916,7 +2946,10 @@ fn render_settings(
             Span::styled(badge, Style::default().fg(theme::MUTED)),
         ])
     } else {
-        Line::from(Span::styled("─".repeat(w), Style::default().fg(theme::LINE)))
+        Line::from(Span::styled(
+            "─".repeat(w),
+            Style::default().fg(theme::LINE),
+        ))
     };
 
     let mut lines: Vec<Line<'static>> = vec![Line::from(tab_spans), top_divider];
@@ -1925,8 +2958,14 @@ fn render_settings(
     if let Some(ref draft) = f.adding_harness {
         lines.push(Line::from(vec![
             Span::styled(
-                if is_narrow { " + Harness: " } else { " + New harness name: " },
-                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                if is_narrow {
+                    " + Harness: "
+                } else {
+                    " + New harness name: "
+                },
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {draft}█ "),
@@ -1955,7 +2994,13 @@ fn render_settings(
             .y
             .saturating_add(2)
             .saturating_add(u16::from(f.adding_harness.is_some()));
-        for (vis_idx, (idx, r)) in rows.iter().enumerate().skip(scroll).take(take_n).enumerate() {
+        for (vis_idx, (idx, r)) in rows
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(take_n)
+            .enumerate()
+        {
             let row_y = row_base_y.saturating_add(vis_idx as u16);
             if row_y < inner.y.saturating_add(inner.height) {
                 hits.push(HitRegion {
@@ -1986,7 +3031,8 @@ fn render_settings(
                     34
                 }
             } else {
-                w.saturating_sub(3 + label_w + 3 + usize::from(r.swatch.is_some()) * 2).max(8)
+                w.saturating_sub(3 + label_w + 3 + usize::from(r.swatch.is_some()) * 2)
+                    .max(8)
             };
 
             let mut spans: Vec<Span<'static>> = vec![
@@ -2101,7 +3147,14 @@ fn render_settings(
         if compact_projects_status {
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!(" {}", if state.fleet.desk_connected { "● SSE" } else { "○ local" }),
+                    format!(
+                        " {}",
+                        if state.fleet.desk_connected {
+                            "● SSE"
+                        } else {
+                            "○ local"
+                        }
+                    ),
                     Style::default().fg(conn_lbl.1).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" · ", Style::default().fg(theme::MUTED)),
@@ -2115,7 +3168,10 @@ fn render_settings(
             let explicit_url = crate::desk_api::explicit_desk_url();
             let mut sync_spans = vec![
                 Span::styled(" Mode: ", Style::default().fg(theme::MUTED)),
-                Span::styled(conn_lbl.0, Style::default().fg(conn_lbl.1).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    conn_lbl.0,
+                    Style::default().fg(conn_lbl.1).add_modifier(Modifier::BOLD),
+                ),
             ];
             if state.fleet.desk_connected || explicit_url.is_some() {
                 sync_spans.push(Span::styled(
@@ -2156,13 +3212,23 @@ fn render_settings(
         ))
     } else if let Some(ref h) = f.confirm_delete_harness {
         Line::from(Span::styled(
-            fit_head(&format!(" ⚠ Press [d] again to remove harness '{h}', or any other key."), w),
-            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+            fit_head(
+                &format!(" ⚠ Press [d] again to remove harness '{h}', or any other key."),
+                w,
+            ),
+            Style::default()
+                .fg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
         ))
     } else if let Some(ref p) = f.confirm_delete_project {
         Line::from(Span::styled(
-            fit_head(&format!(" ⚠ Press [d] again to unregister '{p}' (files untouched)."), w),
-            Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+            fit_head(
+                &format!(" ⚠ Press [d] again to unregister '{p}' (files untouched)."),
+                w,
+            ),
+            Style::default()
+                .fg(theme::CORAL)
+                .add_modifier(Modifier::BOLD),
         ))
     } else if let Some((ref msg, is_err)) = f.status_msg {
         Line::from(Span::styled(
@@ -2170,21 +3236,38 @@ fn render_settings(
             Style::default().fg(if is_err { theme::CORAL } else { theme::MINT }),
         ))
     } else {
-        let scroll_hint = if total_rows > body_budget { " · scroll ↑↓" } else { "" };
+        let scroll_hint = if total_rows > body_budget {
+            " · scroll ↑↓"
+        } else {
+            ""
+        };
         let hint = match f.tab {
             SettingsTab::General if is_narrow => "1-4 tab · ↑↓ · ←→ · Enter edit · t test",
-            SettingsTab::General => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · t/T test chime",
+            SettingsTab::General => {
+                "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · t/T test chime"
+            }
             SettingsTab::Interface if is_narrow => "1-4 tab · ↑↓ · ←→ · Enter edit",
-            SettingsTab::Interface => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · Esc close",
+            SettingsTab::Interface => {
+                "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · Esc close"
+            }
             SettingsTab::Harnesses if is_narrow => "1-4 tab · ↑↓ · ←→ · a add · d del",
-            SettingsTab::Harnesses => "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · a add · d del",
+            SettingsTab::Harnesses => {
+                "1-4/Tab: section · ↑↓ move · ←→/Space change · Enter edit · a add · d del"
+            }
             SettingsTab::Projects if is_narrow => "←→ color · J/K order · Enter dir · d del",
-            SettingsTab::Projects => "←→ color · J/K or Shift+↑↓ reorder · Enter dir · a add · d remove · o cfg",
+            SettingsTab::Projects => {
+                "←→ color · J/K or Shift+↑↓ reorder · Enter dir · a add · d remove · o cfg"
+            }
             SettingsTab::Voice if is_narrow => "1-5 tab · ↑↓ · ←→ · Enter edit",
-            SettingsTab::Voice => "1-5/Tab: section · ↑↓ move · ←→/Space change · Enter edit · F6 record",
+            SettingsTab::Voice => {
+                "1-5/Tab: section · ↑↓ move · ←→/Space change · Enter edit · F6 record"
+            }
         };
         Line::from(Span::styled(
-            format!(" {}", fit_head(&format!("{hint}{scroll_hint}"), w.saturating_sub(2))),
+            format!(
+                " {}",
+                fit_head(&format!("{hint}{scroll_hint}"), w.saturating_sub(2))
+            ),
             Style::default().fg(theme::MUTED),
         ))
     };
@@ -2196,41 +3279,120 @@ fn render_settings(
 fn render_help(frame: &mut Frame, area: Rect) {
     let rect = centered(area, 92, 35);
     frame.render_widget(Clear, rect);
-    let block = modal_block("Desk Harness Container — Shortcuts (Esc or ? to close)");
+    let block = modal_block("Desk Shortcuts (Leader: Ctrl+Space / Alt+Space · Esc or ? to close)");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
     let rows = [
         ("Navigation & Views", ""),
         ("Alt+p", "Command Palette (fuzzy streams + all actions)"),
-        ("Alt+w / Ctrl+Space w", "Mission Control Wall (simultaneous live terminal grid)"),
+        (
+            "Alt+w / Ctrl+Space w",
+            "Mission Control Wall (simultaneous live terminal grid)",
+        ),
         ("Alt+j / Alt+k", "Next / previous stream"),
-        ("Alt+1..99 / Ctrl+Space 1..99", "Jump to stream #1..#99 (hold Alt & tap two digits, or Ctrl+Space + digits)"),
-        ("r / A (in Rail/Wall)", "Restore stopped stream in background / Restore all stopped streams"),
-        ("Alt+a / Ctrl+Space a", "Next stream needing you (shell request → question → finished)"),
-        ("Alt+b / Ctrl+Space s", "Focus Fleet Rail (↑↓ skim, J/K or Shift+↑↓ reorder project, x remove)"),
-        ("Alt+\\ / Alt+-", "Split 2–3 live harnesses side-by-side / top-bottom"),
-        ("Alt+h / Alt+l / Alt+q", "Move focus between splits / close active split slot"),
-        ("Alt+z / Ctrl+Space z", "Zen Zoom full-screen on active harness"),
+        (
+            "Alt+1..99 / Ctrl+Space 1..99",
+            "Jump to stream #1..#99 (hold Alt & tap two digits, or Ctrl+Space + digits)",
+        ),
+        (
+            "r / A (in Rail/Wall)",
+            "Restore stopped stream in background / Restore all stopped streams",
+        ),
+        (
+            "Alt+a / Ctrl+Space a",
+            "Next stream needing you (shell request → question → finished)",
+        ),
+        (
+            "Alt+b / Ctrl+Space s",
+            "Focus Fleet Rail (↑↓ skim, J/K or Shift+↑↓ reorder project, x remove)",
+        ),
+        (
+            "Alt+\\ / Alt+-",
+            "Split 2–3 live harnesses side-by-side / top-bottom",
+        ),
+        (
+            "Alt+h / Alt+l / Alt+q",
+            "Move focus between splits / close active split slot",
+        ),
+        (
+            "Alt+z / Ctrl+Space z",
+            "Zen Zoom full-screen on active harness",
+        ),
         ("Mouse, Links & Layout", ""),
-        ("Click / Ctrl+Click", "Open any URL or file path (relative/abs/.md) in your browser"),
-        ("Drag borders / Alt+[ ] { }", "Resize Left/Right sidebars (or < > in sidebar; Alt+0 reset)"),
-        ("Drag / 2x / 3x click", "Select & auto-copy text inside any pane (logical UTF-8)"),
+        (
+            "Click / Ctrl+Click",
+            "Open any URL or file path (relative/abs/.md) in your browser",
+        ),
+        (
+            "Drag borders / Alt+[ ] { }",
+            "Resize Left/Right sidebars (or < > in sidebar; Alt+0 reset)",
+        ),
+        (
+            "Drag / 2x / 3x click",
+            "Select & auto-copy text inside any pane (logical UTF-8)",
+        ),
         ("Drawers & Fleet Ops", ""),
-        ("Alt+i / Alt+d", "Toggle Right Inspector / Live Git Status & Unified Diff"),
-        ("Alt+u / Ctrl+Space u", "Harness Consumption & Limits (Claude, Gemini, Codex, local)"),
-        ("Alt+, / Ctrl+Space ,", "Settings (default harness, sound, BiDi, file opener, colors)"),
-        ("Alt+t / Ctrl+Space t", "Toggle per-stream Companion Shell (Alt+y pastes agent cmd)"),
-        ("Alt+c / Ctrl+Space c", "Clear prompt safely (multiline-aware; never exits empty agent)"),
-        ("Alt+n / Alt+N", "New stream (d: default, </> reorder agents) / New project (Ctrl+Space P)"),
-        ("Alt+o / Ctrl+Space o", "Resume past chat (Claude, agy, Codex, Gemini, Pi) into a Desk stream"),
-        ("Alt+r / F2 / Ctrl+Space $", "Rename current stream live (zero agent restart)"),
-        ("F5 / Ctrl+Space r", "Reload current harness in-place on saved conversation"),
-        ("Alt+x / Ctrl+Space X", "Close modal (Park / Remove / End / Move)"),
-        ("Alt+s", "Switch harness (claude ↔ codex ↔ agy ↔ opencode ↔ gemini ↔ pi ↔ local)"),
-        ("Alt+g / Ctrl+Space b", "Broadcast directive (stream, project, or all)"),
-        ("Alt+Enter / Alt+Shift+Q", "Raw tmux escape hatch / Quit container (streams stay alive)"),
-        ("Reserved for agents", "Alt+m (agy), Ctrl+C/D/B/R/O, Shift+Enter, Shift+Tab, Esc"),
+        (
+            "Alt+i / Alt+d",
+            "Toggle Right Inspector / Live Git Status & Unified Diff",
+        ),
+        (
+            "Alt+u / Ctrl+Space u",
+            "Harness Consumption & Limits (Claude, Gemini, Codex, local)",
+        ),
+        (
+            "Alt+, / Ctrl+Space ,",
+            "Settings (default harness, sound, BiDi, file opener, colors)",
+        ),
+        (
+            "Alt+t / Ctrl+Space t",
+            "Toggle per-stream Companion Shell (Alt+y paste, Alt+e send output)",
+        ),
+        (
+            "Alt+c / Ctrl+Space c",
+            "Clear prompt safely (multiline-aware; never exits empty agent)",
+        ),
+        (
+            "Alt+n / Alt+N",
+            "New stream (d: default, </> reorder agents) / New project (Ctrl+Space P)",
+        ),
+        (
+            "Alt+o / Ctrl+Space o",
+            "Resume past chat (Claude, agy, Codex, Gemini, Pi) into a Desk stream",
+        ),
+        (
+            "Alt+r / F2 / Ctrl+Space $",
+            "Rename current stream live (zero agent restart)",
+        ),
+        (
+            "F5 / Ctrl+Space r",
+            "Reload current harness in-place on saved conversation",
+        ),
+        (
+            "Alt+x / Ctrl+Space X",
+            "Close modal (Park / Remove / End / Move)",
+        ),
+        (
+            "Alt+s",
+            "Switch harness (claude ↔ codex ↔ agy ↔ opencode ↔ gemini ↔ pi ↔ local)",
+        ),
+        (
+            "Alt+g / Ctrl+Space b",
+            "Broadcast directive (stream, project, or all)",
+        ),
+        (
+            "Alt+G / Ctrl+Space q",
+            "Directives queue (inspect, open stream, or cancel pending)",
+        ),
+        (
+            "Alt+Enter / Alt+Shift+Q",
+            "Raw tmux escape hatch / Quit container (streams stay alive)",
+        ),
+        (
+            "Reserved for agents",
+            "Alt+m (agy), Ctrl+C/D/B/R/O, Shift+Enter, Shift+Tab, Esc",
+        ),
     ];
 
     let lines: Vec<Line<'static>> = rows
@@ -2239,7 +3401,9 @@ fn render_help(frame: &mut Frame, area: Rect) {
             if v.is_empty() {
                 Line::from(Span::styled(
                     format!(" {k}"),
-                    Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme::AMBER)
+                        .add_modifier(Modifier::BOLD),
                 ))
             } else {
                 Line::from(vec![
@@ -2250,8 +3414,5 @@ fn render_help(frame: &mut Frame, area: Rect) {
         })
         .collect();
 
-    frame.render_widget(
-        Paragraph::new(lines).alignment(Alignment::Left),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Left), inner);
 }

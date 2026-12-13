@@ -33,25 +33,31 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, skimming: bool) {
                 .fg(theme::AMBER)
                 .add_modifier(Modifier::BOLD),
         ));
-        frame.render_widget(Paragraph::new(line).style(Style::default().bg(theme::WARM_BG)), area);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(theme::WARM_BG)),
+            area,
+        );
         return;
     }
 
     if state.leader_since.is_some() {
         let line = Line::from(vec![
             Span::styled(
-                " Ctrl+Space ",
+                " Leader ",
                 Style::default()
                     .fg(theme::AMBER_INK)
                     .bg(theme::AMBER)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " s:rail  w:wall  a:next  u:usage  ,:settings  b:broadcast  P:new proj  n:new  t:shell  %:vsplit  z:zoom  $:rename  X:close  1-9:jump  d:quit ",
+                " v:shot  m:mic  q:queue  s:rail  w:wall  a:next  u:usage  ,:settings  b:broadcast  P:new proj  n:new  t:shell  %:vsplit  z:zoom  $:rename  X:close  1-9:jump  d:quit ",
                 Style::default().fg(theme::TEXT),
             ),
         ]);
-        frame.render_widget(Paragraph::new(line).style(Style::default().bg(theme::WARM_BG)), area);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(theme::WARM_BG)),
+            area,
+        );
         return;
     }
 
@@ -63,14 +69,23 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState, skimming: bool) {
             ToastKind::Working => (theme::spinner(state.spinner_frame), theme::AMBER),
         };
         let line = Line::from(vec![
-            Span::styled(format!(" {icon} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {icon} "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(toast.text.clone(), Style::default().fg(theme::TEXT)),
         ]);
-        frame.render_widget(Paragraph::new(line).style(Style::default().bg(theme::BAR)), area);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(theme::BAR)),
+            area,
+        );
         return;
     }
 
     let hints = match (state.mode, state.focus) {
+        _ if state.fleet.projects.is_empty() && state.fleet.streams.is_empty() => {
+            " Alt+n Add project · Alt+? Help · Alt+Q Quit"
+        }
         (WorkspaceMode::Wall, _) if state.wall_quick_send.is_some() => {
             " Quick send: type prompt · Enter: send · Esc: cancel "
         }

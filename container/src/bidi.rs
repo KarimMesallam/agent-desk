@@ -138,10 +138,7 @@ pub fn reorder_buffer_always_except(buf: &mut Buffer, skip_rects: &[Rect]) {
 #[inline]
 fn in_any_rect(rects: &[Rect], x: u16, y: u16) -> bool {
     rects.iter().any(|r| {
-        x >= r.x
-            && x < r.x.saturating_add(r.width)
-            && y >= r.y
-            && y < r.y.saturating_add(r.height)
+        x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height)
     })
 }
 
@@ -376,10 +373,7 @@ mod tests {
         let mut b = buf_row(row);
         reorder_buffer_always(&mut b);
         let got = read_row(&b);
-        assert_eq!(
-            got,
-            r#"│+  "ينات سروك",    │  React يف مكب ابحرم   │"#
-        );
+        assert_eq!(got, r#"│+  "ينات سروك",    │  React يف مكب ابحرم   │"#);
         // Verify panel borders stayed at exact original column indices.
         assert_eq!(b[(0, 0)].symbol(), "│");
         assert_eq!(b[(20, 0)].symbol(), "│");

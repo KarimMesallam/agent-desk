@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   rust:
@@ -27,14 +28,17 @@ jobs:
         with:
           workspaces: container
       - name: Run cargo test
-        run: cargo test --manifest-path container/Cargo.toml
+        run: |
+          cargo fmt --manifest-path container/Cargo.toml --check
+          cargo test --locked --manifest-path container/Cargo.toml
 
   python:
-    name: Python tests & lint (${{ matrix.os }})
+    name: Python tests & lint (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        python: ["3.10", "3.12"]
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
@@ -47,10 +51,45 @@ jobs:
           fi
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - name: Install test tools
-        run: python -m pip install pytest ruff
+        run: python -m pip install pytest ruff==0.17.4
       - name: Lint Python scripts
         run: ruff check bin/desk bin/desk-mcp bin/desk-stop bin/desk-ask bin/desk-agy-hook skills/desk/scripts/handoff
+      - name: Check public export
+        if: hashFiles('scripts/export-public.sh') != ''
+        run: bash scripts/export-public.sh "$RUNNER_TEMP/desk-export"
+      - name: Check public source for local paths and private keys
+        if: hashFiles('scripts/export-public.sh') == ''
+        shell: bash
+        run: |
+          if git grep -IlE '/home/[^ /]+/(\.|Downloads|Documents)|/Users/[^ /]+/(\.|Downloads|Documents)|^-----BEGIN ([A-Z]+ )?PRIVATE KEY-----' -- .; then
+            echo "Review the flagged files before publishing."
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
       - name: Run pytest
-        run: pytest -q tests/test_desk.py tests/test_desk_mcp.py tests/test_desk_stop.py tests/test_desk_ask.py tests/test_desk_agy_hook.py tests/test_peer_handoff.py
+        run: |
+          touch "$HOME/.hushlogin"
+          python -m pytest -q tests
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        if: hashFiles('app/mix.exs') != ''
+        with:
+          otp-version: '28'
+          elixir-version: '1.19'
+      - name: Web checks
+        if: hashFiles('app/mix.exs') != ''
+        working-directory: app
+        run: |
+          mix deps.get
+          cd test/browser
+          npm ci
+          npx playwright install --with-deps chromium
+          cd ../..
+          mix gate

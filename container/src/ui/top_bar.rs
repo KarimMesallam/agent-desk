@@ -107,8 +107,17 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
 
     if counts.working > 0 {
-        let txt = format!(" {} {} run", theme::spinner(state.spinner_frame), counts.working);
-        left.push(Span::styled(txt, Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD)));
+        let txt = format!(
+            " {} {} run",
+            theme::spinner(state.spinner_frame),
+            counts.working
+        );
+        left.push(Span::styled(
+            txt,
+            Style::default()
+                .fg(theme::BLUE)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     if counts.finished > 0 {
         let txt = format!("  ✓ {} done", counts.finished);
@@ -214,7 +223,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         let mut chars = other.chars();
                         match chars.next() {
                             Some(first) => {
-                                let second = chars.next().map(|c| c.to_string()).unwrap_or_default();
+                                let second =
+                                    chars.next().map(|c| c.to_string()).unwrap_or_default();
                                 format!("{}{}", first.to_uppercase(), second)
                             }
                             None => plan.name.chars().take(2).collect(),
@@ -239,17 +249,37 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         .iter()
         .map(|s| s.content.chars().count() as u16)
         .sum();
-    let usage_offset_in_right: u16 = right
-        .iter()
-        .map(|s| s.content.chars().count() as u16)
-        .sum();
+    let usage_offset_in_right: u16 = right.iter().map(|s| s.content.chars().count() as u16).sum();
     right.extend(usage_spans);
 
-    if state.fleet.directives_open > 0 && area.width >= 110 {
-        right.push(Span::styled(
-            format!("│ ✉ {} ", state.fleet.directives_open),
-            Style::default().fg(theme::AMBER),
-        ));
+    let queued_count = state.fleet.queued_directives.len();
+    let is_compact = area.width < 85;
+    let mut queue_offset_in_right: u16 = 0;
+    let mut queue_w: u16 = 0;
+
+    if !is_compact {
+        if queued_count > 0 {
+            let lbl = if area.width >= 110 {
+                format!(" ✉ {queued_count} queued ")
+            } else {
+                format!(" ✉ {queued_count} ")
+            };
+            queue_offset_in_right = right.iter().map(|s| s.content.chars().count() as u16).sum();
+            queue_w = lbl.chars().count() as u16;
+            right.push(Span::styled(
+                lbl,
+                Style::default()
+                    .fg(theme::GROUND)
+                    .bg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            right.push(Span::raw(" "));
+        } else if state.fleet.directives_open > 0 && area.width >= 110 {
+            let lbl = format!("│ ✉ {} ", state.fleet.directives_open);
+            queue_offset_in_right = right.iter().map(|s| s.content.chars().count() as u16).sum();
+            queue_w = lbl.chars().count() as u16;
+            right.push(Span::styled(lbl, Style::default().fg(theme::AMBER)));
+        }
     }
 
     if !state.fleet.usage.alerts.is_empty() && area.width >= 110 {
@@ -268,31 +298,73 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         ));
     }
 
-    let is_compact = area.width < 85;
+    let left_len: usize = left.iter().map(|s| s.content.chars().count()).sum();
+    let show_settings_btn = area.width >= 64;
+    let settings_btn_w: usize = if show_settings_btn { 4 } else { 0 };
     let mut mobile_rail_offset: u16 = 0;
     let mut mobile_rail_w: u16 = 0;
     let mut mobile_next_offset: u16 = 0;
     let mut mobile_next_w: u16 = 0;
 
     if is_compact {
-        // When the sidebar is hidden (< 85 cols), show tappable Streams (Ctrl+Space s)
-        // and Next Urgent (Ctrl+Space a) pills right in the top bar.
-        let rail_active = state.focus == crate::model::FocusTarget::Rail;
-        let rail_lbl = if area.width >= 54 {
+        // On narrow/mobile viewports (< 85 cols), show tappable Queue (`✉ N` when pending),
+        // Streams (`≡ Streams` / `≡`), and Next Urgent (`● N` / `● Next`) pills in the top bar.
+        if queued_count > 0 {
+            let lbl = format!(" ✉ {queued_count} ");
+            queue_offset_in_right = right.iter().map(|s| s.content.chars().count() as u16).sum();
+            queue_w = lbl.chars().count() as u16;
+            right.push(Span::styled(
+                lbl,
+                Style::default()
+                    .fg(theme::GROUND)
+                    .bg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            right.push(Span::raw(" "));
+        }
+
+        let right_so_far: usize = right.iter().map(|s| s.content.chars().count()).sum();
+        let urgent_count = counts.needs_you + counts.finished;
+        let mut rail_lbl = if area.width >= 54 {
             " ≡ Streams "
         } else {
             " ≡ "
         };
-        mobile_rail_offset = right
-            .iter()
-            .map(|s| s.content.chars().count() as u16)
-            .sum();
+        let mut next_lbl = if urgent_count > 0 {
+            format!(" ● {urgent_count} ")
+        } else if area.width >= 54 {
+            " ● Next ".to_string()
+        } else {
+            " ● ".to_string()
+        };
+        // Dynamically condense `≡ Streams` -> `≡` (and `● Next` -> `●`) when counts + queue pill
+        // would otherwise overflow a narrow phone width.
+        let projected = |r: &str, n: &str| {
+            left_len + right_so_far + r.chars().count() + 1 + n.chars().count() + settings_btn_w
+        };
+        if projected(rail_lbl, &next_lbl) > area.width as usize {
+            rail_lbl = " ≡ ";
+        }
+        if urgent_count == 0 && projected(rail_lbl, &next_lbl) > area.width as usize {
+            next_lbl = " ● ".to_string();
+        }
+
+        let rail_active = state.focus == crate::model::FocusTarget::Rail;
+        mobile_rail_offset = right.iter().map(|s| s.content.chars().count() as u16).sum();
         mobile_rail_w = rail_lbl.chars().count() as u16;
         right.push(Span::styled(
             rail_lbl,
             Style::default()
-                .fg(if rail_active { theme::AMBER_INK } else { theme::TEXT })
-                .bg(if rail_active { theme::AMBER } else { theme::RAISED })
+                .fg(if rail_active {
+                    theme::AMBER_INK
+                } else {
+                    theme::TEXT
+                })
+                .bg(if rail_active {
+                    theme::AMBER
+                } else {
+                    theme::RAISED
+                })
                 .add_modifier(if rail_active {
                     Modifier::BOLD
                 } else {
@@ -300,19 +372,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 }),
         ));
 
-        let urgent_count = counts.needs_you + counts.finished;
-        let next_lbl = if urgent_count > 0 {
-            format!(" ● {urgent_count} ")
-        } else if area.width >= 54 {
-            " ● Next ".to_string()
-        } else {
-            " ● ".to_string()
-        };
         right.push(Span::raw(" "));
-        mobile_next_offset = right
-            .iter()
-            .map(|s| s.content.chars().count() as u16)
-            .sum();
+        mobile_next_offset = right.iter().map(|s| s.content.chars().count() as u16).sum();
         mobile_next_w = next_lbl.chars().count() as u16;
         right.push(Span::styled(
             next_lbl,
@@ -342,11 +403,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         right.push(live_span);
     }
 
-    let show_settings_btn = area.width >= 64;
-    let settings_offset_in_right: u16 = right
-        .iter()
-        .map(|s| s.content.chars().count() as u16)
-        .sum();
+    let settings_offset_in_right: u16 =
+        right.iter().map(|s| s.content.chars().count() as u16).sum();
     let settings_w: u16 = if show_settings_btn {
         let btn = "│ ⚙ ";
         right.push(Span::styled(btn, Style::default().fg(theme::QUIET)));
@@ -355,15 +413,27 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         0
     };
 
-    let left_len: usize = left.iter().map(|s| s.content.chars().count()).sum();
     let right_len: usize = right.iter().map(|s| s.content.chars().count()).sum();
     let pad = (area.width as usize).saturating_sub(left_len + right_len);
 
     if usage_w > 0 {
-        let usage_x = area.x.saturating_add((left_len + pad) as u16).saturating_add(usage_offset_in_right);
+        let usage_x = area
+            .x
+            .saturating_add((left_len + pad) as u16)
+            .saturating_add(usage_offset_in_right);
         state.hit_regions.push(HitRegion {
             rect: Rect::new(usage_x, area.y, usage_w, 1),
             target: ClickTarget::TopBarUsage,
+        });
+    }
+    if queue_w > 0 {
+        let queue_x = area
+            .x
+            .saturating_add((left_len + pad) as u16)
+            .saturating_add(queue_offset_in_right);
+        state.hit_regions.push(HitRegion {
+            rect: Rect::new(queue_x, area.y, queue_w, 1),
+            target: ClickTarget::TopBarQueue,
         });
     }
     if mobile_rail_w > 0 {
@@ -403,6 +473,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
     spans.extend(right);
 
-    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::BAR).fg(theme::TEXT));
+    let bar =
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::BAR).fg(theme::TEXT));
     frame.render_widget(bar, area);
 }

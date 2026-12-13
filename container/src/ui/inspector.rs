@@ -65,7 +65,10 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
             },
         ),
     ]);
-    frame.render_widget(Paragraph::new(tab_line).style(Style::default().bg(theme::BAR)), tabs_area);
+    frame.render_widget(
+        Paragraph::new(tab_line).style(Style::default().bg(theme::BAR)),
+        tabs_area,
+    );
 
     match state.inspector_tab {
         InspectorTab::Overview => render_overview(frame, body_area, state),
@@ -82,16 +85,27 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
         lines.push(Line::from(vec![
             Span::styled(
                 s.id.clone(),
-                Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("  [{}]", s.agent), Style::default().fg(theme::QUIET)),
+            Span::styled(
+                format!("  [{}]", s.agent),
+                Style::default().fg(theme::QUIET),
+            ),
         ]));
         if let Some(dir) = &s.dir {
-            lines.push(Line::from(Span::styled(dir.clone(), Style::default().fg(theme::MUTED))));
+            lines.push(Line::from(Span::styled(
+                dir.clone(),
+                Style::default().fg(theme::MUTED),
+            )));
             let shared = collisions.get(dir.as_str()).copied().unwrap_or(0);
             if s.worktree.is_some() {
                 lines.push(Line::from(Span::styled(
-                    format!("⎇ isolated worktree ({})", s.worktree.as_deref().unwrap_or("")),
+                    format!(
+                        "⎇ isolated worktree ({})",
+                        s.worktree.as_deref().unwrap_or("")
+                    ),
                     Style::default().fg(theme::MINT),
                 )));
             } else if s.is_open_live() && shared > 1 {
@@ -109,17 +123,30 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
         {
             let dirty = git.files.len();
             let mut spans = vec![Span::styled(
-                format!("⎇ {}", git.branch),
+                format!(
+                    "⎇ {} · {}s ago",
+                    git.branch,
+                    git.refreshed.map_or(0, |t| t.elapsed().as_secs())
+                ),
                 Style::default().fg(theme::BLUE),
             )];
             if git.ahead > 0 {
-                spans.push(Span::styled(format!(" ↑{}", git.ahead), Style::default().fg(theme::MINT)));
+                spans.push(Span::styled(
+                    format!(" ↑{}", git.ahead),
+                    Style::default().fg(theme::MINT),
+                ));
             }
             if git.behind > 0 {
-                spans.push(Span::styled(format!(" ↓{}", git.behind), Style::default().fg(theme::AMBER)));
+                spans.push(Span::styled(
+                    format!(" ↓{}", git.behind),
+                    Style::default().fg(theme::AMBER),
+                ));
             }
             if dirty > 0 {
-                spans.push(Span::styled(format!(" · {dirty} changed"), Style::default().fg(theme::AMBER)));
+                spans.push(Span::styled(
+                    format!(" · {dirty} changed"),
+                    Style::default().fg(theme::AMBER),
+                ));
             } else {
                 spans.push(Span::styled(" · clean", Style::default().fg(theme::MUTED)));
             }
@@ -139,11 +166,16 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     "CHANGED DOCS (click to open)",
-                    Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme::QUIET)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 for (st, p) in md_docs {
                     lines.push(Line::from(vec![
-                        Span::styled(format!("{:<2} ", st.trim()), Style::default().fg(theme::AMBER)),
+                        Span::styled(
+                            format!("{:<2} ", st.trim()),
+                            Style::default().fg(theme::AMBER),
+                        ),
                         Span::styled(p.to_string(), Style::default().fg(theme::TEXT)),
                     ]));
                 }
@@ -154,7 +186,9 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 format!("⚠ {limit}"),
-                Style::default().fg(theme::CORAL).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::CORAL)
+                    .add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(Span::styled(
                 "Press Alt+s to switch harness with handoff.",
@@ -175,13 +209,17 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
             for q in &req.questions {
                 lines.push(Line::from(Span::styled(
                     q.question.clone(),
-                    Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme::TEXT)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 for (i, opt) in q.options.iter().enumerate() {
                     lines.push(Line::from(vec![
                         Span::styled(
                             format!("  [{}] ", i + 1),
-                            Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::AMBER)
+                                .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(opt.label.clone(), Style::default().fg(theme::TEXT)),
                     ]));
@@ -260,7 +298,9 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "RECENT STEPS",
-                Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::QUIET)
+                    .add_modifier(Modifier::BOLD),
             )));
             for step in s.recent.iter().rev().take(6) {
                 let preview: String = step
@@ -278,7 +318,11 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     _ => theme::QUIET,
                 };
                 let step_label = if step.label.is_empty() {
-                    if step.kind == "said" { "Said" } else { step.kind.as_str() }
+                    if step.kind == "said" {
+                        "Said"
+                    } else {
+                        step.kind.as_str()
+                    }
                 } else {
                     step.label.as_str()
                 };
@@ -303,7 +347,9 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "ALSO ACTIVE",
-            Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
         )));
         for other in active_others {
             let (badge, badge_style) = theme::state_badge(
@@ -327,7 +373,9 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "HARNESS CONSUMPTION (Alt+u)",
-            Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
         )));
         for plan in &state.fleet.usage.plans {
             if plan.id == "openrouter" {
@@ -353,7 +401,10 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     .unwrap_or("");
                 lines.push(Line::from(vec![
                     Span::styled(format!("{:<20} ", label), Style::default().fg(theme::TEXT)),
-                    Span::styled(format!("{pct:>3}% "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{pct:>3}% "),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(bar, Style::default().fg(color)),
                     Span::styled(format!(" {pace}"), Style::default().fg(theme::QUIET)),
                 ]));
@@ -361,6 +412,15 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
         }
     }
 
+    let avail_w = area.width.max(1) as usize;
+    let total_lines: usize = lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(avail_w))
+        .sum();
+    state.inspector_max_scroll = total_lines
+        .saturating_sub(area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    state.inspector_scroll = state.inspector_scroll.min(state.inspector_max_scroll);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -369,10 +429,15 @@ fn render_overview(frame: &mut Frame, area: Rect, state: &mut AppState) {
     );
 }
 
-fn render_git_diff(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_git_diff(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let Some(dir) = state.active_stream().and_then(|s| s.dir.as_deref()) else {
+        state.inspector_max_scroll = 0;
+        state.inspector_scroll = 0;
         frame.render_widget(
-            Paragraph::new(Span::styled("No stream folder.", Style::default().fg(theme::MUTED))),
+            Paragraph::new(Span::styled(
+                "No stream folder.",
+                Style::default().fg(theme::MUTED),
+            )),
             area,
         );
         return;
@@ -404,11 +469,22 @@ fn render_git_diff(frame: &mut Frame, area: Rect, state: &AppState) {
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(
-            format!("⎇ {}", git.branch),
-            Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD),
+            format!(
+                "⎇ {} · {}s ago",
+                git.branch,
+                git.refreshed.map_or(0, |t| t.elapsed().as_secs())
+            ),
+            Style::default()
+                .fg(theme::BLUE)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  ↑{} ↓{}  ({} files · g:refresh)", git.ahead, git.behind, git.files.len()),
+            format!(
+                "  ↑{} ↓{}  ({} files · g:refresh)",
+                git.ahead,
+                git.behind,
+                git.files.len()
+            ),
             Style::default().fg(theme::QUIET),
         ),
     ]));
@@ -417,7 +493,9 @@ fn render_git_diff(frame: &mut Frame, area: Rect, state: &AppState) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "CHANGED FILES",
-            Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
         )));
         for f in git.files.iter().take(20) {
             let color = if f.xy.contains('?') || f.xy.contains('A') {
@@ -438,38 +516,56 @@ fn render_git_diff(frame: &mut Frame, area: Rect, state: &AppState) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "UNIFIED DIFF (j/k scroll)",
-            Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
         )));
         for dl in &git.diff_lines {
-            let style = if dl.starts_with("diff --git") || dl.starts_with("+++") || dl.starts_with("---") {
-                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD)
-            } else if dl.starts_with("@@") {
-                Style::default().fg(theme::BLUE)
-            } else if dl.starts_with('+') {
-                Style::default().fg(theme::MINT)
-            } else if dl.starts_with('-') {
-                Style::default().fg(theme::CORAL)
-            } else {
-                Style::default().fg(theme::QUIET)
-            };
+            let style =
+                if dl.starts_with("diff --git") || dl.starts_with("+++") || dl.starts_with("---") {
+                    Style::default()
+                        .fg(theme::AMBER)
+                        .add_modifier(Modifier::BOLD)
+                } else if dl.starts_with("@@") {
+                    Style::default().fg(theme::BLUE)
+                } else if dl.starts_with('+') {
+                    Style::default().fg(theme::MINT)
+                } else if dl.starts_with('-') {
+                    Style::default().fg(theme::CORAL)
+                } else {
+                    Style::default().fg(theme::QUIET)
+                };
             lines.push(Line::from(Span::styled(dl.clone(), style)));
         }
     } else if git.files.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("Working tree clean.", Style::default().fg(theme::MINT))));
+        lines.push(Line::from(Span::styled(
+            "Working tree clean.",
+            Style::default().fg(theme::MINT),
+        )));
     }
 
     if !git.commits.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "RECENT COMMITS",
-            Style::default().fg(theme::QUIET).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::QUIET)
+                .add_modifier(Modifier::BOLD),
         )));
         for c in &git.commits {
-            lines.push(Line::from(Span::styled(c.clone(), Style::default().fg(theme::QUIET))));
+            lines.push(Line::from(Span::styled(
+                c.clone(),
+                Style::default().fg(theme::QUIET),
+            )));
         }
     }
 
+    let total_lines = lines.len();
+    state.inspector_max_scroll = total_lines
+        .saturating_sub(area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    state.inspector_scroll = state.inspector_scroll.min(state.inspector_max_scroll);
     frame.render_widget(
         Paragraph::new(lines).scroll((state.inspector_scroll, 0)),
         area,

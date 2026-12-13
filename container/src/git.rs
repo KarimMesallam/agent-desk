@@ -16,6 +16,7 @@ pub struct GitFileStatus {
 pub struct GitSnapshot {
     pub dir: String,
     pub is_repo: bool,
+    pub refreshed: Option<Instant>,
     pub branch: String,
     pub ahead: u32,
     pub behind: u32,
@@ -57,6 +58,12 @@ pub fn spawn_git_worker(req_rx: Receiver<GitQuery>, out_tx: Sender<GitSnapshot>)
                     continue;
                 }
                 let snap = read_git_snapshot(&query.dir);
+                if cache.len() >= 16 {
+                    cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+                    if cache.len() >= 16 {
+                        cache.clear();
+                    }
+                }
                 cache.insert(query.dir.clone(), (Instant::now(), snap.clone()));
                 if out_tx.send(snap).is_err() {
                     break;
@@ -74,7 +81,7 @@ pub fn read_git_snapshot(dir: &str) -> GitSnapshot {
         };
     }
 
-    let status = run_git(dir, &["status", "--porcelain=v2", "--branch"]);
+    let status = run_git(dir, &["status", "--porcelain=v2", "--branch", "-z"]);
     let Some(status_text) = status else {
         return GitSnapshot {
             dir: dir.to_string(),
@@ -88,7 +95,8 @@ pub fn read_git_snapshot(dir: &str) -> GitSnapshot {
     let mut behind = 0u32;
     let mut files = Vec::new();
 
-    for line in status_text.lines() {
+    let mut records = status_text.split(char::from(0));
+    while let Some(line) = records.next() {
         if let Some(rest) = line.strip_prefix("# branch.head ") {
             branch = rest.trim().to_string();
         } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
@@ -99,12 +107,21 @@ pub fn read_git_snapshot(dir: &str) -> GitSnapshot {
                     behind = b.parse().unwrap_or(0);
                 }
             }
-        } else if let Some(rest) = line.strip_prefix("1 ").or_else(|| line.strip_prefix("2 ")) {
-            let parts: Vec<&str> = rest.splitn(8, ' ').collect();
-            if parts.len() >= 8 {
-                let xy = parts[0].to_string();
-                let path = parts[7].split('\t').next().unwrap_or(parts[7]).to_string();
-                files.push(GitFileStatus { xy, path });
+        } else if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") {
+            let count = match line.as_bytes()[0] {
+                b'2' => 9,
+                b'u' => 10,
+                _ => 8,
+            };
+            let fields: Vec<_> = line[2..].splitn(count, ' ').collect();
+            if fields.len() == count {
+                files.push(GitFileStatus {
+                    xy: fields[0].to_owned(),
+                    path: fields[count - 1].to_owned(),
+                });
+            }
+            if count == 9 {
+                records.next();
             }
         } else if let Some(rest) = line.strip_prefix("? ") {
             files.push(GitFileStatus {
@@ -135,6 +152,7 @@ pub fn read_git_snapshot(dir: &str) -> GitSnapshot {
     GitSnapshot {
         dir: dir.to_string(),
         is_repo: true,
+        refreshed: Some(Instant::now()),
         branch,
         ahead,
         behind,
@@ -145,17 +163,56 @@ pub fn read_git_snapshot(dir: &str) -> GitSnapshot {
 }
 
 fn run_git(dir: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    use std::io::Read;
+    use std::process::Stdio;
+    const CAP: usize = 512 * 1024;
+    let mut child = Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).to_string())
-    } else {
-        None
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = stdout.take((CAP + 1) as u64).read_to_end(&mut bytes);
+        let _ = tx.send(read.map(|_| bytes));
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let bytes = rx
+        .recv_timeout(Duration::from_secs(3))
+        .ok()
+        .and_then(Result::ok);
+    let truncated = bytes.as_ref().is_some_and(|b| b.len() > CAP);
+    let success = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break status.success();
+        }
+        if truncated || bytes.is_none() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let mut bytes = bytes?;
+    if truncated {
+        if args.first() == Some(&"status") {
+            bytes.truncate(bytes.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1));
+            bytes.extend_from_slice(b"? [status truncated]");
+        } else {
+            bytes.truncate(CAP);
+            bytes.extend_from_slice(b"\n[truncated at 512 KiB]");
+        }
+    } else if !success {
+        return None;
     }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -164,17 +221,26 @@ mod tests {
 
     #[test]
     fn reads_current_repo_snapshot_cleanly() {
-        let dir = std::env::temp_dir().join(format!(
-            "desk-git-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("desk-git-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.to_string_lossy().to_string();
 
-        assert!(Command::new("git").args(["init", "-q", &path]).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", &path])
+                .status()
+                .unwrap()
+                .success()
+        );
         std::fs::write(dir.join("hello.txt"), "hi\n").unwrap();
-        assert!(Command::new("git").args(["-C", &path, "add", "hello.txt"]).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .args(["-C", &path, "add", "hello.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(
             Command::new("git")
                 .args([
@@ -194,6 +260,42 @@ mod tests {
         );
 
         let snap = read_git_snapshot(&path);
+        let renamed = "new name\twith space";
+        assert!(
+            Command::new("git")
+                .args(["-C", &path, "mv", "hello.txt", renamed])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let changed = read_git_snapshot(&path);
+        assert_eq!(changed.files[0].path, renamed);
+        assert_eq!(changed.files[0].xy, "R.");
+        std::fs::write(dir.join(renamed), "a".repeat(2_000_000)).unwrap();
+        let big = read_git_snapshot(&path);
+        assert!(big.diff_lines.join("").contains("truncated"));
+
+        // Build an unmerged index record without changing any user Git config.
+        use std::io::Write;
+        let oid = run_git(&path, &["rev-parse", "HEAD:hello.txt"]).unwrap();
+        let mut index = Command::new("git")
+            .args(["-C", &path, "update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = index.stdin.take().unwrap();
+        for stage in 1..=3 {
+            writeln!(input, "100644 {} {}\tconflict path", oid.trim(), stage).unwrap();
+        }
+        drop(input);
+        assert!(index.wait().unwrap().success());
+        let conflict = read_git_snapshot(&path);
+        assert!(
+            conflict
+                .files
+                .iter()
+                .any(|s| s.xy == "UU" && s.path == "conflict path")
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert!(snap.is_repo);
         assert!(!snap.branch.is_empty());

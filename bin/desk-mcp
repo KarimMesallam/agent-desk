@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-DESK = os.environ.get("DESK_URL", "http://127.0.0.1:4475")
+DESK = os.environ.get("DESK_URL", "" if os.environ.get("DESK_HOME") else "http://127.0.0.1:4475").strip().rstrip("/")
 
 INSTRUCTIONS = """Desk is where the user sees what needs them across all their projects.
 - When you are blocked on something only the user can do outside this conversation (a password, a login, a DNS \
@@ -25,7 +25,7 @@ call `ready`.
 - For a choice between options, ask with your normal question tool, not these.
 - When you finish a directive that came with a Desk id, call `done` with that id.
 - When the user has to run something, put each command in `commands`, one runnable command per item, exactly as they would paste it: no prose, no "then:", no placeholders to edit. Say in `where` where to run them (for example "On your computer" or "On the remote server"). Prefer one command they can paste locally, such as ssh -t host 'sudo mkdir -p /opt/app && sudo chown user:user /opt/app', over "log in, then run".
-- When the user needs to run a local sudo or interactive command right now for this stream, call `open_terminal` with a single-line `cmd` and short `note` (opens the Desk TUI companion shell and stages the command for review; never auto-executes)."""
+- When the user needs to run a local sudo or interactive command right now for this stream, call `open_terminal` with a single-line `cmd` and short `note` (stages without executing). Pass `expect` (pipe-separated pattern) and/or `on_done: true` so Desk wakes this stream with the output once the user runs it, then end your turn without polling."""
 
 TEXT = {"type": "string"}
 TOOLS = [
@@ -115,7 +115,7 @@ TOOLS.append(
             "properties": {
                 "cmd": TEXT
                 | {
-                    "description": "Single-line command to stage in the terminal banner/prompt for the user to review and run (optional; join steps with &&)."
+                    "description": "Single-line command to stage in the terminal banner for manual paste for the user to review and run (optional; join steps with &&)."
                 },
                 "note": TEXT
                 | {
@@ -128,6 +128,14 @@ TOOLS.append(
                 "stream": TEXT
                 | {
                     "description": "Target stream id (optional; auto-detected from current tmux session/folder)."
+                },
+                "expect": TEXT
+                | {
+                    "description": "Optional case-insensitive pattern (`|` alternatives, `*` wildcards) to watch for in command output and auto-deliver back to this stream."
+                },
+                "on_done": {
+                    "type": "boolean",
+                    "description": "When true, auto-deliver the command's output and exit code back to this stream once the command finishes.",
                 },
             },
             "required": ["note"],
@@ -175,6 +183,8 @@ def file_with_desk(tool: str, given: dict) -> dict:
         if given.get(key)
     }
     body |= {"lane": LANES[tool], "pids": ancestors(os.getpid())}
+    if not DESK:
+        return said("Desk server disabled for this home.", True)
     request = urllib.request.Request(
         DESK + "/hooks/claude/errand",
         method="POST",
@@ -200,6 +210,8 @@ def report_done(given: dict) -> dict:
         "note": given.get("note"),
         "pids": ancestors(os.getpid()),
     }
+    if not DESK:
+        return said("Desk server disabled for this home.", True)
     request = urllib.request.Request(
         DESK + "/hooks/claude/done",
         method="POST",
@@ -239,6 +251,10 @@ def open_terminal(given: dict) -> dict:
         argv += ["--cmd", str(given["cmd"])]
     if given.get("cwd"):
         argv += ["--cwd", str(given["cwd"])]
+    if given.get("expect"):
+        argv += ["--expect", str(given["expect"])]
+    if given.get("on_done") is True:
+        argv.append("--on-done")
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False)
     except OSError as exc:

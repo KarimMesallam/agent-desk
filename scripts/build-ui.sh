@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cargo build --release --manifest-path "$ROOT/container/Cargo.toml"
+cargo build --locked --release --manifest-path "$ROOT/container/Cargo.toml"
 tmp="$ROOT/bin/desk-ui.partial.$$"
 cp "$ROOT/container/target/release/desk-ui" "$tmp"
 chmod 755 "$tmp"

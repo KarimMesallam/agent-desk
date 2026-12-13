@@ -10,10 +10,12 @@ import os
 import sys
 import urllib.request
 
-DESK = os.environ.get("DESK_URL", "http://127.0.0.1:4475")
+DESK = os.environ.get("DESK_URL", "" if os.environ.get("DESK_HOME") else "http://127.0.0.1:4475").strip().rstrip("/")
 
 
 def main() -> int:
+    if not DESK:
+        return 0
     try:
         event = json.load(sys.stdin)
         request = urllib.request.Request(

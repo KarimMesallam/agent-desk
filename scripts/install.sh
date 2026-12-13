@@ -22,25 +22,45 @@ if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
     LOCAL_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || true)"
 fi
 
+check_links() {
+    local name
+    for name in desk desk-ui desk-mcp desk-stop desk-ask desk-agy-hook; do
+        if [[ -e "$BIN_DIR/$name" || -L "$BIN_DIR/$name" ]]; then
+            if [[ ! -L "$BIN_DIR/$name" || "$(readlink "$BIN_DIR/$name")" != "$1/$name" ]]; then
+                echo "Refusing to replace existing command $BIN_DIR/$name" >&2
+                echo "Check the existing install first, or set AGENT_DESK_BIN_DIR to a different bin directory." >&2
+                exit 1
+            fi
+        fi
+    done
+}
+
 link_bins() {
     local src_bin="$1"
     mkdir -p "$BIN_DIR"
     for name in desk desk-ui desk-mcp desk-stop desk-ask desk-agy-hook; do
         if [[ -f "$src_bin/$name" ]]; then
             chmod 755 "$src_bin/$name"
-            ln -sfn "$src_bin/$name" "$BIN_DIR/$name"
+            [[ -L "$BIN_DIR/$name" ]] || ln -s "$src_bin/$name" "$BIN_DIR/$name"
         fi
     done
 }
 
 if [[ -n "$LOCAL_ROOT" && -f "$LOCAL_ROOT/bin/desk" && -f "$LOCAL_ROOT/container/Cargo.toml" ]]; then
     echo "Installing agent-desk from local checkout: $LOCAL_ROOT"
-    if [[ ! -x "$LOCAL_ROOT/bin/desk-ui" ]] || [[ "${AGENT_DESK_REBUILD:-0}" == "1" ]]; then
+    check_links "$LOCAL_ROOT/bin"
+    if [[ ! -x "$LOCAL_ROOT/bin/desk-ui" || "${AGENT_DESK_REBUILD:-0}" == "1" ]] ||
+       [[ -n "$(find "$LOCAL_ROOT/container/src" "$LOCAL_ROOT/container/Cargo.lock" "$LOCAL_ROOT/container/Cargo.toml" -newer "$LOCAL_ROOT/bin/desk-ui" -print -quit)" ]]; then
         need cargo
         "$LOCAL_ROOT/scripts/build-ui.sh"
     fi
     link_bins "$LOCAL_ROOT/bin"
 else
+    check_links "$INSTALL_DIR/bin"
+    if [[ -L "$INSTALL_DIR" ]] || [[ -d "$INSTALL_DIR" && -n "$(ls -A "$INSTALL_DIR")" ]]; then
+        echo "Existing installation at $INSTALL_DIR. Use desk update or select a new AGENT_DESK_HOME." >&2
+        exit 1
+    fi
     need curl
     need tar
     os="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -103,20 +123,26 @@ else
         echo "  actual:   $actual_sha" >&2
         exit 1
     fi
-    mkdir -p "$tmp/extracted"
-    tar -xzf "$tmp/$asset" -C "$tmp/extracted" --strip-components=1
-    mkdir -p "$INSTALL_DIR"
-    for sub in bin tmux skills; do
-        if [[ -d "$tmp/extracted/$sub" ]]; then
-            rm -rf "${INSTALL_DIR:?}/$sub"
-            mv "$tmp/extracted/$sub" "$INSTALL_DIR/$sub"
-        fi
-    done
-    for meta in LICENSE README.md VERSION; do
-        if [[ -f "$tmp/extracted/$meta" ]]; then
-            mv -f "$tmp/extracted/$meta" "$INSTALL_DIR/$meta"
-        fi
-    done
+    mkdir -p "$(dirname "$INSTALL_DIR")"
+    python3 - "$tmp/$asset" "$INSTALL_DIR" <<'PYTHON'
+import os, pathlib, sys, tarfile, tempfile
+target = pathlib.Path(sys.argv[2])
+with tempfile.TemporaryDirectory(dir=target.parent) as stage, tarfile.open(sys.argv[1]) as archive:
+    roots = set()
+    for item in archive:
+        path = pathlib.PurePosixPath(item.name)
+        if not path.parts or path.is_absolute() or ".." in path.parts or not (item.isfile() or item.isdir()):
+            raise SystemExit("Invalid release archive member")
+        roots.add(path.parts[0])
+    if len(roots) != 1:
+        raise SystemExit("Expected one release root")
+    archive.extractall(stage)
+    root = pathlib.Path(stage) / roots.pop()
+    for name in ("bin/desk","bin/desk-ui","bin/desk-mcp","bin/desk-stop","bin/desk-ask","bin/desk-agy-hook","tmux/desk.conf","skills/desk/SKILL.md","skills/desk/scripts/handoff","VERSION"):
+        if not (root / name).is_file():
+            raise SystemExit(f"Missing release file {name}")
+    os.replace(root,target)
+PYTHON
     link_bins "$INSTALL_DIR/bin"
 fi
 

@@ -3,6 +3,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::links::LinkHit;
 use crate::model::{AppState, ClickTarget, FocusTarget, HitRegion};
@@ -15,6 +16,8 @@ pub struct StageRenderOut {
     pub osc8_links: Vec<LinkHit>,
     pub skip_bidi_rects: Vec<Rect>,
     pub link_panes: Vec<(Rect, Option<String>)>,
+    /// Live Codex panes whose underlined label-only markdown links resolve via rollout transcripts.
+    pub codex_link_panes: Vec<(Rect, Option<String>)>,
     /// Inner pane rect of a skimmed (non-active) Rail preview so `ui/mod.rs` paints the grey veil.
     pub skim_rect: Option<Rect>,
     /// Read-only live capture target when skimming a running stream that isn't already warm in `PtyPool`.
@@ -41,43 +44,62 @@ pub fn render(
     for (view_idx, &slot_area) in slot_areas.iter().enumerate() {
         // In single-pane modes (Focus / Zen), always render `state.active_slot` even if multiple
         // slots remain in `state.slots`, so Stage and right Inspector can never desync.
-        let slot_idx = if total_slots == 1 { active_slot } else { view_idx };
+        let slot_idx = if total_slots == 1 {
+            active_slot
+        } else {
+            view_idx
+        };
 
-        state.hit_regions.push(HitRegion {
-            rect: slot_area,
-            target: ClickTarget::StageSlot(slot_idx),
-        });
-
-        let is_skim_slot = skim_stream_id.is_some() && (total_slots == 1 || slot_idx == active_slot);
+        let is_skim_slot =
+            skim_stream_id.is_some() && (total_slots == 1 || slot_idx == active_slot);
         let focused = !is_skim_slot && state.focus == FocusTarget::Stage(slot_idx);
         let stream_id = if is_skim_slot {
             skim_stream_id.map(str::to_string)
         } else {
             state.slots.get(slot_idx).cloned()
         };
-        let stream = stream_id.as_deref().and_then(|id| state.fleet.streams.get(id));
+        let stream = stream_id
+            .as_deref()
+            .and_then(|id| state.fleet.streams.get(id));
 
         let Some(stream) = stream else {
             let block = Block::default()
-                .title(Span::styled(" Desk Stage ", Style::default().fg(theme::QUIET)))
+                .title(Span::styled(
+                    " Desk Stage ",
+                    Style::default().fg(theme::QUIET),
+                ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(if focused { theme::AMBER } else { theme::LINE }))
                 .style(Style::default().bg(theme::GROUND));
             let inner = block.inner(slot_area);
+            state.hit_regions.push(HitRegion {
+                rect: slot_area,
+                target: ClickTarget::StageSlot(slot_idx, inner),
+            });
             frame.render_widget(block, slot_area);
-            let hint = Paragraph::new(vec![
-                Line::from(""),
-                Line::from(Span::styled(
+            let action = if state.fleet.projects.is_empty() {
+                "Alt+n Add project"
+            } else {
+                "Alt+n New stream"
+            };
+            let mut lines = Vec::new();
+            if inner.height > 2 {
+                lines.push(Line::from(""));
+            }
+            if inner.height > 1 {
+                lines.push(Line::from(Span::styled(
                     "No stream selected",
-                    Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    "Press Alt+n to start a stream, or click one in the Fleet Rail.",
-                    Style::default().fg(theme::QUIET),
-                )),
-            ])
-            .alignment(Alignment::Center);
+                    Style::default()
+                        .fg(theme::TEXT)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                action,
+                Style::default().fg(theme::AMBER),
+            )));
+            let hint = Paragraph::new(lines).alignment(Alignment::Center);
             frame.render_widget(hint, inner);
             continue;
         };
@@ -121,7 +143,11 @@ pub fn render(
         title_spans.push(Span::styled(
             stream.heading().to_string(),
             Style::default()
-                .fg(if is_skim_slot { theme::QUIET } else { theme::TEXT })
+                .fg(if is_skim_slot {
+                    theme::QUIET
+                } else {
+                    theme::TEXT
+                })
                 .add_modifier(Modifier::BOLD),
         ));
         title_spans.push(Span::styled(
@@ -134,10 +160,16 @@ pub fn render(
         title_spans.push(Span::styled(badge, badge_style));
 
         if let Some(dur) = stream.busy_duration_label() {
-            title_spans.push(Span::styled(format!(" {dur}"), Style::default().fg(theme::BLUE)));
+            title_spans.push(Span::styled(
+                format!(" {dur}"),
+                Style::default().fg(theme::BLUE),
+            ));
         }
         if let Some(wt) = &stream.worktree {
-            title_spans.push(Span::styled(format!(" ⎇ {wt}"), Style::default().fg(theme::MINT)));
+            title_spans.push(Span::styled(
+                format!(" ⎇ {wt}"),
+                Style::default().fg(theme::MINT),
+            ));
         } else if stream.is_open_live()
             && stream
                 .dir
@@ -170,6 +202,12 @@ pub fn render(
         };
 
         let mut right_spans: Vec<Span<'static>> = Vec::new();
+        let mut stage_queue_span: Option<(u16, u16)> = None;
+        let queued_for_stream = if is_skim_slot {
+            0
+        } else {
+            state.fleet.queued_count_for_stream(&stream.id)
+        };
         if is_skim_slot {
             right_spans.push(Span::styled(
                 " Preview · Enter: open · Esc: back ",
@@ -194,6 +232,25 @@ pub fn render(
                     .add_modifier(Modifier::BOLD),
             ));
         }
+        if queued_for_stream > 0 {
+            if !right_spans.is_empty() {
+                right_spans.push(Span::raw(" "));
+            }
+            let offset: u16 = right_spans
+                .iter()
+                .map(|s| s.content.chars().count() as u16)
+                .sum();
+            let pill = format!(" ✉ {queued_for_stream} ");
+            let pill_w = pill.chars().count() as u16;
+            right_spans.push(Span::styled(
+                pill,
+                Style::default()
+                    .fg(theme::GROUND)
+                    .bg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            stage_queue_span = Some((offset, pill_w));
+        }
         if total_slots > 1 {
             right_spans.push(Span::styled(
                 format!(" [{}/{}] ", slot_idx + 1, total_slots),
@@ -201,10 +258,19 @@ pub fn render(
             ));
         }
 
+        let right_total_w: u16 = right_spans
+            .iter()
+            .map(|s| s.content.chars().count() as u16)
+            .sum();
+
         let compact_edge = total_slots == 1 && frame.area().width < 85;
         let mut block = Block::default()
             .title(Line::from(title_spans))
-            .borders(if compact_edge { Borders::TOP } else { Borders::ALL })
+            .borders(if compact_edge {
+                Borders::TOP
+            } else {
+                Borders::ALL
+            })
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border_color))
             .style(Style::default().bg(theme::GROUND));
@@ -213,6 +279,26 @@ pub fn render(
         }
 
         let inner = block.inner(slot_area);
+        state.hit_regions.push(HitRegion {
+            rect: slot_area,
+            target: ClickTarget::StageSlot(slot_idx, inner),
+        });
+        if let Some((q_off, q_w)) = stage_queue_span
+            && slot_area.height > 0
+            && right_total_w > 0
+        {
+            let right_edge = slot_area
+                .x
+                .saturating_add(slot_area.width)
+                .saturating_sub(if compact_edge { 0 } else { 1 });
+            let pill_x = right_edge
+                .saturating_sub(right_total_w)
+                .saturating_add(q_off);
+            state.hit_regions.push(HitRegion {
+                rect: Rect::new(pill_x, slot_area.y, q_w, 1),
+                target: ClickTarget::StageQueue(stream.id.clone()),
+            });
+        }
         frame.render_widget(block, slot_area);
 
         if inner.width == 0 || inner.height == 0 {
@@ -223,6 +309,9 @@ pub fn render(
             out.skim_rect = Some(inner);
         } else {
             out.link_panes.push((inner, stream.dir.clone()));
+            if stream.is_open_live() && stream.agent == "codex" {
+                out.codex_link_panes.push((inner, stream.dir.clone()));
+            }
         }
         if stream.is_open_live() && crate::bidi::harness_handles_bidi_natively(&stream.agent) {
             out.skip_bidi_rects.push(inner);
@@ -257,13 +346,21 @@ pub fn render(
                             frame,
                             inner,
                             &format!("Skimming {}…", stream.id),
-                            stream.doing.as_deref().unwrap_or("Capturing live terminal…"),
+                            stream
+                                .doing
+                                .as_deref()
+                                .unwrap_or("Capturing live terminal…"),
                             "Press Enter to open · Esc to return to active stream.",
                         );
                     }
                 }
             } else if let Some(session_name) = session_opt {
-                match pty_pool.get_or_attach(&session_name, inner.width, inner.height, &pinned_sessions) {
+                match pty_pool.get_or_attach(
+                    &session_name,
+                    inner.width,
+                    inner.height,
+                    &pinned_sessions,
+                ) {
                     Ok(live) => {
                         if let Ok(term) = live.term.lock() {
                             out.osc8_links.extend(vt_render::render_term(
@@ -334,7 +431,10 @@ pub fn render(
                 frame,
                 inner,
                 &format!("{} runs in a bare terminal tab", stream.heading()),
-                stream.doing.as_deref().unwrap_or("Outside tmux — watch only until moved into Desk."),
+                stream
+                    .doing
+                    .as_deref()
+                    .unwrap_or("Outside tmux — watch only until moved into Desk."),
                 "Press Alt+x → M to move into Desk, or e to end the tab.",
             );
         } else {
@@ -391,6 +491,48 @@ fn render_skim_capture(frame: &mut Frame, area: Rect, captured: &Text<'static>) 
     frame.render_widget(Paragraph::new(slice), area);
 }
 
+fn compact_shell_cwd(cwd: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let home_trim = home.trim_end_matches('/');
+        if cwd == home_trim {
+            return "~".to_string();
+        }
+        if let Some(rest) = cwd.strip_prefix(home_trim)
+            && rest.starts_with('/')
+        {
+            return format!("~{rest}");
+        }
+    }
+    cwd.to_string()
+}
+
+fn truncate_cols(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = max_cols - 1;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
 pub fn render_companion_shell(
     frame: &mut Frame,
     area: Rect,
@@ -411,44 +553,120 @@ pub fn render_companion_shell(
     let shell_kind = state.shell_kind_overrides.get(&key).cloned();
     let banner = state.active_shell_banners.get(&key).cloned();
 
-    let shell_title = if shell_kind.as_deref() == Some("powershell") {
-        " PowerShell (Windows) "
+    let watch_status = pty_pool
+        .get_existing_shell(&key)
+        .and_then(|s| s.watch_status())
+        .or_else(|| {
+            state
+                .pending_shell_watch
+                .get(&key)
+                .and_then(|opt| opt.as_ref())
+                .map(|spec| crate::shell_watch::ShellWatchStatus {
+                    label: spec.badge_label(false),
+                    capturing: false,
+                })
+        });
+
+    let compact = frame.area().width < 85;
+    let border_w = if compact {
+        area.width as usize
+    } else {
+        area.width.saturating_sub(2) as usize
+    };
+    let right_hint = if focused {
+        if border_w >= 110 {
+            " Alt+e:send · Alt+l:agent · Alt+t:hide "
+        } else if border_w >= 80 {
+            " Alt+e:send · Alt+t:hide "
+        } else if border_w >= 46 {
+            " Alt+t:hide "
+        } else {
+            ""
+        }
+    } else if border_w >= 80 {
+        " Alt+t to focus "
+    } else if border_w >= 40 {
+        " Alt+t "
+    } else {
+        ""
+    };
+    let right_w = UnicodeWidthStr::width(right_hint);
+    let mut left_budget = border_w.saturating_sub(right_w + usize::from(right_w > 0));
+
+    let shell_title_raw = if shell_kind.as_deref() == Some("powershell") {
+        if compact {
+            " PowerShell "
+        } else {
+            " PowerShell (Windows) "
+        }
     } else {
         " Shell "
     };
-    let mut title_spans = vec![
-        Span::styled(
-            shell_title,
-            Style::default()
-                .fg(if focused { theme::AMBER } else { theme::MINT })
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" {cwd} "), Style::default().fg(theme::QUIET)),
-    ];
-    if banner.is_some() {
+    let shell_title = truncate_cols(shell_title_raw, left_budget);
+    left_budget = left_budget.saturating_sub(UnicodeWidthStr::width(shell_title.as_str()));
+
+    let mut title_spans = vec![Span::styled(
+        shell_title,
+        Style::default()
+            .fg(if focused { theme::AMBER } else { theme::MINT })
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    // Prepare optional status pill (watch status or agent-requested badge) and reserve its width
+    // so `cwd` + badge NEVER collide with the right-aligned shortcut hint.
+    let badge_spec: Option<(String, ratatui::style::Color)> = if let Some(ws) = &watch_status {
+        Some((
+            format!(" {} ", ws.label),
+            if ws.capturing {
+                theme::MINT
+            } else {
+                theme::AMBER
+            },
+        ))
+    } else if banner.is_some() {
+        Some((
+            if compact {
+                " ⌘ Agent ".to_string()
+            } else {
+                " ⌘ Agent requested ".to_string()
+            },
+            theme::AMBER,
+        ))
+    } else {
+        None
+    };
+
+    let display_cwd = compact_shell_cwd(&cwd);
+    let badge_w_planned = badge_spec
+        .as_ref()
+        .map(|(txt, _)| UnicodeWidthStr::width(txt.as_str()).min(left_budget))
+        .unwrap_or(0);
+    let cwd_budget = left_budget.saturating_sub(badge_w_planned);
+    if cwd_budget >= 4 {
+        let cwd_text = format!(
+            " {} ",
+            truncate_cols(&display_cwd, cwd_budget.saturating_sub(2))
+        );
+        left_budget = left_budget.saturating_sub(UnicodeWidthStr::width(cwd_text.as_str()));
+        title_spans.push(Span::styled(cwd_text, Style::default().fg(theme::QUIET)));
+    }
+    if let Some((badge_raw, bg)) = badge_spec
+        && left_budget >= 4
+    {
+        let inner_badge = truncate_cols(badge_raw.trim(), left_budget.saturating_sub(2));
+        let badge_text = format!(" {inner_badge} ");
         title_spans.push(Span::styled(
-            " ⌘ Agent requested ",
+            badge_text,
             Style::default()
                 .fg(theme::AMBER_INK)
-                .bg(theme::AMBER)
+                .bg(bg)
                 .add_modifier(Modifier::BOLD),
         ));
     }
 
-    let block = Block::default()
+    let mut block = Block::default()
         .title(Line::from(title_spans))
-        .title_top(
-            Line::from(Span::styled(
-                if focused {
-                    " Alt+l:agent · Alt+t:hide "
-                } else {
-                    " Alt+t to focus "
-                },
-                Style::default().fg(theme::MUTED),
-            ))
-            .alignment(Alignment::Right),
-        )
-        .borders(if frame.area().width < 85 { Borders::TOP } else { Borders::ALL })
+        .borders(if compact { Borders::TOP } else { Borders::ALL })
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if focused {
             theme::AMBER
@@ -458,12 +676,36 @@ pub fn render_companion_shell(
             theme::LINE
         }))
         .style(Style::default().bg(theme::GROUND));
+    if !right_hint.is_empty() {
+        block = block.title_top(
+            Line::from(Span::styled(
+                right_hint,
+                Style::default().fg(theme::MUTED).bg(theme::GROUND),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
+        state.hit_regions.push(HitRegion {
+            rect: area,
+            target: ClickTarget::CompanionShell(inner),
+        });
         return Vec::new();
     }
+
+    let has_banner_row = banner.is_some() && inner.height >= 3;
+    let pty_area_pre = if has_banner_row {
+        Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1)
+    } else {
+        inner
+    };
+    state.hit_regions.push(HitRegion {
+        rect: area,
+        target: ClickTarget::CompanionShell(pty_area_pre),
+    });
 
     let pty_area = if let Some(req) = &banner
         && inner.height >= 3
@@ -473,9 +715,26 @@ pub fn render_companion_shell(
 
         let sanitized = req.sanitized_cmd();
         let has_cmd = !sanitized.is_empty();
-        let paste_label = if has_cmd { " [Paste Alt+y] " } else { "" };
+        let banner_compact = inner.width < 85;
+        let paste_label = if !has_cmd {
+            ""
+        } else if banner_compact {
+            " [Paste] "
+        } else {
+            " [Paste Alt+y] "
+        };
+        let send_label = if inner.width < 46 {
+            ""
+        } else if banner_compact {
+            " [Send] "
+        } else {
+            " [Send Alt+e] "
+        };
         let dismiss_label = " [×] ";
-        let right_w = (paste_label.chars().count() + dismiss_label.chars().count()) as u16;
+        let paste_w = UnicodeWidthStr::width(paste_label) as u16;
+        let send_w = UnicodeWidthStr::width(send_label) as u16;
+        let dis_w = UnicodeWidthStr::width(dismiss_label) as u16;
+        let right_w = paste_w + send_w + dis_w;
 
         let mut left_text = String::from(" ⌘ ");
         if !req.note.is_empty() {
@@ -488,15 +747,9 @@ pub fn render_companion_shell(
             left_text.push_str(&sanitized);
         }
         let max_left = inner.width.saturating_sub(right_w + 1) as usize;
-        let truncated_left: String = if left_text.chars().count() > max_left && max_left > 1 {
-            let mut s: String = left_text.chars().take(max_left - 1).collect();
-            s.push('…');
-            s
-        } else {
-            left_text
-        };
-        let pad = (inner.width as usize)
-            .saturating_sub(truncated_left.chars().count() + right_w as usize);
+        let truncated_left = truncate_cols(&left_text, max_left);
+        let left_w = UnicodeWidthStr::width(truncated_left.as_str());
+        let pad = (inner.width as usize).saturating_sub(left_w + right_w as usize);
 
         let mut spans = vec![
             Span::styled(
@@ -507,13 +760,13 @@ pub fn render_companion_shell(
             ),
             Span::raw(" ".repeat(pad)),
         ];
+        let mut btn_x = banner_rect.x + banner_rect.width.saturating_sub(right_w);
         if has_cmd {
-            let paste_w = paste_label.chars().count() as u16;
-            let paste_x = banner_rect.x + banner_rect.width.saturating_sub(right_w);
             state.hit_regions.push(HitRegion {
-                rect: Rect::new(paste_x, banner_rect.y, paste_w, 1),
+                rect: Rect::new(btn_x, banner_rect.y, paste_w, 1),
                 target: ClickTarget::ShellPasteCmd,
             });
+            btn_x = btn_x.saturating_add(paste_w);
             spans.push(Span::styled(
                 paste_label,
                 Style::default()
@@ -522,7 +775,19 @@ pub fn render_companion_shell(
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        let dis_w = dismiss_label.chars().count() as u16;
+        if !send_label.is_empty() {
+            state.hit_regions.push(HitRegion {
+                rect: Rect::new(btn_x, banner_rect.y, send_w, 1),
+                target: ClickTarget::ShellSendOutput,
+            });
+            spans.push(Span::styled(
+                send_label,
+                Style::default()
+                    .fg(theme::TEXT)
+                    .bg(theme::RAISED)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         let dis_x = banner_rect.x + banner_rect.width.saturating_sub(dis_w);
         state.hit_regions.push(HitRegion {
             rect: Rect::new(dis_x, banner_rect.y, dis_w, 1),
@@ -550,12 +815,24 @@ pub fn render_companion_shell(
         pty_area.height,
     ) {
         Ok(shell) => {
+            if let Some(opt_spec) = state.pending_shell_watch.remove(&key) {
+                match opt_spec {
+                    Some(spec) => shell.arm_watch(spec),
+                    None => shell.disarm_watch(),
+                }
+            }
             if let Ok(term) = shell.term.lock() {
                 return vt_render::render_term(&*term, pty_area, frame.buffer_mut(), focused);
             }
         }
         Err(err) => {
-            render_status_card(frame, pty_area, "Shell error", &err, "Press Alt+t to close.");
+            render_status_card(
+                frame,
+                pty_area,
+                "Shell error",
+                &err,
+                "Press Alt+t to close.",
+            );
         }
     }
     Vec::new()
@@ -566,14 +843,22 @@ fn render_status_card(frame: &mut Frame, area: Rect, title: &str, body: &str, hi
     let mut lines = vec![Line::from(""); pad_top as usize];
     lines.push(Line::from(Span::styled(
         title.to_string(),
-        Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(theme::TEXT)
+            .add_modifier(Modifier::BOLD),
     )));
     if !body.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(body.to_string(), Style::default().fg(theme::QUIET))));
+        lines.push(Line::from(Span::styled(
+            body.to_string(),
+            Style::default().fg(theme::QUIET),
+        )));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(hint.to_string(), Style::default().fg(theme::AMBER))));
+    lines.push(Line::from(Span::styled(
+        hint.to_string(),
+        Style::default().fg(theme::AMBER),
+    )));
 
     frame.render_widget(
         Paragraph::new(lines)

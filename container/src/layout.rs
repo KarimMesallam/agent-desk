@@ -139,17 +139,27 @@ pub fn compute_shell(
     let want_rail = show_rail && default_rail > 0;
     let want_inspector = show_inspector
         && (default_inspector > 0
-            || (bp == Breakpoint::L && mode == WorkspaceMode::Focus && prefs.inspector_width.is_some()));
+            || (bp == Breakpoint::L
+                && mode == WorkspaceMode::Focus
+                && prefs.inspector_width.is_some()));
 
     let min_stage = 30u16;
     let mut rail_width = if want_rail {
-        let max_rail = area.width.saturating_sub(min_stage).min(area.width / 2).max(18);
+        let max_rail = area
+            .width
+            .saturating_sub(min_stage)
+            .min(area.width / 2)
+            .max(18);
         prefs.rail_width.unwrap_or(default_rail).clamp(18, max_rail)
     } else {
         0
     };
     let mut inspector_width = if want_inspector {
-        let base = if default_inspector > 0 { default_inspector } else { 48 };
+        let base = if default_inspector > 0 {
+            default_inspector
+        } else {
+            48
+        };
         let max_insp = area
             .width
             .saturating_sub(rail_width)
@@ -172,7 +182,9 @@ pub fn compute_shell(
         let take_insp = overflow.min(inspector_width.saturating_sub(24));
         inspector_width -= take_insp;
         let rem = overflow - take_insp;
-        rail_width = rail_width.saturating_sub(rem).max(if want_rail { 18 } else { 0 });
+        rail_width = rail_width
+            .saturating_sub(rem)
+            .max(if want_rail { 18 } else { 0 });
     }
 
     let mut constraints = Vec::new();
@@ -205,7 +217,8 @@ pub fn compute_shell(
         None
     };
 
-    let (stage_area, companion_shell) = split_companion_shell(main_area, show_shell, prefs.shell_height);
+    let (stage_area, companion_shell) =
+        split_companion_shell(main_area, show_shell, prefs.shell_height);
 
     let effective_slots = match mode {
         WorkspaceMode::Focus => 1,
@@ -245,7 +258,11 @@ pub fn compute_shell(
     }
 }
 
-fn split_companion_shell(area: Rect, show_shell: bool, custom_height: Option<u16>) -> (Rect, Option<Rect>) {
+fn split_companion_shell(
+    area: Rect,
+    show_shell: bool,
+    custom_height: Option<u16>,
+) -> (Rect, Option<Rect>) {
     if !show_shell || area.height < 14 {
         return (area, None);
     }
@@ -276,7 +293,13 @@ pub fn wall_grid(area: Rect, desired_cols: Option<usize>) -> (usize, usize, Vec<
     };
     let cols = desired_cols.unwrap_or(default_cols).clamp(1, max_cols);
     let rows = match area.height {
-        48.. => if cols >= 4 { 3 } else { 2 },
+        48.. => {
+            if cols >= 4 {
+                3
+            } else {
+                2
+            }
+        }
         26..=47 => 2,
         _ => 1,
     };

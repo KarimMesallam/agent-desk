@@ -159,6 +159,34 @@ class Server(unittest.TestCase):
             ],
         )
 
+        with mock.patch.object(mcp.subprocess, "run", return_value=fake_run) as run_mock2:
+            result2 = ask(
+                "tools/call",
+                {
+                    "name": "open_terminal",
+                    "arguments": {
+                        "note": "Save token",
+                        "cmd": "my-auth-cli",
+                        "expect": "Accepted|OK",
+                        "on_done": True,
+                    },
+                },
+            )["result"]
+        self.assertFalse(result2["isError"])
+        self.assertEqual(
+            run_mock2.call_args[0][0][1:],
+            [
+                "shell",
+                "--note",
+                "Save token",
+                "--cmd",
+                "my-auth-cli",
+                "--expect",
+                "Accepted|OK",
+                "--on-done",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

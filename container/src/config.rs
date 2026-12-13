@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::theme;
 
 pub const DEFAULT_AGENTS: [&str; 6] = ["claude", "agy", "codex", "gemini", "opencode", "pi"];
-pub const DEFAULT_SWITCHABLE: [&str; 5] = ["claude", "codex", "agy", "gemini", "pi"];
+pub const DEFAULT_SWITCHABLE: [&str; 6] = ["claude", "codex", "agy", "opencode", "gemini", "pi"];
 pub const PROJECT_COLOR_CHOICES: [&str; 6] = ["auto", "mint", "blue", "rose", "amber", "coral"];
 pub const BIDI_MODES: [&str; 3] = ["auto", "on", "off"];
 pub const CODE_OPENERS: [&str; 2] = ["browser", "editor"];
@@ -334,8 +334,8 @@ impl FilesConfig {
 }
 
 pub const DEFAULT_VOICE_PROVIDER: &str = "openrouter";
-pub const DEFAULT_VOICE_MODEL_OPENROUTER: &str = "google/gemini-2.5-flash-lite";
-pub const DEFAULT_VOICE_MODEL_GEMINI: &str = "gemini-2.5-flash-lite";
+pub const DEFAULT_VOICE_MODEL_OPENROUTER: &str = "google/gemini-3.8-flash";
+pub const DEFAULT_VOICE_MODEL_GEMINI: &str = "gemini-2.5-flash";
 pub const DEFAULT_VOICE_LANGUAGE: &str = "auto";
 pub const DEFAULT_VOICE_MAX_SECS: u32 = 120;
 
@@ -353,13 +353,20 @@ pub struct VoiceConfig {
         deserialize_with = "deserialize_opt_string"
     )]
     pub provider: Option<String>,
-    /// Model ID, e.g. `google/gemini-2.5-flash-lite` or `google/gemini-2.5-flash`.
+    /// Model ID, e.g. `google/gemini-3.8-flash` or `gemini-2.5-flash`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_opt_string"
     )]
     pub model: Option<String>,
+    /// Optional model ID for per-project vocabulary seeding (default: `deepseek/deepseek-v4.1-flash-1017`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub vocab_model: Option<String>,
     /// Optional API key override (when unset, falls back to `$OPENROUTER_API_KEY` / `$GEMINI_API_KEY`).
     #[serde(
         default,
@@ -408,6 +415,7 @@ impl Default for VoiceConfig {
             enabled: true,
             provider: None,
             model: None,
+            vocab_model: None,
             api_key: None,
             language: None,
             vocabulary: None,
@@ -420,10 +428,15 @@ impl Default for VoiceConfig {
 }
 
 impl VoiceConfig {
+    pub fn enabled_option(&self, option: &str) -> bool {
+        self.extra.get(option).and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
     pub fn is_default(&self) -> bool {
         self.enabled
             && self.provider.is_none()
             && self.model.is_none()
+            && self.vocab_model.is_none()
             && self.api_key.is_none()
             && self.language.is_none()
             && self.vocabulary.is_none()
@@ -446,7 +459,12 @@ impl VoiceConfig {
     }
 
     pub fn effective_model(&self) -> String {
-        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(m) = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return m.to_string();
         }
         if self.effective_provider() == "gemini" {
@@ -473,7 +491,12 @@ impl VoiceConfig {
 
     /// Resolve API key + human-readable source label (`"config"`, `"$OPENROUTER_API_KEY"`, etc.).
     pub fn resolved_api_key(&self) -> Option<(String, &'static str)> {
-        if let Some(k) = self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(k) = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some((k.to_string(), "config"));
         }
         if self.effective_provider() == "gemini" {
@@ -583,7 +606,12 @@ pub fn config_file() -> Option<PathBuf> {
         std::env::var("HOME")
             .ok()
             .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join(".config").join("desk").join("config.json"))
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("desk")
+                    .join("config.json")
+            })
     }
 }
 
@@ -599,8 +627,13 @@ fn projects_target_file() -> Option<PathBuf> {
 }
 
 pub fn parse_config_strict(raw: &str) -> Result<UserConfig, String> {
-    serde_json::from_str::<UserConfig>(raw)
-        .map_err(|e| format!("Invalid config.json (line {}, col {}): {e}", e.line(), e.column()))
+    serde_json::from_str::<UserConfig>(raw).map_err(|e| {
+        format!(
+            "Invalid config.json (line {}, col {}): {e}",
+            e.line(),
+            e.column()
+        )
+    })
 }
 
 fn read_disk_config(path: &Path) -> Result<Option<UserConfig>, String> {
@@ -673,8 +706,9 @@ pub fn reload_from_disk() -> Result<UserConfig, String> {
 }
 
 fn cleanup_for_save(cfg: &mut UserConfig) {
-    cfg.harnesses
-        .retain(|k, v| !k.trim().is_empty() && (!DEFAULT_AGENTS.contains(&k.as_str()) || !v.is_empty()));
+    cfg.harnesses.retain(|k, v| {
+        !k.trim().is_empty() && (!DEFAULT_AGENTS.contains(&k.as_str()) || !v.is_empty())
+    });
     cfg.project_colors
         .retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty() && v.trim() != "auto");
     if cfg.update_check == Some(true) {
@@ -700,6 +734,7 @@ where
     F: FnOnce(&mut UserConfig) -> Result<(), String>,
 {
     if let Some(path) = config_file() {
+        let _guard = crate::persist::lock_file(&path.with_file_name(".config.lock"))?;
         let mut cfg = read_disk_config(&path)?.unwrap_or_default();
         mutate(&mut cfg)?;
         cleanup_for_save(&mut cfg);
@@ -726,6 +761,7 @@ where
         mutator(&mut map)?;
         return Ok(map);
     };
+    let _guard = crate::persist::lock_file(&path.with_file_name(".config.lock"))?;
     let mut map: BTreeMap<String, String> = match std::fs::read_to_string(&path) {
         Ok(raw) if raw.trim().is_empty() => BTreeMap::new(),
         Ok(raw) => serde_json::from_str(&raw)
@@ -747,7 +783,6 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
         }
         _ => path.to_path_buf(),
     };
-    let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
@@ -756,11 +791,8 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
         .map_err(|e| format!("Could not serialize JSON: {e}"))?;
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
     let partial = target.with_extension(format!("partial.{}.{seq}", std::process::id()));
-    std::fs::write(&partial, format!("{json}\n"))
+    crate::persist::write_private(&partial, format!("{json}\n").as_bytes())
         .map_err(|e| format!("Could not write {}: {e}", partial.display()))?;
-    if let Some(perms) = existing_perms {
-        let _ = std::fs::set_permissions(&partial, perms);
-    }
     if let Err(e) = std::fs::rename(&partial, &target) {
         let _ = std::fs::remove_file(&partial);
         return Err(format!("Could not replace {}: {e}", target.display()));
@@ -810,13 +842,16 @@ impl UserConfig {
     }
 
     pub fn switchable_agents(&self) -> Vec<String> {
-        let mut agents: Vec<String> = DEFAULT_SWITCHABLE.iter().map(|s| (*s).to_string()).collect();
+        let mut agents: Vec<String> = DEFAULT_SWITCHABLE
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         let mut extras: Vec<String> = self
             .harnesses
             .iter()
             .filter(|(k, c)| {
                 (c.claude_like == Some(true)
-                    || (c.opencode_like == Some(true) && k.as_str() != "opencode")
+                    || c.opencode_like == Some(true)
                     || c.gemini_like == Some(true)
                     || c.pi_like == Some(true)
                     || c.switchable == Some(true))
@@ -879,10 +914,7 @@ impl UserConfig {
     }
 
     pub fn harness_is_claude_like(&self, agent: &str) -> bool {
-        self.harnesses
-            .get(agent)
-            .and_then(|c| c.claude_like)
-            == Some(true)
+        self.harnesses.get(agent).and_then(|c| c.claude_like) == Some(true)
     }
 
     pub fn harness_is_opencode_like(&self, agent: &str) -> bool {
@@ -986,7 +1018,11 @@ impl UserConfig {
             "pi" => "pi".to_string(),
             other => {
                 let short: String = other.chars().take(2).collect();
-                if short.is_empty() { "??".to_string() } else { short }
+                if short.is_empty() {
+                    "??".to_string()
+                } else {
+                    short
+                }
             }
         }
     }
@@ -1041,9 +1077,14 @@ impl UserConfig {
     }
 
     pub fn update_check_env_disabled() -> bool {
-        std::env::var("DESK_NO_UPDATE_CHECK").ok().is_some_and(|raw| {
-            matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-        })
+        std::env::var("DESK_NO_UPDATE_CHECK")
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            })
     }
 
     pub fn effective_update_check(&self) -> bool {
@@ -1155,8 +1196,7 @@ pub fn move_project_in_order(
 pub fn remove_project_metadata(name: &str) -> Option<UserConfig> {
     if let Some(path) = config_file() {
         let disk = read_disk_config(&path).ok().flatten()?;
-        if !disk.project_colors.contains_key(name)
-            && !disk.project_order.iter().any(|p| p == name)
+        if !disk.project_colors.contains_key(name) && !disk.project_order.iter().any(|p| p == name)
         {
             return Some(disk);
         }
@@ -1400,7 +1440,10 @@ mod tests {
     #[test]
     fn default_config_uses_standard_four_harnesses_without_gpu_slot() {
         let cfg = UserConfig::default();
-        assert_eq!(cfg.configured_agents(), vec!["claude", "agy", "codex", "gemini", "opencode", "pi"]);
+        assert_eq!(
+            cfg.configured_agents(),
+            vec!["claude", "agy", "codex", "gemini", "opencode", "pi"]
+        );
         assert_eq!(cfg.effective_default_agent(), "claude");
         assert!(!cfg.default_worktree);
         assert!(cfg.harness_supports_worktree("claude"));
@@ -1460,9 +1503,15 @@ mod tests {
         assert!(!cfg.default_worktree);
         assert_eq!(cfg.effective_bidi_mode(), "off");
         assert_eq!(cfg.effective_code_opener(), "editor");
-        assert_eq!(cfg.files.editor_cmd.as_deref(), Some("code -g {path}:{line}"));
+        assert_eq!(
+            cfg.files.editor_cmd.as_deref(),
+            Some("code -g {path}:{line}")
+        );
         assert_eq!(cfg.project_color_override("webapp"), Some(theme::ROSE));
-        assert_eq!(cfg.project_color_override("api"), Some(Color::Rgb(0x12, 0xAB, 0x34)));
+        assert_eq!(
+            cfg.project_color_override("api"),
+            Some(Color::Rgb(0x12, 0xAB, 0x34))
+        );
         assert_eq!(cfg.project_color_override("unknown"), None);
         assert_eq!(
             cfg.harnesses["local-llm"].extra_args,
@@ -1471,13 +1520,24 @@ mod tests {
         assert!(cfg.configured_agents().contains(&"local-llm".to_string()));
         assert_eq!(
             cfg.switchable_agents(),
-            vec!["claude", "codex", "agy", "gemini", "pi", "local-llm"]
+            vec![
+                "claude",
+                "codex",
+                "agy",
+                "opencode",
+                "gemini",
+                "pi",
+                "local-llm"
+            ]
         );
         assert!(cfg.harness_supports_worktree("local-llm"));
         assert!(cfg.harness_native_bidi("local-llm"));
         assert!(cfg.harness_is_gpu_slot("local-llm"));
         assert!(cfg.has_gpu_harness());
-        assert_eq!(cfg.gpu_harnesses(), vec![("local-llm".into(), "Local GPU".into())]);
+        assert_eq!(
+            cfg.gpu_harnesses(),
+            vec![("local-llm".into(), "Local GPU".into())]
+        );
         assert_eq!(cfg.harness_tag("local-llm"), "lg");
         assert!(!cfg.sound.enabled);
         assert!((cfg.sound.volume - 0.6).abs() < 1e-5);
@@ -1487,7 +1547,10 @@ mod tests {
         let serialized = serde_json::to_string_pretty(&cfg).unwrap();
         let reparsed = parse_config_strict(&serialized).unwrap();
         assert_eq!(reparsed, cfg);
-        assert_eq!(reparsed.extra.get("future_unknown_key"), Some(&serde_json::json!(42)));
+        assert_eq!(
+            reparsed.extra.get("future_unknown_key"),
+            Some(&serde_json::json!(42))
+        );
         assert_eq!(
             reparsed.sound.extra.get("future_sound_opt"),
             Some(&serde_json::json!("chime2"))
@@ -1512,10 +1575,23 @@ mod tests {
                 }
             }
         }"##;
-        let loose = parse_config_strict(loose_raw).expect("loose env and wall_trim_bottom must parse");
+        let loose =
+            parse_config_strict(loose_raw).expect("loose env and wall_trim_bottom must parse");
         assert_eq!(loose.harness_wall_trim_bottom("local-oc"), 3);
-        assert_eq!(loose.harnesses["local-oc"].env.get("PORT").map(String::as_str), Some("8081"));
-        assert_eq!(loose.harnesses["local-oc"].env.get("DEBUG").map(String::as_str), Some("true"));
+        assert_eq!(
+            loose.harnesses["local-oc"]
+                .env
+                .get("PORT")
+                .map(String::as_str),
+            Some("8081")
+        );
+        assert_eq!(
+            loose.harnesses["local-oc"]
+                .env
+                .get("DEBUG")
+                .map(String::as_str),
+            Some("true")
+        );
         assert_eq!(loose.harness_tag("local-oc"), "⚡oc");
         assert_eq!(loose.harness_display_label("local-oc"), "OpenCode (Local)");
         assert_eq!(loose.harness_display_label("claude"), "Claude");
@@ -1558,9 +1634,15 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(saved.project_colors.get("webapp").map(String::as_str), Some("mint"));
         assert_eq!(
-            saved.harnesses.get("local").and_then(|h| h.binary.as_deref()),
+            saved.project_colors.get("webapp").map(String::as_str),
+            Some("mint")
+        );
+        assert_eq!(
+            saved
+                .harnesses
+                .get("local")
+                .and_then(|h| h.binary.as_deref()),
             Some("my-llm")
         );
         assert!((saved.sound.volume - 0.5).abs() < 1e-5);
@@ -1593,7 +1675,12 @@ mod tests {
         .unwrap();
 
         // Symlink itself must still be a symlink, target must contain updated JSON, mode kept.
-        assert!(std::fs::symlink_metadata(&link_cfg).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link_cfg)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let target_raw = std::fs::read_to_string(&real_cfg).unwrap();
         let parsed = parse_config_strict(&target_raw).unwrap();
         assert_eq!(parsed.default_agent.as_deref(), Some("codex"));
@@ -1637,8 +1724,14 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert!(err.contains("Invalid projects.json"), "unexpected err: {err}");
-        assert_eq!(std::fs::read_to_string(&proj_path).unwrap(), broken_projects);
+        assert!(
+            err.contains("Invalid projects.json"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&proj_path).unwrap(),
+            broken_projects
+        );
 
         set_test_config_path(None);
         set_test_projects_path(None);

@@ -122,7 +122,10 @@ pub fn render(
 
         let mut header = vec![Span::raw(" ")];
         if let Some(n) = stream.number {
-            header.push(Span::styled(format!("#{n} "), Style::default().fg(theme::QUIET)));
+            header.push(Span::styled(
+                format!("#{n} "),
+                Style::default().fg(theme::QUIET),
+            ));
         }
         header.push(Span::styled(
             stream.project.clone(),
@@ -133,7 +136,9 @@ pub fn render(
         header.push(Span::styled("/", Style::default().fg(theme::MUTED)));
         header.push(Span::styled(
             stream.heading().to_string(),
-            Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::TEXT)
+                .add_modifier(Modifier::BOLD),
         ));
         header.push(Span::styled(
             format!(" [{}]", theme::harness_tag(&stream.agent)),
@@ -142,7 +147,9 @@ pub fn render(
         if stream.is_open_live() && state.draft_streams.contains(&stream.id) {
             header.push(Span::styled(
                 " ✎",
-                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
             ));
         }
         if stream.attached {
@@ -163,7 +170,8 @@ pub fn render(
         let (badge, badge_style) = theme::state_badge(label, fin_mins, state.spinner_frame);
         let mut right: Vec<Span<'static>> = Vec::new();
         let captured_opt = state.wall_tiles.get(&stream.id);
-        let cleaned_capture = captured_opt.map(|txt| clean_wall_capture_for(txt, Some(&stream.agent)));
+        let cleaned_capture =
+            captured_opt.map(|txt| clean_wall_capture_for(txt, Some(&stream.agent)));
         if let Some((_, Some(ctx_pct))) = &cleaned_capture {
             let pct_color = if *ctx_pct >= 90 {
                 theme::CORAL
@@ -181,7 +189,10 @@ pub fn render(
         }
         right.push(Span::styled(badge, badge_style));
         if let Some(dur) = stream.busy_duration_label() {
-            right.push(Span::styled(format!(" {dur}"), Style::default().fg(theme::BLUE)));
+            right.push(Span::styled(
+                format!(" {dur}"),
+                Style::default().fg(theme::BLUE),
+            ));
         }
         right.push(Span::raw(" "));
 
@@ -287,7 +298,9 @@ pub fn render(
         let block = Block::default()
             .title(Span::styled(
                 format!(" Quick send → {target_id} (Enter: send · Esc: cancel) "),
-                Style::default().fg(theme::AMBER).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme::AMBER)
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -547,7 +560,10 @@ fn is_box_rule_line(s: &str) -> bool {
     let mut rule_chars = 0usize;
     let mut non_ws = 0usize;
     for ch in s.chars() {
-        if matches!(ch, '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘') {
+        if matches!(
+            ch,
+            '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
+        ) {
             rule_chars += 1;
             non_ws += 1;
         } else if !ch.is_whitespace() {
@@ -585,12 +601,17 @@ fn prompt_box_has_draft(lines: &[Line<'static>], plains: &[String]) -> bool {
         // Ignore Claude Code's dim/muted `Try "..."` placeholder suggestions.
         if rest.starts_with("Try \"") || rest.starts_with("Type a message") {
             let all_dim_or_muted = line.spans.iter().all(|sp| {
-                let t = sp.content.trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}' || matches!(c, '❯' | '>' | '›'));
+                let t = sp.content.trim_matches(|c: char| {
+                    c.is_whitespace() || c == '\u{a0}' || matches!(c, '❯' | '>' | '›')
+                });
                 t.is_empty()
                     || sp.style.add_modifier.contains(Modifier::DIM)
                     || matches!(
                         sp.style.fg,
-                        Some(ratatui::style::Color::DarkGray | ratatui::style::Color::Indexed(8 | 238..=248))
+                        Some(
+                            ratatui::style::Color::DarkGray
+                                | ratatui::style::Color::Indexed(8 | 238..=248)
+                        )
                     )
             });
             if all_dim_or_muted {
@@ -644,7 +665,10 @@ fn opencode_box_has_draft(lines: &[Line<'static>], plains: &[String]) -> bool {
                 || sp.style.add_modifier.contains(Modifier::DIM)
                 || matches!(
                     sp.style.fg,
-                    Some(ratatui::style::Color::DarkGray | ratatui::style::Color::Indexed(8 | 238..=248))
+                    Some(
+                        ratatui::style::Color::DarkGray
+                            | ratatui::style::Color::Indexed(8 | 238..=248)
+                    )
                 )
         });
         if all_dim_or_muted {
@@ -720,10 +744,7 @@ fn extract_ctx_pct(tail: &[String], agent: Option<&str>) -> Option<u8> {
         if agent.is_some_and(crate::config::harness_is_pi_like) {
             for tok in t.split_whitespace() {
                 if let Some((pct_part, win)) = tok.split_once("%/") {
-                    let win_ok = win
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_digit())
+                    let win_ok = win.chars().next().is_some_and(|c| c.is_ascii_digit())
                         && (win.contains('k') || win.contains('K') || win.contains('M'));
                     let whole = pct_part.split('.').next().unwrap_or("");
                     if win_ok
@@ -829,7 +850,11 @@ mod tests {
         let (cleaned_d, pct_d) = clean_wall_capture(&with_draft);
         assert_eq!(pct_d, Some(20));
         let rendered_d: Vec<String> = cleaned_d.iter().map(line_plain).collect();
-        assert!(rendered_d.iter().any(|l| l.contains("now add snow particles")));
+        assert!(
+            rendered_d
+                .iter()
+                .any(|l| l.contains("now add snow particles"))
+        );
         assert!(!rendered_d.iter().any(|l| l.contains("Build · Local Model")));
     }
 

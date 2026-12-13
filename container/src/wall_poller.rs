@@ -44,18 +44,18 @@ pub fn spawn_wall_poller(
             let mut hashes: HashMap<String, u64> = HashMap::new();
             let mut last_polled: HashMap<String, Instant> = HashMap::new();
 
-            let apply_plan =
-                |cur: &mut WallPlan, next: WallPlan, polled: &mut HashMap<String, Instant>| {
-                    let prev_ids: Vec<String> =
-                        cur.targets.iter().map(|t| t.stream_id.clone()).collect();
-                    *cur = next;
-                    // Retain poll timestamps only for targets that remained continuously visible,
-                    // so newly hovered skim previews or newly paged Wall tiles capture immediately.
-                    polled.retain(|k, _| {
-                        prev_ids.iter().any(|p| p == k)
-                            && cur.targets.iter().any(|t| &t.stream_id == k)
-                    });
-                };
+            let apply_plan = |cur: &mut WallPlan,
+                              next: WallPlan,
+                              polled: &mut HashMap<String, Instant>| {
+                let prev_ids: Vec<String> =
+                    cur.targets.iter().map(|t| t.stream_id.clone()).collect();
+                *cur = next;
+                // Retain poll timestamps only for targets that remained continuously visible,
+                // so newly hovered skim previews or newly paged Wall tiles capture immediately.
+                polled.retain(|k, _| {
+                    prev_ids.iter().any(|p| p == k) && cur.targets.iter().any(|t| &t.stream_id == k)
+                });
+            };
 
             loop {
                 if !plan.active || plan.targets.is_empty() {

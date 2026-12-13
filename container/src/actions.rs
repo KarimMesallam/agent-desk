@@ -45,6 +45,9 @@ pub enum ActionCmd {
     RestoreAllStopped {
         ids: Vec<String>,
     },
+    ResumeInterrupted {
+        ids: Vec<String>,
+    },
     ReloadStream {
         id: String,
         force: bool,
@@ -86,6 +89,15 @@ pub enum ActionCmd {
         id: String,
         stream_id: String,
     },
+    /// Say yes to Phoenix's plan-limit switch proposal for a stream.
+    ApproveSwitch {
+        stream_id: String,
+        model: Option<String>,
+    },
+    /// Say no to it; Phoenix waits six hours before proposing again.
+    DismissSwitch {
+        stream_id: String,
+    },
     SendDirective {
         text: String,
         streams: Vec<String>,
@@ -96,6 +108,12 @@ pub enum ActionCmd {
     MarkSeen(String),
     /// Quietly delete a consumed `desk shell` request file in the background.
     ConsumeShellRequest(String),
+    /// Deliver captured companion shell output back to the requesting agent stream (`desk send`).
+    DeliverShellOutput {
+        stream_id: String,
+        launch: Option<String>,
+        text: String,
+    },
     /// Refresh per-harness consumption (`desk usage --json [--refresh]`).
     RefreshUsage {
         force_refresh: bool,
@@ -214,12 +232,14 @@ fn run_desk(bin: &str, args: &[String]) -> Result<String, String> {
     let stderr = String::from_utf8_lossy(&out.stderr)
         .trim()
         .strip_prefix("desk: ")
-        .unwrap_or_else(|| {
-            std::str::from_utf8(&out.stderr).unwrap_or("").trim()
-        })
+        .unwrap_or_else(|| std::str::from_utf8(&out.stderr).unwrap_or("").trim())
         .to_string();
     if out.status.success() {
-        Ok(if stdout.is_empty() { "done".into() } else { stdout })
+        Ok(if stdout.is_empty() {
+            "done".into()
+        } else {
+            stdout
+        })
     } else {
         Err(if stderr.is_empty() {
             if stdout.is_empty() {
@@ -284,7 +304,9 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 args.push(runner);
             }
             match run_desk(bin, &args) {
-                Ok(_) => ok_outcome(format!("Registered project {name} ({dir}) — Alt+n to add a stream")),
+                Ok(_) => ok_outcome(format!(
+                    "Registered project {name} ({dir}) — Alt+n to add a stream"
+                )),
                 Err(e) => err_outcome(e),
             }
         }
@@ -404,21 +426,46 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 },
             }
         }
-        ActionCmd::RestoreAllStopped { ids } => match run_desk(bin, &["restore".into()]) {
-            Ok(out) => {
-                let mut restored = 0usize;
-                let mut skipped = 0usize;
-                for line in out.lines() {
-                    if line.contains(" not restored:") {
-                        skipped += 1;
-                    } else if line.contains(" restored") {
-                        restored += 1;
+        ActionCmd::ResumeInterrupted { ids } => {
+            match run_desk(
+                bin,
+                &[
+                    "restore".into(),
+                    "--interrupted".into(),
+                    "--continue".into(),
+                ],
+            ) {
+                Ok(out) => {
+                    let msg = out
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().to_string())
+                        .unwrap_or_else(|| format!("Resumed {} interrupted stream(s)", ids.len()));
+                    ActionOutcome {
+                        ok: true,
+                        message: msg,
+                        finished_restores: ids,
+                        ..Default::default()
                     }
                 }
-                let msg = if restored == 0 && skipped == 0 {
+                Err(e) => ActionOutcome {
+                    ok: false,
+                    message: e,
+                    finished_restores: ids,
+                    ..Default::default()
+                },
+            }
+        }
+        ActionCmd::RestoreAllStopped { ids } => match run_desk(bin, &["restore".into()]) {
+            Ok(out) => {
+                // Partial failures have a nonzero exit and a summary on stderr.
+                let restored = out
+                    .lines()
+                    .filter(|line| line.contains(" restored"))
+                    .count();
+                let msg = if restored == 0 {
                     "All unparked streams are already open".into()
-                } else if skipped > 0 {
-                    format!("Restored {restored} stream(s) ({skipped} skipped — see `desk ls`)")
                 } else {
                     format!("Restored {restored} stopped stream(s)")
                 };
@@ -549,13 +596,21 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
         },
         ActionCmd::CancelDirective { id, stream_id } => {
             match desk_api::post_cancel_directive(&id) {
-                Ok(()) => {
-                    clear_pending_peer_reply(&stream_id);
-                    ok_outcome(format!("Cancelled queued directive for {stream_id}"))
-                }
+                Ok(()) => ok_outcome(format!("Cancelled queued directive for {stream_id}")),
                 Err(e) => err_outcome(format!("Cancel directive failed: {e}")),
             }
         }
+        ActionCmd::ApproveSwitch { stream_id, model } => {
+            match desk_api::post_switch_approve(&stream_id, model.as_deref()) {
+                Ok(said) if !said.is_empty() => ok_outcome(said),
+                Ok(_) => ok_outcome(format!("Switched {stream_id}")),
+                Err(e) => err_outcome(format!("{stream_id} did not switch: {e}")),
+            }
+        }
+        ActionCmd::DismissSwitch { stream_id } => match desk_api::post_switch_dismiss(&stream_id) {
+            Ok(_) => ok_outcome(format!("Kept {stream_id} where it is")),
+            Err(e) => err_outcome(format!("Dismiss failed: {e}")),
+        },
         ActionCmd::SendDirective {
             text,
             streams,
@@ -589,21 +644,31 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 }
             }
         },
-        ActionCmd::RefreshUsage { force_refresh } => match desk_api::read_local_usage(force_refresh) {
-            Ok(usage) => ActionOutcome {
-                ok: true,
-                message: if force_refresh {
-                    "Refreshed live harness consumption".into()
-                } else {
-                    String::new()
+        ActionCmd::RefreshUsage { force_refresh } => {
+            match desk_api::read_local_usage(force_refresh) {
+                Ok(usage) => ActionOutcome {
+                    ok: true,
+                    message: if force_refresh {
+                        "Refreshed live harness consumption".into()
+                    } else {
+                        String::new()
+                    },
+                    usage: Some(usage),
+                    ..Default::default()
                 },
-                usage: Some(usage),
-                ..Default::default()
-            },
-            Err(e) => err_outcome(format!("Usage refresh failed: {e}")),
-        },
+                Err(e) => err_outcome(format!("Usage refresh failed: {e}")),
+            }
+        }
         ActionCmd::LoadSavedChats => {
-            match run_desk(bin, &["chats".into(), "--json".into(), "--limit".into(), "120".into()]) {
+            match run_desk(
+                bin,
+                &[
+                    "chats".into(),
+                    "--json".into(),
+                    "--limit".into(),
+                    "120".into(),
+                ],
+            ) {
                 Ok(raw) => match serde_json::from_str::<Vec<SavedChat>>(&raw) {
                     Ok(chats) => ActionOutcome {
                         ok: true,
@@ -677,6 +742,23 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 Err(err) => err_outcome(err),
             }
         }
+        ActionCmd::DeliverShellOutput {
+            stream_id,
+            launch,
+            text,
+        } => {
+            let mut args = vec!["send".into(), stream_id.clone()];
+            if let Some(token) = launch {
+                args.extend(["--if-launch".into(), token]);
+            }
+            args.extend(["--".into(), text]);
+            match run_desk(bin, &args) {
+                Ok(_) => ok_outcome(format!("⌘ Sent companion shell output to {stream_id}")),
+                Err(err) => {
+                    err_outcome(format!("Could not send shell output to {stream_id}: {err}"))
+                }
+            }
+        }
         ActionCmd::MarkSeen(_) | ActionCmd::ConsumeShellRequest(_) => ActionOutcome {
             ok: true,
             ..Default::default()
@@ -728,41 +810,6 @@ fn build_new_stream_args(
         args.push(trimmed.to_string());
     }
     args
-}
-
-/// Clear any pending `reply_to` in `<desk_home>/peer-state/<stream_id>.json` when a queued
-/// directive is vetoed from the TUI so the target stream is not stuck waiting to answer a
-/// cancelled peer request.
-fn clear_pending_peer_reply(stream_id: &str) {
-    clear_pending_peer_reply_in(&crate::desk_api::desk_home(), stream_id);
-}
-
-fn clear_pending_peer_reply_in(desk_home: &std::path::Path, stream_id: &str) {
-    let dir = desk_home.join("peer-state");
-    let path = dir.join(format!("{}.json", stream_id.replace('/', "%2F")));
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return;
-    };
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
-    if obj.get("reply_to").and_then(|v| v.as_str()).is_none() {
-        return;
-    }
-    obj.insert("reply_to".to_string(), serde_json::Value::Null);
-    if let Ok(encoded) = serde_json::to_string_pretty(&val) {
-        let tmp = dir.join(format!(
-            "{}.tmp.{}",
-            stream_id.replace('/', "%2F"),
-            std::process::id()
-        ));
-        if std::fs::write(&tmp, format!("{encoded}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -856,29 +903,5 @@ mod tests {
             ]
         );
         crate::config::apply_in_memory(crate::config::UserConfig::default());
-    }
-
-    #[test]
-    fn clear_pending_peer_reply_clears_reply_to_and_preserves_other_fields() {
-        let tmp = std::env::temp_dir().join(format!(
-            "desk-actions-peer-state-{}",
-            std::process::id()
-        ));
-        let peer_dir = tmp.join("peer-state");
-        std::fs::create_dir_all(&peer_dir).unwrap();
-        let path = peer_dir.join("proj%2Fbeta.json");
-        std::fs::write(
-            &path,
-            r#"{"from":"proj/alpha","reply_to":"proj/alpha","hop":1,"last_reply_hop":2}"#,
-        )
-        .unwrap();
-
-        super::clear_pending_peer_reply_in(&tmp, "proj/beta");
-
-        let updated: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(updated.get("reply_to").unwrap().is_null());
-        assert_eq!(updated.get("last_reply_hop").unwrap().as_u64(), Some(2));
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

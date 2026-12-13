@@ -58,51 +58,53 @@ impl SoundPlayer {
     pub fn spawn(volume: f32) -> Self {
         let initial = volume.clamp(0.0, 2.0) as f64;
         let (tx, rx) = bounded::<SoundMsg>(8);
-        let _ = thread::Builder::new().name("desk-sound".into()).spawn(move || {
-            let mut cur_vol = initial;
-            let mut paths = if cur_vol > 0.0 {
-                prepare_wav_files(cur_vol)
-            } else {
-                None
-            };
-            let mut last_done: Option<Instant> = None;
-            let mut last_wait: Option<Instant> = None;
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    SoundMsg::SetVolume(v) => {
-                        cur_vol = v.clamp(0.0, 2.0) as f64;
-                        paths = if cur_vol > 0.0 {
-                            prepare_wav_files(cur_vol)
-                        } else {
-                            None
-                        };
-                    }
-                    SoundMsg::Play { kind, force } => {
-                        let Some(ref prepared) = paths else {
-                            continue;
-                        };
-                        let now = Instant::now();
-                        let (path, win_path, last) = match kind {
-                            BellKind::Done => (
-                                &prepared.done,
-                                prepared.win_paths.as_ref().map(|(d, _)| d.as_str()),
-                                &mut last_done,
-                            ),
-                            BellKind::Waiting => (
-                                &prepared.wait,
-                                prepared.win_paths.as_ref().map(|(_, w)| w.as_str()),
-                                &mut last_wait,
-                            ),
-                        };
-                        if !force && last.is_some_and(|t| now.duration_since(t) < DEBOUNCE) {
-                            continue;
+        let _ = thread::Builder::new()
+            .name("desk-sound".into())
+            .spawn(move || {
+                let mut cur_vol = initial;
+                let mut paths = if cur_vol > 0.0 {
+                    prepare_wav_files(cur_vol)
+                } else {
+                    None
+                };
+                let mut last_done: Option<Instant> = None;
+                let mut last_wait: Option<Instant> = None;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        SoundMsg::SetVolume(v) => {
+                            cur_vol = v.clamp(0.0, 2.0) as f64;
+                            paths = if cur_vol > 0.0 {
+                                prepare_wav_files(cur_vol)
+                            } else {
+                                None
+                            };
                         }
-                        *last = Some(now);
-                        play_bell(kind, cur_vol, force, path, win_path);
+                        SoundMsg::Play { kind, force } => {
+                            let Some(ref prepared) = paths else {
+                                continue;
+                            };
+                            let now = Instant::now();
+                            let (path, win_path, last) = match kind {
+                                BellKind::Done => (
+                                    &prepared.done,
+                                    prepared.win_paths.as_ref().map(|(d, _)| d.as_str()),
+                                    &mut last_done,
+                                ),
+                                BellKind::Waiting => (
+                                    &prepared.wait,
+                                    prepared.win_paths.as_ref().map(|(_, w)| w.as_str()),
+                                    &mut last_wait,
+                                ),
+                            };
+                            if !force && last.is_some_and(|t| now.duration_since(t) < DEBOUNCE) {
+                                continue;
+                            }
+                            *last = Some(now);
+                            play_bell(kind, cur_vol, force, path, win_path);
+                        }
                     }
                 }
-            }
-        });
+            });
         Self { tx: Some(tx) }
     }
 
@@ -209,8 +211,10 @@ fn prepare_wav_files(volume: f64) -> Option<PreparedWavs> {
     if let Some((win_linux_dir, win_temp)) = resolve_wsl_windows_temp() {
         let done = win_linux_dir.join(&done_name);
         let wait = win_linux_dir.join(&wait_name);
-        let done_bytes = synthesize_wav_padded(BellKind::Done, volume, WSL_LEAD_IN_SECS, WSL_TAIL_SECS);
-        let wait_bytes = synthesize_wav_padded(BellKind::Waiting, volume, WSL_LEAD_IN_SECS, WSL_TAIL_SECS);
+        let done_bytes =
+            synthesize_wav_padded(BellKind::Done, volume, WSL_LEAD_IN_SECS, WSL_TAIL_SECS);
+        let wait_bytes =
+            synthesize_wav_padded(BellKind::Waiting, volume, WSL_LEAD_IN_SECS, WSL_TAIL_SECS);
         if write_wav_atomic(&done, &done_bytes).is_ok()
             && write_wav_atomic(&wait, &wait_bytes).is_ok()
         {
@@ -258,7 +262,7 @@ fn try_play_via_mobile_bridge(kind: BellKind, volume: f64) -> bool {
     let mut req = agent
         .post(&endpoint)
         .header("Content-Type", "application/json");
-    if let Ok(tok) = std::env::var("DESK_BRIDGE_TOKEN")
+    if let Ok(tok) = crate::desk_api::bridge_token()
         && !tok.trim().is_empty()
     {
         req = req.header("X-Desk-Token", tok.trim());
@@ -352,8 +356,11 @@ fn play_wav(path: &Path, win_path: Option<&str>) {
     // On WSL2, play directly through Windows native `Media.SoundPlayer` (WASAPI/WinMM) so audio
     // completely bypasses WSLg's choppy `module-rdp-sink` RDP bridge.
     if let Some(wp) = win_path {
-        let cmd = format!("(New-Object Media.SoundPlayer {}).PlaySync()", ps_single_quote(wp));
-        let ok = Command::new("powershell.exe")
+        let cmd = format!(
+            "(New-Object Media.SoundPlayer {}).PlaySync()",
+            ps_single_quote(wp)
+        );
+        let ok = Command::new(crate::pty_pool::LivePty::resolve_powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -498,7 +505,10 @@ mod tests {
                 .max()
                 .unwrap_or(0);
             assert!(max_sample > 1000, "sonar wav should be audible");
-            assert!(max_sample < 12_000, "sonar wav should stay gentle/minor at volume 1.0");
+            assert!(
+                max_sample < 12_000,
+                "sonar wav should stay gentle/minor at volume 1.0"
+            );
             // Verify silent lead-in padding exists so waking sinks don't clip sample 1.
             let lead_in_bytes = ((LINUX_LEAD_IN_SECS * SAMPLE_RATE as f64) as usize) * 4;
             assert!(
@@ -512,9 +522,18 @@ mod tests {
             ps_single_quote(r"C:\Users\O'Brien\Temp\bell.wav"),
             r"'C:\Users\O''Brien\Temp\bell.wav'"
         );
-        assert_eq!(BellKind::merge(Some(BellKind::Done), Some(BellKind::Waiting)), Some(BellKind::Waiting));
-        assert_eq!(BellKind::merge(Some(BellKind::Waiting), Some(BellKind::Done)), Some(BellKind::Waiting));
-        assert_eq!(BellKind::merge(None, Some(BellKind::Done)), Some(BellKind::Done));
+        assert_eq!(
+            BellKind::merge(Some(BellKind::Done), Some(BellKind::Waiting)),
+            Some(BellKind::Waiting)
+        );
+        assert_eq!(
+            BellKind::merge(Some(BellKind::Waiting), Some(BellKind::Done)),
+            Some(BellKind::Waiting)
+        );
+        assert_eq!(
+            BellKind::merge(None, Some(BellKind::Done)),
+            Some(BellKind::Done)
+        );
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub struct TranscriptStep {
     pub at: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct StreamInfo {
     pub id: String,
     pub project: String,
@@ -62,6 +62,9 @@ pub struct StreamInfo {
     pub doing: Option<String>,
     #[serde(default)]
     pub limit: Option<String>,
+    /// Busy only for commands agy left running in the background: its own turn is over.
+    #[serde(default)]
+    pub background: bool,
     #[serde(default)]
     pub runner: Option<String>,
     #[serde(default)]
@@ -81,6 +84,8 @@ pub struct StreamInfo {
     pub finished_epoch: Option<i64>,
     #[serde(skip)]
     pub pane_in_mode: bool,
+    #[serde(skip)]
+    pub session_created: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -260,8 +265,27 @@ pub struct QueuedDirective {
     pub inserted_at: Option<String>,
 }
 
+/// Phoenix's proposal to move a stream whose plan ran out (`Desk.AutoSwitch`); it waits for a yes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SwitchProposal {
+    pub stream_id: String,
+    pub from: String,
+    pub to: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub why: String,
+    #[serde(default)]
+    pub fable_exhausted: bool,
+    /// Claude models to offer, recommended first (e.g. `["opus", "sonnet"]`); empty for a plain switch.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ShellRequest {
+    #[serde(default)]
+    pub launch: String,
     #[serde(default)]
     pub id: String,
     pub stream: String,
@@ -278,14 +302,31 @@ pub struct ShellRequest {
     /// Optional shell override (e.g. `"powershell"` on WSL2 via `desk shell --windows`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
+    /// Optional case-insensitive `|`-separated pattern (`*` wildcards) to watch for in output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
+    /// When true, auto-deliver command output + exit code back to `stream` upon completion.
+    #[serde(default)]
+    pub on_done: bool,
 }
 
 impl ShellRequest {
+    pub fn watch_spec(&self) -> Option<crate::shell_watch::ShellWatchSpec> {
+        let spec = crate::shell_watch::ShellWatchSpec {
+            request_id: self.id.clone(),
+            stream_id: self.stream.clone(),
+            expect: self.expect.clone(),
+            on_done: self.on_done,
+            staged: !self.sanitized_cmd().is_empty(),
+        };
+        (spec.is_active() && !self.launch.is_empty()).then_some(spec)
+    }
+
     /// Strip any newline/carriage-return bytes so staging a command can NEVER auto-execute it.
     pub fn sanitized_cmd(&self) -> String {
         self.cmd
             .chars()
-            .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+            .map(|c| if c.is_control() { ' ' } else { c })
             .collect::<String>()
             .trim()
             .to_string()
@@ -408,6 +449,8 @@ pub struct CockpitSnapshot {
     pub directives_open: usize,
     #[serde(default)]
     pub queued_directives: Vec<QueuedDirective>,
+    #[serde(default)]
+    pub switch_proposals: Vec<SwitchProposal>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -426,7 +469,11 @@ pub enum RailRow {
     AttentionStream(String),
     Divider,
     Spacer,
-    ProjectHeader { name: String, count: usize, collapsed: bool },
+    ProjectHeader {
+        name: String,
+        count: usize,
+        collapsed: bool,
+    },
     Stream(String),
     OutsideHeader(usize),
     OutsideTab(String),
@@ -441,6 +488,8 @@ pub struct Fleet {
     pub alarm: AlarmState,
     pub directives_open: usize,
     pub queued_directives: Vec<QueuedDirective>,
+    /// Plan-limit switch proposals waiting for the user's yes, keyed by stream id.
+    pub switch_proposals: HashMap<String, SwitchProposal>,
     pub desk_connected: bool,
     /// Optional newer release version reported by cached 24h `desk update --check`.
     pub update_available: Option<String>,
@@ -451,6 +500,8 @@ pub struct Fleet {
     pub acknowledged_finished: HashMap<String, i64>,
     /// Queue of stream IDs newly marked seen that should be flushed asynchronously via `desk seen`.
     pub pending_seen: Vec<String>,
+    /// Streams that were actively Working when tmux crashed or restarted unexpectedly.
+    pub interrupted_streams: BTreeMap<String, crate::persist::TrackedRun>,
 }
 
 impl Fleet {
@@ -513,6 +564,17 @@ impl Fleet {
         self.alarm = snap.alarm;
         self.directives_open = snap.directives_open;
         self.queued_directives = snap.queued_directives;
+        self.set_switch_proposals(snap.switch_proposals);
+    }
+
+    pub fn set_switch_proposals(&mut self, list: Vec<SwitchProposal>) {
+        self.switch_proposals = list.into_iter().map(|p| (p.stream_id.clone(), p)).collect();
+    }
+
+    /// A companion shell request or a plan-limit switch proposal is waiting on this stream.
+    fn has_pending_action(&self, stream_id: &str) -> bool {
+        self.pending_shell_requests.contains_key(stream_id)
+            || self.switch_proposals.contains_key(stream_id)
     }
 
     pub fn apply_usage(&mut self, mut next: UsageState) {
@@ -674,21 +736,28 @@ impl Fleet {
         self.queued_directive_for_stream(stream_id).is_some()
     }
 
+    pub fn queued_count_for_stream(&self, stream_id: &str) -> usize {
+        self.queued_directives
+            .iter()
+            .filter(|q| q.stream_id == stream_id)
+            .count()
+    }
+
     pub fn next_urgent(&self, except_id: Option<&str>) -> Option<String> {
         let mut candidates: Vec<&StreamInfo> = self
             .streams
             .values()
             .filter(|s| {
                 Some(s.id.as_str()) != except_id
-                    && (self.pending_shell_requests.contains_key(&s.id)
+                    && (self.has_pending_action(&s.id)
                         || (s.steerable
                             && (s.normalized_label() == "Needs you"
                                 || s.finished_mins_ago().is_some())))
             })
             .collect();
         candidates.sort_by(|a, b| {
-            let a_shell = u8::from(!self.pending_shell_requests.contains_key(&a.id));
-            let b_shell = u8::from(!self.pending_shell_requests.contains_key(&b.id));
+            let a_shell = u8::from(!self.has_pending_action(&a.id));
+            let b_shell = u8::from(!self.has_pending_action(&b.id));
             a_shell
                 .cmp(&b_shell)
                 .then_with(|| a.urgency_rank().cmp(&b.urgency_rank()))
@@ -733,13 +802,21 @@ impl Fleet {
         }
     }
 
-    pub fn ranked_streams(&self, filter: &str, active_only: bool, project_filter: Option<&str>) -> Vec<&StreamInfo> {
+    pub fn ranked_streams(
+        &self,
+        filter: &str,
+        active_only: bool,
+        project_filter: Option<&str>,
+    ) -> Vec<&StreamInfo> {
         let q = filter.trim().to_lowercase();
         let mut list: Vec<&StreamInfo> = self
             .streams
             .values()
             .filter(|s| {
-                if active_only && !matches!(s.normalized_label(), "Needs you" | "Working") && s.finished_mins_ago().is_none() {
+                if active_only
+                    && !matches!(s.normalized_label(), "Needs you" | "Working")
+                    && s.finished_mins_ago().is_none()
+                {
                     return false;
                 }
                 if let Some(proj) = project_filter
@@ -781,12 +858,12 @@ impl Fleet {
                 matches_query(s, &q)
                     && (s.normalized_label() == "Needs you"
                         || s.finished_mins_ago().is_some()
-                        || self.pending_shell_requests.contains_key(&s.id))
+                        || self.has_pending_action(&s.id))
             })
             .collect();
         urgent.sort_by(|a, b| {
-            let a_shell = u8::from(!self.pending_shell_requests.contains_key(&a.id));
-            let b_shell = u8::from(!self.pending_shell_requests.contains_key(&b.id));
+            let a_shell = u8::from(!self.has_pending_action(&a.id));
+            let b_shell = u8::from(!self.has_pending_action(&b.id));
             a_shell
                 .cmp(&b_shell)
                 .then_with(|| a.urgency_rank().cmp(&b.urgency_rank()))
@@ -819,14 +896,19 @@ impl Fleet {
             }
         }
 
-        let mut ordered_projects: Vec<(String, Vec<&StreamInfo>)> = by_project.into_iter().collect();
+        let mut ordered_projects: Vec<(String, Vec<&StreamInfo>)> =
+            by_project.into_iter().collect();
         ordered_projects.sort_by(|a, b| crate::config::compare_projects(&a.0, &b.0));
 
         for (proj_idx, (project, mut list)) in ordered_projects.into_iter().enumerate() {
             if proj_idx > 0 {
                 rows.push(RailRow::Spacer);
             }
-            list.sort_by(|a, b| a.urgency_rank().cmp(&b.urgency_rank()).then(a.name.cmp(&b.name)));
+            list.sort_by(|a, b| {
+                a.urgency_rank()
+                    .cmp(&b.urgency_rank())
+                    .then(a.name.cmp(&b.name))
+            });
             let is_collapsed = collapsed.contains(&project) && q.is_empty();
             rows.push(RailRow::ProjectHeader {
                 name: project,
@@ -871,11 +953,7 @@ fn suppress_if_acknowledged(next: &mut StreamInfo, ack: &mut HashMap<String, i64
     }
 }
 
-fn preserve_local_fields(
-    next: &mut StreamInfo,
-    prev: &StreamInfo,
-    ack: &mut HashMap<String, i64>,
-) {
+fn preserve_local_fields(next: &mut StreamInfo, prev: &StreamInfo, ack: &mut HashMap<String, i64>) {
     if next.tmux_session.is_none() {
         next.tmux_session = prev.tmux_session.clone();
     }
@@ -886,8 +964,12 @@ fn preserve_local_fields(
         if next.pane.is_none() {
             next.pane = prev.pane.clone();
         }
+        if next.session_created.is_none() {
+            next.session_created = prev.session_created;
+        }
     } else {
         next.pane = None;
+        next.session_created = None;
     }
     if !next.pane_in_mode && prev.pane_in_mode && next.is_open_live() {
         next.pane_in_mode = true;
@@ -914,7 +996,10 @@ fn preserve_local_fields(
             }
         } else if next.normalized_label() == "Idle" {
             // Carry forward an unacknowledged finished mark even if backend's 10m tmux mark aged out.
-            if prev.finished_epoch.is_some() && next.finished_epoch.is_none() && next.finished_at.is_none() {
+            if prev.finished_epoch.is_some()
+                && next.finished_epoch.is_none()
+                && next.finished_at.is_none()
+            {
                 next.finished_epoch = prev.finished_epoch;
             }
             suppress_if_acknowledged(next, ack);
@@ -929,8 +1014,12 @@ fn matches_query(s: &StreamInfo, q: &str) -> bool {
     s.id.to_lowercase().contains(q)
         || s.agent.to_lowercase().contains(q)
         || s.normalized_label().to_lowercase().contains(q)
-        || s.title.as_deref().is_some_and(|t| t.to_lowercase().contains(q))
-        || s.doing.as_deref().is_some_and(|d| d.to_lowercase().contains(q))
+        || s.title
+            .as_deref()
+            .is_some_and(|t| t.to_lowercase().contains(q))
+        || s.doing
+            .as_deref()
+            .is_some_and(|d| d.to_lowercase().contains(q))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1009,20 +1098,32 @@ pub enum ClickTarget {
     RailProjectToggle(String),
     RailProjectAdd(String),
     RailNewProject,
-    StageSlot(usize),
+    StageSlot(usize, Rect),
+    StageQueue(String),
     WallTile(String),
-    CompanionShell,
+    CompanionShell(Rect),
     ShellPasteCmd,
+    ShellSendOutput,
     ShellDismissBanner,
     InspectorTab(InspectorTab),
     TopBarWallToggle,
     TopBarToggleRail,
     TopBarNextUrgent,
+    TopBarQueue,
     TopBarUsage,
     TopBarSettings,
     SettingsModal,
     SettingsTab(crate::modals::SettingsTab),
     SettingsRow(usize),
+    QueueModal,
+    QueueRow(usize),
+    QueuePreview,
+    QueueOpen,
+    QueueCancel,
+    QueueNew,
+    QueueClose,
+    SwitchModal,
+    SwitchChoice(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1053,6 +1154,30 @@ pub struct PendingPromptClear {
 }
 
 #[derive(Debug, Clone)]
+pub enum PendingPaneClick {
+    Stage {
+        slot_idx: usize,
+        rx: u16,
+        ry: u16,
+        down_ev: MouseEvent,
+    },
+    Shell {
+        rx: u16,
+        ry: u16,
+        down_ev: MouseEvent,
+    },
+}
+
+/// Phase-2 horizontal settle after a vertical `Up`/`Down` tap jump inside a multiline prompt box.
+#[derive(Debug, Clone)]
+pub struct PendingTapCursor {
+    pub session_key: String,
+    pub target_col: usize,
+    pub target_box_line: usize,
+    pub deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
 pub struct TextSelection {
     /// Inner pane rect that bounds this selection (never bleeds across panel borders).
     pub pane: Rect,
@@ -1064,14 +1189,22 @@ pub struct TextSelection {
     pub dragging: bool,
     /// True once dragged past the anchor cell or created by double/triple click.
     pub active: bool,
-    /// Pending mouse-down for a Stage PTY to replay if released without dragging.
-    pub pending_stage_click: Option<(usize, u16, u16, MouseEvent)>,
+    /// Pending mouse-down for a Stage or Companion Shell PTY to replay if released without dragging.
+    pub pending_stage_click: Option<PendingPaneClick>,
 }
 
 impl TextSelection {
     pub fn clamp(&self, col: u16, row: u16) -> (u16, u16) {
-        let max_x = self.pane.x.saturating_add(self.pane.width).saturating_sub(1);
-        let max_y = self.pane.y.saturating_add(self.pane.height).saturating_sub(1);
+        let max_x = self
+            .pane
+            .x
+            .saturating_add(self.pane.width)
+            .saturating_sub(1);
+        let max_y = self
+            .pane
+            .y
+            .saturating_add(self.pane.height)
+            .saturating_sub(1);
         (col.clamp(self.pane.x, max_x), row.clamp(self.pane.y, max_y))
     }
 
@@ -1088,7 +1221,11 @@ impl TextSelection {
         if !self.active || self.pane.width == 0 || self.pane.height == 0 {
             return false;
         }
-        let max_x = self.pane.x.saturating_add(self.pane.width).saturating_sub(1);
+        let max_x = self
+            .pane
+            .x
+            .saturating_add(self.pane.width)
+            .saturating_sub(1);
         if col < self.pane.x || col > max_x {
             return false;
         }
@@ -1319,9 +1456,17 @@ pub fn extract_quote_block_at(
     let max_x = area.x.saturating_add(area.width).saturating_sub(1);
     let max_y = area.y.saturating_add(area.height).saturating_sub(1);
     let pane_left = pane.x.min(max_x);
-    let pane_right = pane.x.saturating_add(pane.width).saturating_sub(1).min(max_x);
+    let pane_right = pane
+        .x
+        .saturating_add(pane.width)
+        .saturating_sub(1)
+        .min(max_x);
     let pane_top = pane.y.min(max_y);
-    let pane_bottom = pane.y.saturating_add(pane.height).saturating_sub(1).min(max_y);
+    let pane_bottom = pane
+        .y
+        .saturating_add(pane.height)
+        .saturating_sub(1)
+        .min(max_y);
     if col < pane_left || col > pane_right || row < pane_top || row > pane_bottom {
         return None;
     }
@@ -1368,9 +1513,7 @@ pub fn extract_quote_block_at(
         bottom += 1;
     }
 
-    let bodies: Vec<String> = (top..=bottom)
-        .filter_map(row_quote_body)
-        .collect();
+    let bodies: Vec<String> = (top..=bottom).filter_map(row_quote_body).collect();
     if bodies.iter().all(|b| b.trim().is_empty()) {
         return None;
     }
@@ -1395,6 +1538,9 @@ pub struct AppState {
     pub active_slot: usize,
     pub rail_cursor: usize,
     pub rail_scroll: usize,
+    /// True after keyboard cursor movement so `ui/rail.rs` keeps `rail_cursor` visible;
+    /// false during mouse/touch viewport scrolling so the sidebar scrolls freely like the main chat.
+    pub rail_follow_cursor: bool,
     pub rail_filter: String,
     pub filtering_rail: bool,
     pub collapsed_projects: HashSet<String>,
@@ -1411,6 +1557,8 @@ pub struct AppState {
     pub resize_drag: Option<ResizeDrag>,
     pub inspector_tab: InspectorTab,
     pub inspector_scroll: u16,
+    /// Maximum valid scroll offset computed during the last Inspector render (prevents overshoot).
+    pub inspector_max_scroll: u16,
     pub git_cache: HashMap<String, GitSnapshot>,
     pub wall_cols: Option<usize>,
     pub wall_cursor: usize,
@@ -1442,6 +1590,8 @@ pub struct AppState {
     pub typed_draft_streams: HashSet<String>,
     /// Active non-blocking multiline prompt clear state (`Alt+c` / `Ctrl+Space c`).
     pub pending_prompt_clear: Option<PendingPromptClear>,
+    /// Active phase-2 horizontal settle for a multiline tap-to-cursor move inside a prompt box.
+    pub pending_tap_cursor: Option<PendingTapCursor>,
     /// Debounce timestamp of last `\x03` sent by safe prompt clear (prevents double-tap/repeat exits).
     pub last_prompt_clear_at: Option<(String, Instant)>,
     /// One-shot trigger set by Command Palette `ClearPrompt` and flushed immediately with PTY access.
@@ -1454,6 +1604,8 @@ pub struct AppState {
     pub voice_recording_since: Option<(Instant, u32)>,
     /// True while Gemini voice transcription is running on a background thread.
     pub voice_transcribing: bool,
+    /// Projects whose per-project dictation vocabulary cache has already been ensured this session.
+    pub voice_vocab_ensured: HashSet<String>,
     /// Active agent-requested terminal banners shown above each stream's companion shell.
     pub active_shell_banners: HashMap<String, ShellRequest>,
     /// Optional per-stream cwd override requested via `desk shell --cwd`.
@@ -1462,8 +1614,13 @@ pub struct AppState {
     pub shell_kind_overrides: HashMap<String, String>,
     /// Staged single-line command waiting for the companion shell prompt to initialize before prefill.
     pub pending_shell_stage: HashMap<String, (String, Instant)>,
+    /// Pending watch spec (`Some(spec)` = arm, `None` = disarm stale watch) to apply once the
+    /// companion shell PTY is available.
+    pub pending_shell_watch: HashMap<String, Option<crate::shell_watch::ShellWatchSpec>>,
     /// IDs of background shell requests we already toasted so we don't repeat notifications.
     pub notified_shell_requests: HashSet<String>,
+    /// Stream whose switch proposal was already offered while it stayed active (Esc means "later").
+    pub switch_offered_for: Option<String>,
     /// True while the outer terminal window has OS focus (tracked via `EnableFocusChange`).
     pub terminal_focused: bool,
     /// When true, suppress audio notification bells for this session (toggleable in Command Palette).
@@ -1474,6 +1631,9 @@ pub struct AppState {
     pub bell_ready_at: Instant,
     /// Last keystroke/paste delivered to the active Stage stream (suppresses false chimes while typing/editing).
     pub last_stage_input: Option<(String, Instant)>,
+    /// Streams recently interrupted/stopped/parked manually by the user (Esc/Ctrl+C/Park/Remove/Reload);
+    /// suppresses false "done" bells even if the user immediately switches away to another stream.
+    pub manually_stopped: HashMap<String, Instant>,
     /// Optional one-shot bell queued by UI actions (e.g. unmuting in Command Palette or Settings test).
     pub pending_bell: Option<BellKind>,
     /// Bypass chime debounce when playing an explicit test tone from Settings.
@@ -1487,7 +1647,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(initial_mode: WorkspaceMode, popup_mode: bool, popup_client: Option<String>) -> Self {
+    pub fn new(
+        initial_mode: WorkspaceMode,
+        popup_mode: bool,
+        popup_client: Option<String>,
+    ) -> Self {
         Self {
             fleet: Fleet::default(),
             mode: initial_mode,
@@ -1501,6 +1665,7 @@ impl AppState {
             active_slot: 0,
             rail_cursor: 0,
             rail_scroll: 0,
+            rail_follow_cursor: true,
             rail_filter: String::new(),
             filtering_rail: false,
             collapsed_projects: HashSet::new(),
@@ -1514,6 +1679,7 @@ impl AppState {
             resize_drag: None,
             inspector_tab: InspectorTab::Overview,
             inspector_scroll: 0,
+            inspector_max_scroll: 0,
             git_cache: HashMap::new(),
             wall_cols: None,
             wall_cursor: 0,
@@ -1539,13 +1705,16 @@ impl AppState {
             draft_streams: HashSet::new(),
             typed_draft_streams: HashSet::new(),
             pending_prompt_clear: None,
+            pending_tap_cursor: None,
             last_prompt_clear_at: None,
             pending_clear_prompt_trigger: false,
             active_shell_banners: HashMap::new(),
             shell_cwd_overrides: HashMap::new(),
             shell_kind_overrides: HashMap::new(),
             pending_shell_stage: HashMap::new(),
+            pending_shell_watch: HashMap::new(),
             notified_shell_requests: HashSet::new(),
+            switch_offered_for: None,
             terminal_focused: true,
             sound_muted: !crate::config::sound_enabled(),
             sound_background_only: crate::config::sound_background_only(),
@@ -1555,6 +1724,7 @@ impl AppState {
                 Instant::now() + Duration::from_secs(2)
             },
             last_stage_input: None,
+            manually_stopped: HashMap::new(),
             pending_bell: None,
             pending_bell_force: false,
             pending_sound_volume: None,
@@ -1562,6 +1732,7 @@ impl AppState {
             pending_voice_cancel: false,
             voice_recording_since: None,
             voice_transcribing: false,
+            voice_vocab_ensured: HashSet::new(),
             popup_mode,
             popup_client,
             should_quit: false,
@@ -1609,7 +1780,8 @@ impl AppState {
     }
 
     pub fn is_companion_shell_open(&self) -> bool {
-        self.open_companion_shells.contains(&self.active_shell_key())
+        self.open_companion_shells
+            .contains(&self.active_shell_key())
     }
 
     pub fn set_companion_shell_open(&mut self, stream_id: &str, open: bool) {
@@ -1728,7 +1900,9 @@ impl AppState {
                 self.rail_cursor = idx;
                 return;
             }
-            if let RailRow::AttentionStream(id) | RailRow::Stream(id) | RailRow::OutsideTab(id) = wanted {
+            if let RailRow::AttentionStream(id) | RailRow::Stream(id) | RailRow::OutsideTab(id) =
+                wanted
+            {
                 self.sync_rail_cursor_to(Some(id));
                 return;
             }
@@ -1739,13 +1913,14 @@ impl AppState {
     /// Position `rail_cursor` on `target_id` (preferring its project row over the Attention
     /// duplicate so Up/Down walks cleanly through the project tree), else first selectable stream.
     pub fn sync_rail_cursor_to(&mut self, target_id: Option<&str>) {
+        self.rail_follow_cursor = true;
         let rows = self
             .fleet
             .rail_rows(&self.rail_filter, &self.collapsed_projects);
         if let Some(wanted) = target_id {
-            if let Some(idx) = rows.iter().position(|r| {
-                matches!(r, RailRow::Stream(id) | RailRow::OutsideTab(id) if id == wanted)
-            }) {
+            if let Some(idx) = rows.iter().position(
+                |r| matches!(r, RailRow::Stream(id) | RailRow::OutsideTab(id) if id == wanted),
+            ) {
                 self.rail_cursor = idx;
                 return;
             }
@@ -1767,6 +1942,7 @@ impl AppState {
     /// Move `rail_cursor` to the next/previous selectable stream row, skipping all headers
     /// and wrapping smoothly at the ends.
     pub fn move_rail_cursor(&mut self, delta: isize) {
+        self.rail_follow_cursor = true;
         let rows = self
             .fleet
             .rail_rows(&self.rail_filter, &self.collapsed_projects);
@@ -1786,6 +1962,19 @@ impl AppState {
         let len = selectable.len() as isize;
         let next = ((pos as isize + delta).rem_euclid(len)) as usize;
         self.rail_cursor = selectable[next];
+    }
+
+    /// Scroll the Fleet Rail viewport directly (mouse wheel / touch swipe) without dragging
+    /// `rail_cursor` along, clamped to `0..=max_scroll`.
+    pub fn scroll_rail(&mut self, delta: isize, visible_height: usize) {
+        let total = self
+            .fleet
+            .rail_rows(&self.rail_filter, &self.collapsed_projects)
+            .len();
+        let max_scroll = total.saturating_sub(visible_height.max(1));
+        let cur = self.rail_scroll.min(max_scroll) as isize;
+        self.rail_scroll = (cur + delta).clamp(0, max_scroll as isize) as usize;
+        self.rail_follow_cursor = false;
     }
 
     pub fn focus_rail(&mut self) {
@@ -1870,7 +2059,12 @@ impl AppState {
             if self.active_slot >= self.slots.len() {
                 self.active_slot = self.slots.len() - 1;
             }
-            if self.slots.len() == 1 && matches!(self.mode, WorkspaceMode::SplitVertical | WorkspaceMode::SplitHorizontal) {
+            if self.slots.len() == 1
+                && matches!(
+                    self.mode,
+                    WorkspaceMode::SplitVertical | WorkspaceMode::SplitHorizontal
+                )
+            {
                 self.mode = WorkspaceMode::Focus;
             }
             self.focus = FocusTarget::Stage(self.active_slot);
@@ -1908,7 +2102,8 @@ impl AppState {
 
     pub fn has_active_animation(&self) -> bool {
         !self.restoring_streams.is_empty()
-            || self.fleet
+            || self
+                .fleet
                 .streams
                 .values()
                 .any(|s| s.normalized_label() == "Working")
@@ -1927,15 +2122,33 @@ impl AppState {
         }
     }
 
+    /// True when the user is actively composing or has an unsent draft in the main harness pane
+    /// for `stream_id` — an incoming `desk shell` request must open the drawer and stage its
+    /// command without stealing keyboard focus away from their typing.
+    pub fn is_writing_in_stage(&self, stream_id: &str) -> bool {
+        if !matches!(self.focus, FocusTarget::Stage(_)) {
+            return false;
+        }
+        let recent_input = self
+            .last_stage_input
+            .as_ref()
+            .is_some_and(|(id, at)| id == stream_id && at.elapsed() < Duration::from_secs(5));
+        recent_input
+            || self.typed_draft_streams.contains(stream_id)
+            || self.draft_streams.contains(stream_id)
+            || self.voice_recording_since.is_some()
+            || self.voice_transcribing
+    }
+
     /// Open the companion shell for `req.stream` with its banner and optional staged command (never executed).
-    pub fn activate_shell_request(&mut self, req: ShellRequest) {
+    /// Returns `true` if focus moved to `CompanionShell`, or `false` if focus stayed where the user was.
+    pub fn activate_shell_request(&mut self, req: ShellRequest) -> bool {
         let stream_id = req.stream.clone();
         self.fleet.pending_shell_requests.remove(&stream_id);
         if !req.cwd.is_empty() {
             self.shell_cwd_overrides
                 .insert(stream_id.clone(), req.cwd.clone());
         }
-        let is_powershell = req.shell.as_deref() == Some("powershell");
         if let Some(kind) = req.shell.clone() {
             self.shell_kind_overrides.insert(stream_id.clone(), kind);
         } else {
@@ -1943,13 +2156,20 @@ impl AppState {
         }
         let staged = req.sanitized_cmd();
         if !staged.is_empty() {
-            let delay_ms = if is_powershell { 950 } else { 350 };
-            self.pending_shell_stage.insert(
-                stream_id.clone(),
-                (staged, Instant::now() + Duration::from_millis(delay_ms)),
-            );
+            self.pending_shell_stage
+                .insert(stream_id.clone(), (staged, Instant::now()));
+        } else {
+            self.pending_shell_stage.remove(&stream_id);
         }
-        let should_focus = req.focus && self.modal.is_none();
+        // A manual paste may never happen. Do not capture an unrelated command while waiting.
+        let armed = if self.pending_shell_stage.contains_key(&stream_id) {
+            None
+        } else {
+            req.watch_spec()
+        };
+        self.pending_shell_watch.insert(stream_id.clone(), armed);
+        let should_focus =
+            req.focus && self.modal.is_none() && !self.is_writing_in_stage(&stream_id);
         self.open_companion_shells.insert(stream_id.clone());
         self.active_shell_banners.insert(stream_id, req);
         if self.mode == WorkspaceMode::Zen {
@@ -1959,6 +2179,7 @@ impl AppState {
             self.rail_skim_force = false;
             self.focus = FocusTarget::CompanionShell;
         }
+        should_focus
     }
 }
 
@@ -1987,11 +2208,21 @@ pub fn short_model_name(raw: &str) -> String {
         let last = parts.last().unwrap().to_ascii_lowercase();
         let is_quant = matches!(
             last.as_str(),
-            "ud" | "fp8" | "fp16" | "bf16" | "f16" | "f32" | "awq" | "gptq" | "gguf" | "mlx"
-                | "int4" | "int8" | "bnb"
-        ) || ((last.starts_with('q') && last.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
-            || (last.starts_with("iq")
-                && last.as_bytes().get(2).is_some_and(u8::is_ascii_digit)));
+            "ud" | "fp8"
+                | "fp16"
+                | "bf16"
+                | "f16"
+                | "f32"
+                | "awq"
+                | "gptq"
+                | "gguf"
+                | "mlx"
+                | "int4"
+                | "int8"
+                | "bnb"
+        ) || ((last.starts_with('q')
+            && last.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+            || (last.starts_with("iq") && last.as_bytes().get(2).is_some_and(u8::is_ascii_digit)));
         if is_quant {
             parts.pop();
         } else {
@@ -2049,6 +2280,26 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Format an ISO-8601 UTC timestamp as concise elapsed age (`<1m`, `14m`, `2h`, `1d`).
+pub fn format_elapsed_short(ts: Option<&str>) -> String {
+    let Some(raw) = ts else {
+        return String::new();
+    };
+    let Some(when) = parse_iso_unix(raw) else {
+        return String::new();
+    };
+    let diff = (unix_now() - when).max(0);
+    if diff < 60 {
+        "<1m".to_string()
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3600)
+    } else {
+        format!("{}d", diff / 86_400)
+    }
+}
+
 /// Minimal ISO-8601 UTC timestamp parser (`YYYY-MM-DDTHH:MM:SS...Z`) -> unix seconds.
 pub fn parse_iso_unix(s: &str) -> Option<i64> {
     if s.len() < 19 {
@@ -2100,6 +2351,7 @@ mod tests {
             title: None,
             doing: None,
             limit: None,
+            background: false,
             runner: Some("tmux".into()),
             pane: None,
             steerable: true,
@@ -2109,6 +2361,7 @@ mod tests {
             busy_since: None,
             finished_epoch: None,
             pane_in_mode: false,
+            session_created: None,
         };
         fleet.upsert_stream(mk("webapp/a", "busy", "/work/webapp"));
         fleet.upsert_stream(mk("webapp/b", "idle", "/work/webapp"));
@@ -2266,12 +2519,22 @@ mod tests {
             ..UsageState::default()
         });
 
-        let claude = fleet.usage.plans.iter().find(|p| p.id == "claude").expect("claude kept");
+        let claude = fleet
+            .usage
+            .plans
+            .iter()
+            .find(|p| p.id == "claude")
+            .expect("claude kept");
         assert_eq!(claude.windows.len(), 1);
         assert_eq!(claude.windows[0].used, Some(42));
         assert_eq!(claude.read.as_deref(), Some("read just now"));
 
-        let gemini = fleet.usage.plans.iter().find(|p| p.id == "gemini").expect("gemini kept");
+        let gemini = fleet
+            .usage
+            .plans
+            .iter()
+            .find(|p| p.id == "gemini")
+            .expect("gemini kept");
         assert_eq!(gemini.windows.len(), 1);
         assert_eq!(gemini.windows[0].used, Some(15));
     }

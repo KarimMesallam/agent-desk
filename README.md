@@ -27,14 +27,14 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
   - Streams needing you (pending shell request, held question, or newly finished turn) surface cleanly at the top under `NEEDS YOU`, with a left-aligned semantic status gutter (`●` ask, `◐` working, `✓` done, `◌` parked), subtle `⌘` / `✉` cues, and a built-in sonar chime (distinct tones for finished vs waiting, cross-instance deduped, routed to Android over SSH bridge, muteable via `Alt+p` or `config.json`).
   - Press `Alt+b` and arrow through the rail (`↑`/`↓`) to **skim** running streams live with a slate-grey preview overlay without marking unread streams as read. Press `Esc` to snap back to your active stream, or `Enter` to open.
 - **Cross-stream peer talk (`handoff send --reply|--ask`, `desk reply`)**:
-  - Delegate bounded tasks (`--reply`) or read-only cross-repo questions (`--ask`) to sibling streams, delivered cleanly at their next pause, and get results back via `desk reply "<summary>"` without playing human courier.
-  - Hard **`hop <= 2` anti-ping-pong guardrail** (`hop 1/2` request -> `hop 2/2` reply, never auto-chains or force-interrupts), subtle Rail `✉` badge, and a 2-line Inspector Overview preview with **`X` (`Shift+x`) cancel veto** before delivery.
+  - Ask another stream for a bounded task (`--reply`) or a no-edit answer (`--ask`). Read-only behavior relies on the receiving agent. Use `desk reply --request ID "answer"` when more than one request is waiting.
+  - Peer conversations allow one request and one reply. The Inspector shows pending work. Press `X` to cancel while it is still pending. An idle stream or a standalone send may receive the message immediately.
 - **Embedded multilingual Voice Notes (`F6` / `Ctrl+Space m`)**:
   - Push-to-talk voice transcription straight into the active agent prompt via Gemini (OpenRouter or Google AI Studio), tuned for verbatim multilingual code-switching with a 16-bit PCM silence gate.
   - Works on Linux (PulseAudio/ALSA), macOS (AVFoundation), WSL2 (native Windows DirectShow mic via `ffmpeg.exe` + live **Input device** picker in `Settings -> [5] Voice`), and Android Termux (`termux-microphone-record`).
 - **Mobile & Termux SSH companion (`<85` cols)**:
   - Automatic edge-to-edge compact layout with 1-tap top-bar `≡ Streams` & `● Next` buttons and a zero-SIGWINCH bottom Fleet overlay drawer.
-  - Optional Termux bridge (`scripts/termux-setup.sh`, `scripts/termux-bridge.py` over `RemoteForward 19876`): 1-tap links automatically rewrite `localhost:<port>` to verified `tailscale serve` HTTPS MagicDNS URLs and open directly in Android Chrome; `Alt+v` pulls your latest Android screenshot straight into the active stream; Android `Share -> Termux` uploads images via `desk paste`; Desk sonar bells play on your phone.
+  - The optional Termux bridge opens links and fetches screenshots over SSH. Pair the device with `scripts/termux-setup.sh`. Share uploads require an explicit destination.
 - **Resume past chats into Desk (`Alt+o` / `desk chats` / `desk adopt`)**:
   - Browse and filter saved conversations across **Claude Code**, **Antigravity (`agy`)**, **Codex**, **Gemini CLI**, and **Pi** by project or keyword, customize the stream name or compatible harness, and resume any past session straight into a persistent Desk stream.
 - **Multi-pane cockpit**:
@@ -43,7 +43,7 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
   - Per-stream **Companion Shell** drawer (`Alt+t`) opening in the active stream's working directory — plus `desk shell --windows` (`-W`) on WSL2 to stage native Windows PowerShell commands (`winget`, UAC elevation).
 - **Safe agent-triggered companion terminal (`desk shell`)**:
   - Agents can request a human-operated terminal via `desk shell --cmd "..." --note "..."` (or the `open_terminal` MCP tool).
-  - Commands are **staged into your shell prompt and never auto-executed** (`\r`/`\n` rejected and stripped), so you inspect and press `Enter` yourself for `sudo` or interactive commands.
+  - Commands stay in a banner until you press `Alt+y` or click Paste. Check that the shell is ready and its input line is empty. Review the command before pressing Enter.
 - **Cross-harness handoff (`desk switch`) & per-harness consumption (`desk usage` / `Alt+u`)**:
   - Hand a stream cleanly between `claude`, `codex`, `agy`, and custom `claude_like` harnesses with a generated handoff summary and optional note (`Alt+s`).
   - Live usage table and top-bar pills across harnesses (automatically probes every ~2 min and preserves last-good readings on transient errors), plus exclusive local-GPU slot tracking and HTTP `health_url` offline warnings on stopped/parked Stage cards.
@@ -56,7 +56,7 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
 
 ## Peer-Stream Talk, Voice Notes & Project Setup
 
-Delegate read-only questions (`--ask`) or bounded tasks (`--reply`) across streams with a hard `hop <= 2` guard and `X` cancel veto in Inspector Overview, configure embedded multilingual Gemini voice notes (`Settings -> [5] Voice`), and register new projects with 2-step `Enter` mkdir confirmation (`Alt+N`).
+Delegate read-only questions (`--ask`) or bounded tasks (`--reply`) across streams with a hard `hop <= 2` guard and cancellation for pending requests in Inspector Overview, configure embedded multilingual Gemini voice notes (`Settings -> [5] Voice`), and register new projects with 2-step `Enter` mkdir confirmation (`Alt+N`).
 
 <p align="center">
   <img src="docs/assets/demo-peer-voice.gif" alt="agent-desk peer-stream talk, queued directive cancel, voice notes settings, and New Project mkdir confirmation demo" width="100%" />
@@ -72,7 +72,7 @@ SSH from Termux over Tailscale to get an automatic `<85`-column edge-to-edge lay
 
 ## Agent-Triggered Companion Shell (`desk shell`)
 
-When an agent needs a `sudo`, login, Windows PowerShell (`--windows`), or interactive command run in its working folder, it calls `desk shell --cmd "..." --note "..."` (or the `open_terminal` MCP tool). The per-stream Companion Shell drawer pops open with an amber request banner and **stages the command onto your prompt without pressing Enter** — keeping you in full control while hiding cleanly when you switch streams.
+An agent can ask you to run an interactive command with `desk shell` or the `open_terminal` MCP tool. Check the banner, make sure the prompt is empty, then paste with `Alt+y` and press Enter yourself.
 
 <p align="center">
   <img src="docs/assets/demo-shell.gif" alt="agent-desk per-stream companion shell demo: agent stages sudo command safely without auto-executing" width="100%" />
@@ -122,6 +122,10 @@ desk init --project myapp ~/code/myapp
 
 This creates `~/.config/desk/projects.json` and `~/.config/desk/config.json` (preserving any existing files), merges an `"agent-desk"` lifecycle hook entry into `~/.gemini/config/hooks.json` when Antigravity (`agy`) is present so `ask_question` dialogs immediately surface in `ATTENTION`, and installs the bundled `desk` skill into `~/.agents/skills/desk` — symlinking it automatically for Claude (`~/.claude/skills/desk`), Antigravity (`~/.gemini/config/skills/desk`), Codex (`~/.codex/skills/desk`), and OpenCode (`~/.config/opencode/skills/desk`) when present (use `--no-agy-hooks` or `--no-skill` to skip either).
 
+Fresh installs use a private tmux socket recorded in the Desk state directory. An existing registry keeps its socket. To load the global Desk bindings on a shared server, explicitly set `DESK_SHARED_TMUX_CONFIG=1`. `DESK_TMUX_SOCKET` overrides the saved socket. Use `desk doctor` to check the selection and diagnose malformed configuration.
+
+`--worktree` creates or verifies a separate Git checkout under `.claude/worktrees/`. Unsupported harnesses refuse that option. Desk keeps the worktree and branch after stream removal. Paused switches require supported planning or read-only flags. `--carry-on` requests normal operation. Answer folder trust prompts yourself.
+
 ### Optional: Android Termux mobile companion
 
 Inside Termux on Android (with SSH access to your workstation over Tailscale):
@@ -130,14 +134,16 @@ Inside Termux on Android (with SSH access to your workstation over Tailscale):
 curl -fsSL https://raw.githubusercontent.com/KarimMesallam/agent-desk/main/scripts/termux-setup.sh | bash -s -- my-workstation
 ```
 
-Installs `~/bin/desk-bridge` (loopback `127.0.0.1:19876` via SSH `RemoteForward 19876`) and `~/bin/termux-file-editor` (`Share -> Termux` image upload to the active Desk stream).
+Setup pairs the phone and host over SSH. The token files are `~/.config/desk/bridge-token` on the phone and `~/.local/state/desk/bridge-token` on the host. For a custom Desk home, place the host token there. Restart the bridge after rotating or removing the token. To revoke access, stop the bridge, remove both tokens, and pair again. `DESK_BRIDGE_TOKEN` overrides the corresponding file. Only enable `DESK_BRIDGE_ALLOW_UNPAIRED=1` if all processes with access to the forwarded port are trusted.
+
+Set `DESK_SHARE_STREAM=project/stream` in the Termux share environment. The share helper copies files to the host under `~/.local/state/desk/uploads/` until you delete them. It pastes the path without pressing Enter.
 
 ### Clean uninstall
 
 ```bash
 desk uninstall --dry-run   # preview every change first
 desk uninstall             # removes only hooks, skills, and symlinks Desk added
-desk uninstall --purge     # also removes ~/.config/desk and ~/.local/state/desk
+desk uninstall --purge     # also removes Desk config and known state files. Review remaining files manually.
 ```
 
 `desk uninstall` reads `~/.config/desk/install-manifest.json` and removes **only** what Desk itself added: it pops only the `"agent-desk"` key from `~/.gemini/config/hooks.json` (preserving all your other hooks and deleting the file only if empty), leaves pre-existing custom skills untouched, and never touches unrelated binaries or running tmux sessions.
@@ -172,7 +178,7 @@ desk ui
 | `F5` / `Ctrl+Space r` | Reload active harness in place on its saved conversation |
 | `Alt+u` / `Ctrl+Space u` | Harness Consumption & Limits modal (`r` live probe) |
 | `Alt+,` / `Ctrl+Space ,` | Settings modal (General, Interface & Files, Harnesses, Projects & Status, Voice) |
-| `Alt+n` / `Alt+N` | New stream modal / New project modal (Enter twice or `Alt+m` creates missing folder) |
+| `Alt+n` / `Alt+N` | New stream or, in an empty workspace, first project / New project |
 | `Alt+o` / `Ctrl+Space o` | Resume past chat (Claude, `agy`, Codex, Gemini CLI, Pi) into a Desk stream |
 | `Alt+r` / `F2` | Rename current stream live (zero agent restart) |
 | `Alt+s` | Switch harness (`claude` <-> `codex` <-> `agy` <-> custom `claude_like`) with handoff |
@@ -201,12 +207,13 @@ desk ls [--json]                                              # Fleet status & u
 desk ui                                                       # Launch the Rust TUI cockpit
 desk attach STREAM                                            # Attach raw tmux to a stream
 desk send STREAM "message" [--interrupt]                      # Steer a running stream
-desk paste [--stream STREAM] "text"                           # Bracketed-paste without pressing Enter
+desk paste --stream STREAM "text"                           # Bracketed-paste without pressing Enter
 desk reply [--stream STREAM] "summary"                        # Reply to a peer --reply/--ask directive (hop 2/2)
 desk shell [--cmd "..."] [--note "..."] [--windows]           # Open companion shell (stages only; -W = PowerShell on WSL2)
 desk usage [--json] [--refresh]                               # Per-harness consumption & limits
 desk switch STREAM --to codex [--note "..."]                  # Hand off conversation between harnesses
 desk park STREAM / desk restore STREAM                        # Stop & resume later on saved conversation
+desk bind STREAM SESSION_ID                                  # Resolve ambiguous Codex, agy or OpenCode sessions
 desk reload STREAM [--force]                                  # Restart harness in place on saved conversation
 desk rename STREAM NEW_NAME                                   # Live rename without restarting the agent
 desk rm STREAM [--park]                                       # Forget stream (files & history stay on disk)
@@ -216,8 +223,8 @@ Cross-stream helper (installed via `skills/desk/scripts/handoff`):
 
 ```bash
 handoff list                                                  # One-line table of all streams & tabs
-handoff send TARGET [--reply | --ask] < brief.txt             # Queue peer directive (hop 1/2; --ask = read-only)
-handoff reply "answer"                                        # Alias for `desk reply` (hop 2/2)
+handoff send TARGET [--reply | --ask] < brief.txt             # Ask for a task or a no-edit answer
+handoff reply --request ID "answer"                           # Reply to that specific request
 ```
 
 ## Configuration (`~/.config/desk/config.json`)
@@ -258,7 +265,9 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
   "voice": {
     "enabled": true,
     "provider": "openrouter",
-    "model": "google/gemini-2.5-flash",
+    "save_samples": false,
+    "auto_vocab": false,
+    "model": "google/gemini-3.8-flash",
     "languages": "en,ar"
   }
 }
@@ -279,9 +288,24 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 ## Security & Privacy
 
 - All stream state lives locally under `~/.local/state/desk` and `~/.config/desk` (`config.json` with saved voice keys stays `0600`).
-- `desk shell --cmd` rejects newline/carriage-return bytes in the CLI and strips them in `desk-ui`, staging commands into the shell prompt without sending `Enter`.
-- Peer-stream talk enforces `hop <= 2`, blocks peer `--now` interrupts, and exposes `X` cancel veto in Inspector Overview before delivery.
-- No telemetry, no cloud account required.
+- `desk shell` queues each command separately. After checking the terminal, use `Alt+y` to paste the displayed command once. Dismiss the banner to review the next one.
+- Connected peer sends wait when an agent is busy or waiting for input. An idle agent may receive a message immediately. Only pending work can be cancelled. Standalone `desk send` goes directly to the terminal.
+- When `DESK_HOME` is set, clients use standalone mode unless `DESK_URL` is explicitly configured. The default server URL for the ordinary home is `http://127.0.0.1:4475`.
+
+### What leaves the machine
+
+| Feature | Recipient and inputs | Local storage |
+| --- | --- | --- |
+| Voice recording | The selected provider receives audio and the prompt, including vocabulary hints. OpenRouter routes requests to the chosen model. Direct Gemini uses Google. | `voice.save_samples` defaults to false. Enabling it retains up to five recordings plus transcripts and diagnostics. Use `desk voice clear` to remove saved samples. |
+| Project vocabulary | `desk voice vocab PROJECT --refresh` sends project metadata, instructions, filenames and commit subjects to OpenRouter. `voice.auto_vocab` enables background refresh. Both require an OpenRouter key. | Vocabulary terms stay in the Desk state directory. Auto-refresh is off by default. |
+| Companion shell | A requested watch can forward command output to the stream's agent and its provider. `Alt+e` can also send visible output. Treat the output as shared even when redaction is enabled. | Check the prompt is empty before pasting. Editing a staged command before Enter cancels its watch. Without a staged command, the sharing badge indicates a watch for subsequent output. Avoid secrets in watched output. |
+| Connected handoff | `DESK_HANDOFF_SUMMARY=1` lets DeepSeek via OpenRouter summarize the transcript digest, questions, errands and a reminder to review pending directives. Otherwise Desk builds a local handoff. | The Markdown handoff persists under `handoffs/`. |
+| Connected decisions | `DESK_SECOND_OPINION=1` sends held questions and context to Gemini. `DESK_DIRECTIVE_SUMMARY=1` lets DeepSeek via OpenRouter summarize long directives. | The server keeps requests and directives in its database. Silence never approves a question. Only a matching user-created rule can answer automatically. |
+| Ask Desk and project goals | Ask Desk sends questions and selected context to the model you choose. Connected goal generation can send project plans, tracker items and commit evidence to DeepSeek via OpenRouter. | The server stores chats and goals. These are separate from the three opt-in summary and review settings. |
+
+Connected server features require a separate server installation. The public Core distribution contains only the client. Voice model availability and rates depend on your provider and model selection.
+
+Provider retention depends on your account and provider settings. Removing local files does not delete remote records. Set connected options in the server environment. Restart the server during your next maintenance window for changed settings to take effect.
 
 ## Comparison
 

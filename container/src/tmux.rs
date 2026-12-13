@@ -9,8 +9,11 @@ pub fn tmux_name(stream_id: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct TmuxSessionFact {
+    pub owner: String,
+    pub launch: String,
     pub attached: bool,
     pub touched_at: Option<i64>,
+    pub session_created: Option<i64>,
     pub pane_id: String,
     pub command: String,
     pub desk_mark: String,
@@ -26,7 +29,15 @@ pub struct TmuxClient {
 impl TmuxClient {
     pub fn from_env() -> Self {
         Self {
-            socket: std::env::var("DESK_TMUX_SOCKET").ok().filter(|s| !s.is_empty()),
+            socket: std::env::var("DESK_TMUX_SOCKET")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::fs::read_to_string(crate::desk_api::desk_home().join("tmux-socket"))
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                }),
         }
     }
 
@@ -59,7 +70,7 @@ impl TmuxClient {
                 "list-panes",
                 "-a",
                 "-F",
-                "#{session_name}\t#{session_group}\t#{session_attached}\t#{session_activity}\t#{pane_id}\t#{@desk_agent}\t#{pane_current_command}\t#{@desk}\t#{@desk_note}\t#{pane_in_mode}",
+                "#{session_name}\t#{session_group}\t#{session_attached}\t#{session_activity}\t#{pane_id}\t#{@desk_agent}\t#{pane_current_command}\t#{@desk}\t#{@desk_note}\t#{pane_in_mode}\t#{session_created}\t#{@desk_owner}\t#{@desk_launch}",
             ])
             .output();
         let Ok(out) = out else {
@@ -87,6 +98,7 @@ impl TmuxClient {
             let desk_mark = parts[7];
             let desk_note = parts[8];
             let pane_in_mode = parts.get(9).is_some_and(|v| *v != "0" && !v.is_empty());
+            let session_created = parts.get(10).and_then(|v| v.parse::<i64>().ok());
 
             if name.starts_with(VIEW_PREFIX) {
                 if !group.is_empty() {
@@ -99,7 +111,10 @@ impl TmuxClient {
                 continue;
             }
 
-            let pane_num = pane_id.trim_start_matches('%').parse::<u32>().unwrap_or(u32::MAX);
+            let pane_num = pane_id
+                .trim_start_matches('%')
+                .parse::<u32>()
+                .unwrap_or(u32::MAX);
             raw.entry(name.to_string())
                 .and_modify(|(fact, has_marked, _grp)| {
                     let cur_num = fact
@@ -119,8 +134,11 @@ impl TmuxClient {
                 .or_insert_with(|| {
                     (
                         TmuxSessionFact {
+                            owner: parts.get(11).unwrap_or(&"").to_string(),
+                            launch: parts.get(12).unwrap_or(&"").to_string(),
                             attached,
                             touched_at,
+                            session_created,
                             pane_id: pane_id.to_string(),
                             command: command.to_string(),
                             desk_mark: desk_mark.to_string(),
@@ -226,10 +244,7 @@ impl TmuxClient {
         }
         args.push("-t".to_string());
         args.push(format!("={session}"));
-        self.cmd()
-            .args(&args)
-            .status()
-            .is_ok_and(|s| s.success())
+        self.cmd().args(&args).status().is_ok_and(|s| s.success())
     }
 
     /// Run raw interactive `tmux attach-session` / `switch-client` (escape hatch `Alt+Enter`).

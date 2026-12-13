@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 HOME = str(Path.home())
@@ -60,7 +62,34 @@ def read_peer_state(stream_id: str) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        data = json.loads(raw)
+        if isinstance(data, dict) and "inbox" not in data and data.get("reply_to"):
+            marker = "legacy-" + hashlib.sha256(raw).hexdigest() + ".receipt"
+            if (path.parent / marker).is_file():
+                return {}
+        if isinstance(data, dict) and isinstance(data.get("inbox"), dict):
+            active = {}
+            for key, item in data["inbox"].items():
+                if not key.isalnum() or not isinstance(item, dict):
+                    continue
+                receipt = peer_state_dir() / (key + ".receipt")
+                start = item.get("ts") or 0
+                ttl = PEER_PENDING_TTL
+                if receipt.is_file():
+                    if receipt.read_text().strip() != "delivered":
+                        continue
+                    start = int(receipt.stat().st_mtime)
+                elif item.get("queued"):
+                    ttl = 6 * 3600
+                if isinstance(start, int) and time.time() - start <= ttl:
+                    active[key] = item
+            data["inbox"] = active
+            if active:
+                data.update(next(iter(active.values())))
+                data["ts"] = int(time.time())
+            else:
+                data["reply_to"] = None
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -73,6 +102,10 @@ def update_peer_state(stream_id: str, updates: dict) -> None:
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         current = read_peer_state(stream_id)
+        inbox = current.setdefault("inbox", {})
+        if not inbox and current.get("reply_to") and not current.get("request"):
+            inbox["legacy"] = {k: current.get(k) for k in ("reply_to", "from", "ts", "mode", "hop")}
+        inbox[updates["request"]] = updates
         current.update(updates)
         path = peer_state_path(stream_id)
         tmp = path.with_suffix(f".tmp.{os.getpid()}")
@@ -441,6 +474,8 @@ def cmd_send(args: argparse.Namespace) -> None:
         )
 
     reply_cmd = "desk reply" if row.get("in_desk") else f"desk reply --stream {row['id']}"
+    request_id = uuid.uuid4().hex
+    reply_cmd += f" --request {request_id}"
     final_text = text
     if ask_mode:
         header = (
@@ -459,6 +494,9 @@ def cmd_send(args: argparse.Namespace) -> None:
     label = row["id"] if row.get("in_desk") else title_of(row.get("transcript")) or row.get("name") or row["id"][:8]
     mode = "now" if args.now else "next_pause"
 
+    if not args.dry_run:
+        print("Delivery may be immediate. Only queued work can be cancelled." +
+              (" Read-only is a request to the agent." if ask_mode else ""), file=sys.stderr)
     via_desk = post_cockpit_directive(
         final_text,
         row["id"],
@@ -502,6 +540,9 @@ def cmd_send(args: argparse.Namespace) -> None:
             if row.get("in_desk"):
                 if not args.dry_run:
                     cmd = [str(desk_cli()), "send", row["id"]]
+                    print("Sending now via standalone Desk. No cancellation window.", file=sys.stderr)
+                    if row.get("launch"):
+                        cmd += ["--if-launch", row["launch"]]
                     if args.now:
                         cmd.append("--interrupt")
                     cmd += ["--", final_text]
@@ -518,6 +559,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                 "from": sender,
                 "to": row["id"],
                 "reply_to": sender,
+                "request": request_id,
+                "queued": via_desk,
                 "mode": "ask" if ask_mode else "edit",
                 "hop": 1,
                 "ts": int(time.time()),
@@ -526,11 +569,9 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     suffix = " (read-only ask, reply requested)" if ask_mode else (" (reply requested)" if want_reply else "")
     if via_desk:
-        when = "now" if args.now else "at its next pause"
-        verb = "would be queued" if args.dry_run else "queued"
-        print(
-            f"{verb} for {target_of(row)}{suffix} ({len(final_text)} chars), delivered {when}; Desk shows it on /directive"
-        )
+        when = "immediate delivery requested" if args.now else "may send now or wait for a pause"
+        verb = "would be submitted" if args.dry_run else "submitted"
+        print(f"{verb} for {target_of(row)}{suffix} ({len(final_text)} chars), {when}. Only pending items can be cancelled.")
     else:
         verb = "would be sent" if args.dry_run else "sent"
         print(f"{verb} to {target_of(row)}{suffix} ({len(final_text)} chars) via standalone desk send")
@@ -540,6 +581,8 @@ def cmd_reply(args: argparse.Namespace) -> None:
     cmd = [str(desk_cli()), "reply"]
     if args.stream:
         cmd += ["--stream", args.stream]
+    if args.request:
+        cmd += ["--request", args.request]
     if args.dry_run:
         cmd.append("--dry-run")
     if args.text:
@@ -562,8 +605,9 @@ def main(argv: list[str]) -> int:
     send.add_argument("--force-human", action="store_true", help="explicit human override for hop limit or --now")
     send.add_argument("--dry-run", action="store_true", help="check the target and Desk, queue nothing")
     send.set_defaults(run=cmd_send)
-    rep = sub.add_parser("reply", help="reply back to the peer stream that sent the latest --reply/--ask directive")
+    rep = sub.add_parser("reply", help="reply to a pending peer request")
     rep.add_argument("--stream", "-s", default=None, help="current stream id override")
+    rep.add_argument("--request")
     rep.add_argument("--dry-run", action="store_true", help="validate reply target and hop limit without sending")
     rep.add_argument("text", nargs="*")
     rep.set_defaults(run=cmd_reply)

@@ -17,6 +17,34 @@ pub const DEFAULT_FG: Color = Color::Rgb(0xED, 0xEF, 0xF2);
 pub const CURSOR_BG: Color = Color::Rgb(0xF4, 0xB7, 0x40);
 pub const CURSOR_FG: Color = Color::Rgb(0x1A, 0x13, 0x00);
 
+/// Suppress ANSI italic (`\x1b[3m`) on SSH/mobile terminals (notably Android Termux), where a
+/// single-weight `font.ttf` synthesizes or falls back to a wider italic face that drifts long
+/// italic runs past the right Stage border and clips trailing words. Override with `DESK_ITALIC=1`
+/// or `DESK_NO_ITALIC=1`.
+fn suppress_italic_for_terminal() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static SUPPRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPRESS.get_or_init(|| {
+            if std::env::var("DESK_NO_ITALIC").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            }) {
+                return true;
+            }
+            if std::env::var("DESK_ITALIC").ok().is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            }) {
+                return false;
+            }
+            crate::links::is_ssh_session()
+        })
+    }
+}
+
 /// Paint an `alacritty_terminal::Term` viewport straight into a `ratatui::Buffer` rectangle.
 /// Returns any explicit OSC 8 hyperlinks encountered so they become clickable alongside auto-detected URLs.
 pub fn render_term<T: EventListener>(
@@ -69,7 +97,11 @@ pub fn render_term<T: EventListener>(
             if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
                 let dst = &mut buf[(buf_x, buf_y)];
                 dst.set_char(' ');
-                dst.set_style(Style::default().fg(map_color(cell.fg)).bg(map_color(cell.bg)));
+                dst.set_style(
+                    Style::default()
+                        .fg(map_color(cell.fg))
+                        .bg(map_color(cell.bg)),
+                );
                 dst.set_diff_option(CellDiffOption::default());
                 continue;
             }
@@ -84,7 +116,7 @@ pub fn render_term<T: EventListener>(
             if cell.flags.contains(Flags::DIM) {
                 mods |= Modifier::DIM;
             }
-            if cell.flags.contains(Flags::ITALIC) {
+            if cell.flags.contains(Flags::ITALIC) && !suppress_italic_for_terminal() {
                 mods |= Modifier::ITALIC;
             }
             if cell.flags.intersects(Flags::ALL_UNDERLINES) {
@@ -104,7 +136,10 @@ pub fn render_term<T: EventListener>(
 
             if let Some(hl) = cell.hyperlink() {
                 let uri = hl.uri();
-                if uri.starts_with("http://") || uri.starts_with("https://") {
+                if uri.starts_with("http://")
+                    || uri.starts_with("https://")
+                    || uri.starts_with("file://")
+                {
                     if let Some(last) = osc8_links.last_mut()
                         && last.url == uri
                         && let Some(span) = last.spans.last_mut()
@@ -200,15 +235,38 @@ fn map_color(color: VteColor) -> Color {
 }
 
 /// Snapshot of a CLI harness's bottom prompt box inside `alacritty_terminal::Term`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromptBoxState {
     pub has_draft: bool,
-    /// Number of inner lines inside the prompt box (`bot - top - 1`).
+    /// Number of inner lines inside the prompt box (`input_bot - input_top`).
     pub inner_lines: usize,
     /// 0-based line index of the terminal cursor inside the prompt box, when inside it.
     pub cursor_line_in_box: Option<usize>,
     /// Fast FNV-1a hash of visible non-placeholder characters inside the prompt box.
     pub content_hash: u64,
+    /// Inclusive 0-based viewport row where prompt input lines start.
+    pub input_top: usize,
+    /// Exclusive 0-based viewport row where prompt input lines end.
+    pub input_bot: usize,
+    /// First editable column on the first prompt row (after `> ` / `❯ ` / `› ` / `┃ `).
+    pub first_content_col: usize,
+    /// Left gutter column on continuation rows when leading spaces align with `first_content_col`.
+    pub cont_gutter_col: usize,
+}
+
+/// Cursor movement needed to jump to a tapped cell inside a harness prompt box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptCursorMove {
+    /// Move horizontally on the current row (`< 0` = Left, `> 0` = Right).
+    Horizontal(i32),
+    /// Move vertically (`< 0` = Up, `> 0` = Down) first, then settle horizontally once the
+    /// harness redraws the cursor on `target_box_line` (0-based line inside the prompt box,
+    /// so toast banners or streaming output shifting the box vertically cannot miss settle).
+    VerticalThenHorizontal {
+        row_delta: i32,
+        target_col: usize,
+        target_box_line: usize,
+    },
 }
 
 /// Inspect the live bottom prompt box of an embedded CLI harness (`claude`, `agy`, `codex`, etc.)
@@ -283,10 +341,7 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
             if let Some(pos) = s.find("%/") {
                 let before = s[..pos].trim_end();
                 let after = &s[pos + 2..];
-                let has_digit_before = before
-                    .chars()
-                    .last()
-                    .is_some_and(|ch| ch.is_ascii_digit());
+                let has_digit_before = before.chars().last().is_some_and(|ch| ch.is_ascii_digit());
                 let after_tok = after.split_whitespace().next().unwrap_or("");
                 let has_window_after = after_tok
                     .chars()
@@ -342,11 +397,26 @@ pub fn inspect_prompt_box<T: EventListener>(term: &Term<T>) -> Option<PromptBoxS
                 }
             }
         }
+        let first_content_col = match prompt_col {
+            Some(pcol) => {
+                let after = pcol + 1;
+                if after < cols && matches!(first_row[Column(after)].c, ' ' | '\u{a0}' | '\0') {
+                    (after + 1).min(cols.saturating_sub(1))
+                } else {
+                    after.min(cols.saturating_sub(1))
+                }
+            }
+            None => 0,
+        };
         return Some(PromptBoxState {
             has_draft,
             inner_lines: bot - top - 1,
             cursor_line_in_box,
             content_hash: hash,
+            input_top: top + 1,
+            input_bot: bot,
+            first_content_col,
+            cont_gutter_col: first_content_col,
         });
     }
 
@@ -400,7 +470,9 @@ fn inspect_opencode_prompt_box(
     };
 
     let search_from = screen_lines.saturating_sub(6);
-    let bot = (search_from..screen_lines).rev().find(|&r| is_bottom_bar(r))?;
+    let bot = (search_from..screen_lines)
+        .rev()
+        .find(|&r| is_bottom_bar(r))?;
     let mut top = bot;
     let mut left_col = None;
     while top > 0 && bot - (top - 1) <= 29 {
@@ -445,12 +517,227 @@ fn inspect_opencode_prompt_box(
     } else {
         None
     };
+    let first_content_col = (bar_col + 2).min(cols.saturating_sub(1));
     Some(PromptBoxState {
         has_draft,
         inner_lines: input_end - top,
         cursor_line_in_box,
         content_hash: hash,
+        input_top: top,
+        input_bot: input_end,
+        first_content_col,
+        cont_gutter_col: first_content_col,
     })
+}
+
+fn prompt_row_min_col(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cols: usize,
+    pbox: PromptBoxState,
+    row_idx: usize,
+    cur_col: usize,
+) -> usize {
+    if row_idx == pbox.input_top {
+        return pbox.first_content_col.min(cols.saturating_sub(1));
+    }
+    let gutter = pbox.cont_gutter_col.min(cols.saturating_sub(1));
+    if gutter == 0 || cur_col < gutter {
+        return 0;
+    }
+    let r = &grid[Line(row_idx as i32)];
+    let all_gutter =
+        (0..gutter).all(|c| matches!(r[Column(c)].c, ' ' | '\u{a0}' | '\0' | '│' | '┃'));
+    if all_gutter { gutter } else { 0 }
+}
+
+/// Column directly after the rightmost non-blank character on `row_idx`, clamped to `[min_col, cols - 1]`.
+fn row_text_end_col(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cols: usize,
+    row_idx: usize,
+    min_col: usize,
+) -> usize {
+    if cols == 0 {
+        return 0;
+    }
+    let r = &grid[Line(row_idx as i32)];
+    let mut last_non_blank: Option<usize> = None;
+    for c in (min_col..cols).rev() {
+        let cell = &r[Column(c)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let ch = cell.c;
+        if ch != '\0' && ch != ' ' && ch != '\u{a0}' && ch != '│' && ch != '┃' {
+            let w = ch.width().unwrap_or(1).max(1);
+            last_non_blank = Some((c + w).min(cols - 1));
+            break;
+        }
+    }
+    last_non_blank.unwrap_or(min_col).max(min_col)
+}
+
+/// Count exact Left (`< 0`) / Right (`> 0`) keystrokes from `cur_col` to `target_col` on `row_idx`,
+/// skipping `WIDE_CHAR_SPACER` cells and clamping `target_col` within `[min_col, max_col]`.
+fn horizontal_steps_on_row(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cols: usize,
+    row_idx: usize,
+    cur_col: usize,
+    raw_tap_col: usize,
+    min_col: usize,
+) -> Option<i32> {
+    if cols == 0 {
+        return None;
+    }
+    let r = &grid[Line(row_idx as i32)];
+    let max_col = row_text_end_col(grid, cols, row_idx, min_col).max(cur_col.min(cols - 1));
+    let mut target = raw_tap_col.clamp(min_col, max_col);
+    // If the user tapped the trailing half of a 2-column glyph, snap onto its leading cell.
+    if target > min_col && r[Column(target)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        target -= 1;
+    }
+    let cur = cur_col.min(cols - 1);
+    if target == cur {
+        return None;
+    }
+    let (lo, hi, sign) = if target < cur {
+        (target, cur, -1i32)
+    } else {
+        (cur, target, 1i32)
+    };
+    let mut steps = 0i32;
+    for c in lo..hi {
+        let cell = &r[Column(c)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        steps += 1;
+    }
+    if steps == 0 { None } else { Some(steps * sign) }
+}
+
+/// Plan cursor arrow moves to jump to `(tap_col, tap_row)` inside a harness prompt box (`agy`,
+/// `codex`, `pi`, etc.). Returns `None` if scrolled back, cursor hidden, prompt empty, or tap
+/// lands outside the active prompt input rows.
+pub fn plan_prompt_tap<T: EventListener>(
+    term: &Term<T>,
+    tap_col: u16,
+    tap_row: u16,
+) -> Option<PromptCursorMove> {
+    let content = term.renderable_content();
+    if content.display_offset != 0
+        || !content.mode.contains(TermMode::SHOW_CURSOR)
+        || content.cursor.shape == CursorShape::Hidden
+    {
+        return None;
+    }
+    let pbox = inspect_prompt_box(term)?;
+    if !pbox.has_draft {
+        return None;
+    }
+    let cur_row = usize::try_from(content.cursor.point.line.0).ok()?;
+    let cur_col = content.cursor.point.column.0;
+    let t_row = tap_row as usize;
+    let t_col = tap_col as usize;
+    if cur_row < pbox.input_top
+        || cur_row >= pbox.input_bot
+        || t_row < pbox.input_top
+        || t_row >= pbox.input_bot
+    {
+        return None;
+    }
+    let cols = term.columns();
+    if t_row == cur_row {
+        let min_col = prompt_row_min_col(term.grid(), cols, pbox, cur_row, cur_col);
+        let delta = horizontal_steps_on_row(term.grid(), cols, cur_row, cur_col, t_col, min_col)?;
+        Some(PromptCursorMove::Horizontal(delta))
+    } else {
+        Some(PromptCursorMove::VerticalThenHorizontal {
+            row_delta: t_row as i32 - cur_row as i32,
+            target_col: t_col,
+            target_box_line: t_row - pbox.input_top,
+        })
+    }
+}
+
+/// Phase-2 horizontal settle after a vertical `Up`/`Down` move inside a prompt box.
+/// Matches by `target_box_line` (0-based line index inside the prompt box) so toast banners
+/// or streaming output shifting the prompt box vertically never miss the settle.
+/// Returns `Some(delta)` once the live cursor has landed on `target_box_line` (`Some(0)` means
+/// already at the tapped column and ready to disarm; `None` means still waiting for redraw).
+pub fn plan_prompt_horizontal_settle<T: EventListener>(
+    term: &Term<T>,
+    target_col: usize,
+    target_box_line: usize,
+) -> Option<i32> {
+    let content = term.renderable_content();
+    if content.display_offset != 0
+        || !content.mode.contains(TermMode::SHOW_CURSOR)
+        || content.cursor.shape == CursorShape::Hidden
+    {
+        return None;
+    }
+    let pbox = inspect_prompt_box(term)?;
+    if pbox.cursor_line_in_box != Some(target_box_line) {
+        return None;
+    }
+    let cur_row = pbox.input_top + target_box_line;
+    let cols = term.columns();
+    let cur_col = content.cursor.point.column.0;
+    let min_col = prompt_row_min_col(term.grid(), cols, pbox, cur_row, cur_col);
+    Some(
+        horizontal_steps_on_row(term.grid(), cols, cur_row, cur_col, target_col, min_col)
+            .unwrap_or(0),
+    )
+}
+
+/// Plan horizontal cursor move on the active command row of a plain interactive shell (`zsh`,
+/// `bash`, PowerShell) when NOT in alt-screen or mouse-reporting mode (`vim`, `htop`, `less`).
+/// Only moves on `tap_row == cur_row` so `Up`/`Down` can never accidentally recall shell history.
+pub fn plan_shell_tap<T: EventListener>(term: &Term<T>, tap_col: u16, tap_row: u16) -> Option<i32> {
+    let content = term.renderable_content();
+    if content.display_offset != 0
+        || !content.mode.contains(TermMode::SHOW_CURSOR)
+        || content.cursor.shape == CursorShape::Hidden
+        || content
+            .mode
+            .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+    {
+        return None;
+    }
+    let cur_row = usize::try_from(content.cursor.point.line.0).ok()?;
+    if tap_row as usize != cur_row {
+        return None;
+    }
+    let cols = term.columns();
+    let cur_col = content.cursor.point.column.0.min(cols.saturating_sub(1));
+    let grid = term.grid();
+    let r = &grid[Line(cur_row as i32)];
+
+    // Detect the leftmost prompt delimiter (`❯ `, `$ `, `% `, `# `, `> `) strictly left of the cursor.
+    // Scanning left-to-right ensures shell redirections like `echo foo > bar` don't shadow `❯ `,
+    // and requiring a delimiter avoids sending stray arrows into `sudo` password / `[y/N]` prompts.
+    let mut min_col: Option<usize> = None;
+    for c in 0..cur_col.min(cols.saturating_sub(1)) {
+        let ch = r[Column(c)].c;
+        if matches!(ch, '❯' | '$' | '%' | '#' | '>') && matches!(r[Column(c + 1)].c, ' ' | '\u{a0}')
+        {
+            min_col = Some((c + 2).min(cols.saturating_sub(1)));
+            break;
+        }
+    }
+    let min_col = min_col?;
+    // Only move if there is actual typed command text after the prompt delimiter.
+    let end_col = row_text_end_col(grid, cols, cur_row, min_col);
+    if end_col <= min_col && cur_col <= min_col {
+        return None;
+    }
+    horizontal_steps_on_row(grid, cols, cur_row, cur_col, tap_col as usize, min_col)
 }
 
 /// Returns:
@@ -459,6 +746,29 @@ fn inspect_opencode_prompt_box(
 /// - `None`        -> no recognizable prompt box is visible (fall back to keystroke tracker)
 pub fn detect_prompt_draft<T: EventListener>(term: &Term<T>) -> Option<bool> {
     inspect_prompt_box(term).map(|p| p.has_draft)
+}
+
+/// Extract plain visible text rows from `term` (skipping wide-char spacer cells).
+pub fn extract_visible_plain_text<T: EventListener>(term: &Term<T>) -> String {
+    let grid = term.grid();
+    let rows = grid.screen_lines();
+    let cols = grid.columns();
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row = &grid[Line(r as i32)];
+        let mut line = String::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &row[Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            if cell.c != '\0' {
+                line.push(cell.c);
+            }
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out.join("\n")
 }
 
 fn looks_like_numbered_choice(
@@ -557,20 +867,23 @@ mod tests {
 
         // 2) Typed claude draft -> Some(true)
         let mut t2 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
-        let draft_claude = format!("\x1b[6;1H{rule}\r\n❯ fix the billing bug\r\n{rule}\r\n  INSERT");
+        let draft_claude =
+            format!("\x1b[6;1H{rule}\r\n❯ fix the billing bug\r\n{rule}\r\n  INSERT");
         p.advance(&mut t2, draft_claude.as_bytes());
         assert_eq!(detect_prompt_draft(&t2), Some(true));
 
         // 3) Empty agy prompt -> Some(false)
         let mut t3 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
-        let empty_agy = format!("\x1b[7;1H{rule}\r\n\x1b[94m>\x1b[39m \r\n{rule}\r\n? for shortcuts");
+        let empty_agy =
+            format!("\x1b[7;1H{rule}\r\n\x1b[94m>\x1b[39m \r\n{rule}\r\n? for shortcuts");
         p.advance(&mut t3, empty_agy.as_bytes());
         assert_eq!(detect_prompt_draft(&t3), Some(false));
 
         // 4) Non-empty agy prompt -> Some(true)
         let mut t4 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
-        let draft_agy =
-            format!("\x1b[7;1H{rule}\r\n\x1b[94m>\x1b[39m refactor the parser\r\n{rule}\r\n? for shortcuts");
+        let draft_agy = format!(
+            "\x1b[7;1H{rule}\r\n\x1b[94m>\x1b[39m refactor the parser\r\n{rule}\r\n? for shortcuts"
+        );
         p.advance(&mut t4, draft_agy.as_bytes());
         assert_eq!(detect_prompt_draft(&t4), Some(true));
 
@@ -614,12 +927,14 @@ mod tests {
         let rtop = format!("╭{}╮", "─".repeat(40));
         let rbot = format!("╰{}╯", "─".repeat(40));
         let mut t9 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
-        let empty_gem = format!("\x1b[6;1H{rtop}\r\n│ >                                      │\r\n{rbot}");
+        let empty_gem =
+            format!("\x1b[6;1H{rtop}\r\n│ >                                      │\r\n{rbot}");
         p.advance(&mut t9, empty_gem.as_bytes());
         assert_eq!(detect_prompt_draft(&t9), Some(false));
 
         let mut t10 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
-        let draft_gem = format!("\x1b[6;1H{rtop}\r\n│ > inspect the router                   │\r\n{rbot}");
+        let draft_gem =
+            format!("\x1b[6;1H{rtop}\r\n│ > inspect the router                   │\r\n{rbot}");
         p.advance(&mut t10, draft_gem.as_bytes());
         assert_eq!(detect_prompt_draft(&t10), Some(true));
 
@@ -630,7 +945,8 @@ mod tests {
         assert_eq!(detect_prompt_draft(&t11), Some(false));
 
         let mut t12 = Term::new(Config::default(), &SimpleDims(60, 10), VoidListener);
-        let draft_pi = format!("\x1b[6;1H{rule}\r\nhello pi\r\n{rule}\r\n~\r\n0.0%/262k (auto)\x1b[7;9H");
+        let draft_pi =
+            format!("\x1b[6;1H{rule}\r\nhello pi\r\n{rule}\r\n~\r\n0.0%/262k (auto)\x1b[7;9H");
         p.advance(&mut t12, draft_pi.as_bytes());
         let pi_st = inspect_prompt_box(&t12).expect("pi box detected");
         assert!(pi_st.has_draft);
@@ -674,5 +990,125 @@ mod tests {
         // Wide glyph at the very right edge (col 23) wraps to next line; col 23 stays a clean space.
         assert_eq!(buf[(23, 2)].symbol(), " ");
         assert_eq!(buf[(23, 2)].diff_option, CellDiffOption::default());
+    }
+
+    #[test]
+    fn plans_prompt_tap_single_row_clamping_wide_chars_and_multiline_settle() {
+        let mut p: Processor = Processor::new();
+        let rule = "─".repeat(52);
+
+        // 1) Single-row agy prompt: "> tap mod prompt" with cursor at end (col 16, row 6).
+        let mut t1 = Term::new(Config::default(), &SimpleDims(52, 10), VoidListener);
+        let single = format!("\x1b[6;1H{rule}\r\n> tap mod prompt\r\n{rule}\x1b[7;17H");
+        p.advance(&mut t1, single.as_bytes());
+        // Tap 'o' of "mod" at col 7 -> move Left 9 (16 -> 7).
+        assert_eq!(
+            plan_prompt_tap(&t1, 7, 6),
+            Some(PromptCursorMove::Horizontal(-9))
+        );
+        // Tap prompt marker '>' at col 0 -> clamps to col 2 (start of text), Left 14.
+        assert_eq!(
+            plan_prompt_tap(&t1, 0, 6),
+            Some(PromptCursorMove::Horizontal(-14))
+        );
+        // Tap past end of line (col 40) when cursor is at col 7 -> clamp to end (col 16), Right 9.
+        p.advance(&mut t1, b"\x1b[7;8H"); // cursor at col 7
+        assert_eq!(
+            plan_prompt_tap(&t1, 40, 6),
+            Some(PromptCursorMove::Horizontal(9))
+        );
+        // Tap outside prompt box (row 2) -> None.
+        assert_eq!(plan_prompt_tap(&t1, 7, 2), None);
+
+        // 2) Placeholder-only prompt -> None (never send arrows into empty prompt).
+        let mut t2 = Term::new(Config::default(), &SimpleDims(52, 10), VoidListener);
+        let placeholder =
+            format!("\x1b[6;1H{rule}\r\n> \x1b[2mAuto mode\x1b[0m\r\n{rule}\x1b[7;3H");
+        p.advance(&mut t2, placeholder.as_bytes());
+        assert_eq!(plan_prompt_tap(&t2, 6, 6), None);
+
+        // 3) Wrapped / multiline agy prompt: short first row + long second row, cursor on row 7 col 30.
+        let mut t3 = Term::new(Config::default(), &SimpleDims(52, 12), VoidListener);
+        let multi = format!(
+            "\x1b[6;1H{rule}\r\n> short\r\n  much longer second line here\r\n{rule}\x1b[8;31H"
+        );
+        p.advance(&mut t3, multi.as_bytes());
+        // Phase 1: tapping 'o' of "short" (col 4, row 6 -> box line 0) requests 1x Up + settle.
+        assert_eq!(
+            plan_prompt_tap(&t3, 4, 6),
+            Some(PromptCursorMove::VerticalThenHorizontal {
+                row_delta: -1,
+                target_col: 4,
+                target_box_line: 0,
+            })
+        );
+        // Before redraw lands on box line 0, settle waits (returns None).
+        assert_eq!(plan_prompt_horizontal_settle(&t3, 4, 0), None);
+        // Simulate agy moving cursor up onto shorter row 6 -> clamps at col 7 (`> short|`).
+        p.advance(&mut t3, b"\x1b[7;8H");
+        assert_eq!(plan_prompt_horizontal_settle(&t3, 4, 0), Some(-3));
+        // Even if a live toast shifts the entire prompt box down 2 rows (input_top 6 -> 8),
+        // box-relative `target_box_line == 0` still settles accurately!
+        let shifted = format!(
+            "\x1b[2J\x1b[8;1H{rule}\r\n> short\r\n  much longer second line here\r\n{rule}\x1b[9;8H"
+        );
+        p.advance(&mut t3, shifted.as_bytes());
+        assert_eq!(plan_prompt_horizontal_settle(&t3, 4, 0), Some(-3));
+
+        // 4) Wide emoji glyph (2 cols, 1 logical keystroke): "> a ⚡b" (a=2, sp=3, ⚡=4..5, b=6, cur=7).
+        let mut t4 = Term::new(Config::default(), &SimpleDims(52, 10), VoidListener);
+        let wide = format!("\x1b[6;1H{rule}\r\n> a \u{26a1}b\r\n{rule}\x1b[7;8H");
+        p.advance(&mut t4, wide.as_bytes());
+        // From col 7 to col 2 ('a'): cells 2,3,4,6 (skipping spacer at col 5) = 4 Left steps!
+        assert_eq!(
+            plan_prompt_tap(&t4, 2, 6),
+            Some(PromptCursorMove::Horizontal(-4))
+        );
+        // Tapping spacer col 5 snaps to col 4 ('⚡'): cells 4,6 = 2 Left steps!
+        assert_eq!(
+            plan_prompt_tap(&t4, 5, 6),
+            Some(PromptCursorMove::Horizontal(-2))
+        );
+
+        // 5) Companion shell tap: moves horizontally on cursor row, clamps to `$ `, ignores alt-screen.
+        let mut t5 = Term::new(Config::default(), &SimpleDims(52, 6), VoidListener);
+        p.advance(&mut t5, b"~/desk $ git commit -m mod");
+        // Cursor is at col 26, row 0; tap 'o' of "mod" at col 24 -> Left 2.
+        assert_eq!(plan_shell_tap(&t5, 24, 0), Some(-2));
+        // Tap on prompt prefix `~/desk` (col 3) -> clamps after `$ ` (col 9), Left 17.
+        assert_eq!(plan_shell_tap(&t5, 3, 0), Some(-17));
+        // Tap on another row -> None (never trigger shell Up/Down history).
+        assert_eq!(plan_shell_tap(&t5, 10, 1), None);
+        // Redirection `> ` inside command doesn't shadow the leading `❯ ` delimiter.
+        let mut t6 = Term::new(Config::default(), &SimpleDims(52, 6), VoidListener);
+        p.advance(&mut t6, "\u{276f} echo mod > out.txt".as_bytes());
+        // `❯`(0) ` `(1) `e`(2) `c`(3) `h`(4) `o`(5) ` `(6) `m`(7) `o`(8) ... end=20; tap 'o' at col 8 -> Left 12.
+        assert_eq!(plan_shell_tap(&t6, 8, 0), Some(-12));
+        // Non-shell interactive prompt (`Password: `) has no delimiter -> None.
+        let mut t7 = Term::new(Config::default(), &SimpleDims(52, 6), VoidListener);
+        p.advance(&mut t7, b"Password: secret");
+        assert_eq!(plan_shell_tap(&t7, 11, 0), None);
+        // Inside alt-screen (e.g. vim) -> None.
+        p.advance(&mut t5, b"\x1b[?1049hhello");
+        assert_eq!(plan_shell_tap(&t5, 1, 0), None);
+    }
+
+    #[test]
+    fn collects_file_osc8_hyperlinks() {
+        let mut t = Term::new(Config::default(), &SimpleDims(60, 4), VoidListener);
+        let mut p: alacritty_terminal::vte::ansi::Processor =
+            alacritty_terminal::vte::ansi::Processor::new();
+        p.advance(
+            &mut t,
+            b"\x1b]8;;file:///tmp/review.pdf\x07Read report\x1b]8;;\x07  \x1b]8;;https://example.com\x07Web\x1b]8;;\x07",
+        );
+        let area = Rect::new(0, 0, 60, 4);
+        let mut buf = Buffer::empty(area);
+        let links = render_term(&t, area, &mut buf, true);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].url, "file:///tmp/review.pdf");
+        assert_eq!(links[0].spans, vec![(0, 0, 11)]);
+        assert_eq!(links[1].url, "https://example.com");
+        assert_eq!(links[1].spans, vec![(0, 13, 16)]);
     }
 }

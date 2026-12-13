@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
-DESK = os.environ.get("DESK_URL", "http://127.0.0.1:4475")
+DESK = os.environ.get("DESK_URL", "" if os.environ.get("DESK_HOME") else "http://127.0.0.1:4475").strip().rstrip("/")
 HOLD_SECONDS = int(os.environ.get("DESK_HOLD_SECONDS", "21600"))
 
 
@@ -26,6 +26,8 @@ class _HookCancelled(BaseException):
 
 def call(method: str, path: str, body: dict | None = None, timeout: float = 5):
     """One request to Desk. The decoded JSON, or None when Desk has nothing to say yet."""
+    if not DESK:
+        raise OSError("Desk server disabled")
     request = urllib.request.Request(
         DESK + path,
         method=method,

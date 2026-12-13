@@ -9,7 +9,10 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
   build:
+    needs: checks
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -33,7 +36,7 @@ jobs:
         with:
           workspaces: container
       - name: Build desk-ui
-        run: cargo build --release --manifest-path container/Cargo.toml --target ${{ matrix.target }}
+        run: cargo build --locked --release --manifest-path container/Cargo.toml --target ${{ matrix.target }}
       - name: Package tarball
         run: |
           stage="dist/agent-desk-${{ matrix.target }}"
@@ -44,6 +47,18 @@ jobs:
           cp -R tmux skills LICENSE README.md "$stage/"
           printf '%s\n' "${GITHUB_REF_NAME#v}" > "$stage/VERSION"
           chmod 755 "$stage/skills/desk/scripts/handoff"
+          if test -x scripts/export-public.sh; then
+            scripts/export-public.sh "$RUNNER_TEMP/desk-core"
+            for name in tmux skills; do
+              diff -qr "$RUNNER_TEMP/desk-core/$name" "$stage/$name"
+            done
+            for file in bin/desk bin/desk-{mcp,stop,ask,agy-hook} LICENSE README.md; do
+              cmp "$RUNNER_TEMP/desk-core/$file" "$stage/$file"
+            done
+          fi
+          if find "$stage" -type l | grep -q . || grep -riIE '/home/[^ /]+/(\.|Downloads|Documents)|/Users/[^ /]+/(\.|Downloads|Documents)' "$stage"; then
+            exit 1
+          fi
           mkdir -p artifacts
           tar -czf "artifacts/agent-desk-${{ matrix.target }}.tar.gz" -C dist "agent-desk-${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
