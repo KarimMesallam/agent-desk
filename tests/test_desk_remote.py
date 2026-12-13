@@ -28,10 +28,12 @@ _spec = importlib.util.spec_from_loader("desk", _loader)
 desk = importlib.util.module_from_spec(_spec)
 _loader.exec_module(desk)
 
-# An agent stand-in: a menu in colour, then every key it is sent, shown the way `cat -vT` spells it.
+# BSD and GNU cat both support -t for tabs. Flush each key even without a newline.
+ECHO_KEYS = "stty raw -echo; exec cat -uvt"
+# An agent stand-in: a menu in colour, then every key it is sent.
 RAW_AGENT = (
     "printf 'Would you like to proceed?\\n\\033[38;5;80m1. Yes\\033[0m\\n2. No\\n'; "
-    "stty raw -echo; exec cat -vT"
+    + ECHO_KEYS
 )
 # One that fills its history first: 100 numbered lines.
 now = time.time
@@ -42,7 +44,7 @@ def five_minutes_on():
     return now() + 301
 
 
-LONG_AGENT = "seq -f 'line %g' 1 100; stty raw -echo; exec cat -vT"
+LONG_AGENT = """awk 'BEGIN {for (i=1; i<=100; i++) print "line", i}'; """ + ECHO_KEYS
 
 
 @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
