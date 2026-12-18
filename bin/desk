@@ -756,16 +756,20 @@ def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
             if cid not in target_ids:
                 target_ids.append(cid)
 
-    # Also track conversations explicitly claimed by OTHER non-parked streams so a directory
-    # fallback never touches a live peer stream sharing the same folder.
+    # Check if any OTHER non-parked stream shares this folder (including unbound peers).
+    entry_folder = os.path.realpath(entry["dir"]) if entry.get("dir") else None
+    has_other_live_in_folder = False
     other_active_convs: set[str] = set()
     for oid, other in registry.items():
         if oid == entry.get("id") or other.get("parked"):
             continue
+        if entry_folder and other.get("dir") and os.path.realpath(other["dir"]) == entry_folder:
+            has_other_live_in_folder = True
         for seg in other.get("history", []):
             if seg.get("conversation"):
                 other_active_convs.add(str(seg["conversation"]))
 
+    seg_started_ms = int((current(entry).get("started") or 0) * 1000) if entry.get("history") else 0
     now_ms = int(time.time() * 1000)
     sessions_quiesced = 0
     goals_paused = 0
@@ -779,19 +783,27 @@ def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-            # Fallback by directory if no conversation ID was saved yet (e.g. parked early).
-            if not target_ids and "session_v2" in tables and entry.get("dir"):
-                folder = os.path.realpath(entry["dir"])
+            # Fallback by directory ONLY when no other live stream shares this folder and the
+            # session was created at or after this stream segment started.
+            if (
+                not target_ids
+                and not has_other_live_in_folder
+                and "session_v2" in tables
+                and entry_folder
+                and seg_started_ms > 0
+            ):
                 rows = conn.execute(
-                    "SELECT id, directory FROM session_v2 "
+                    "SELECT id, directory, time_created FROM session_v2 "
                     "WHERE (parent_id IS NULL OR parent_id = '') "
                     "AND ((time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)) "
                     "     OR time_suspended IS NOT NULL OR resume_attempts > 0)"
                 ).fetchall()
-                for sid, directory in rows:
+                for sid, directory, time_created in rows:
                     if not sid or not directory or str(sid) in other_active_convs:
                         continue
-                    if os.path.realpath(directory) == folder and str(sid) not in target_ids:
+                    if (time_created or 0) < seg_started_ms - 5000:
+                        continue
+                    if os.path.realpath(directory) == entry_folder and str(sid) not in target_ids:
                         target_ids.append(str(sid))
 
             if not target_ids:
@@ -802,14 +814,13 @@ def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
                     row[1]
                     for row in conn.execute("PRAGMA table_info(session_v2)").fetchall()
                 }
-                if {"time_idle", "time_busy", "time_suspended", "resume_attempts", "idle_outcome"} <= cols:
+                if {"time_idle", "time_busy", "time_suspended", "resume_attempts"} <= cols:
                     for cid in target_ids:
                         cur = conn.execute(
                             "UPDATE session_v2 "
                             "SET time_idle = MAX(COALESCE(time_idle, 0), COALESCE(time_busy, 0), ?), "
                             "    time_suspended = NULL, "
-                            "    resume_attempts = 0, "
-                            "    idle_outcome = CASE WHEN idle_outcome IS NULL OR idle_outcome = '' THEN 'parked' ELSE idle_outcome END "
+                            "    resume_attempts = 0 "
                             "WHERE id = ? "
                             "  AND ((time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)) "
                             "       OR time_suspended IS NOT NULL "
@@ -860,8 +871,11 @@ def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
             conn.commit()
         finally:
             conn.close()
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as why:
+        print(
+            f"warning: could not quiesce OpenCode DB for {entry.get('id', '?')}: {why}",
+            file=sys.stderr,
+        )
     return {
         "sessions": sessions_quiesced,
         "goals_paused": goals_paused,
@@ -870,7 +884,12 @@ def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
 
 
 def find_opencode_conversation(
-    entry: dict, seg: dict, registry: dict
+    entry: dict,
+    seg: dict,
+    registry: dict,
+    *,
+    upper_bound: float | None = None,
+    peer_ambiguous: bool = False,
 ) -> str | None:
     """Match an OpenCode (`opencode` / `opencode_like`) segment to its SQLite session id."""
     db = opencode_db()
@@ -881,7 +900,9 @@ def find_opencode_conversation(
     expected_handoff = seg.get("handoff")
     stream_id = entry.get("id")
     start = seg["started"] - (2 if expected_handoff else 1)
-    end = (seg.get("ended") or int(time.time())) + 5
+    end: float = (seg.get("ended") or int(time.time())) + 5
+    if upper_bound is not None:
+        end = min(end, upper_bound)
     claimed_all = {
         s.get("conversation")
         for e in registry.values()
@@ -904,6 +925,9 @@ def find_opencode_conversation(
         and _marker_ok(s["id"])
     ]
     if fresh:
+        if peer_ambiguous:
+            entry["_ambiguous"] = "other unbound streams in this folder"
+            return None
         if len(fresh) > 1:
             entry["_ambiguous"] = ", ".join(sorted(x[2] for x in fresh))
         return fresh[0][2] if len(fresh) == 1 else None
@@ -1244,6 +1268,7 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
     stream_id = entry.get("id")
     since = seg["started"] - (2 if expected_handoff else 1)
     upper_bound: float | None = None
+    peer_ambiguous = False
     if not expected_handoff:
         entry_dir = os.path.realpath(entry["dir"])
         unbound_peers = [
@@ -1261,14 +1286,16 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
             )
             and os.path.realpath(peer.get("dir", "")) == entry_dir
         ]
-        # Only unbound peers launched within 60s of this segment genuinely overlap at startup.
-        if any(abs(current(p)["started"] - seg["started"]) <= 60 for p in unbound_peers):
-            entry["_ambiguous"] = "other unbound streams in this folder"
-            return None
+        # Overlapping startup peers (<=60s) or any still-unbound older peer in the same folder
+        # make a newly created candidate ambiguous (lazy-prompted older peer could own it),
+        # while two completely fresh streams with zero candidates on disk stay switchable/forkable.
+        overlapping_peers = [
+            p for p in unbound_peers if abs(current(p)["started"] - seg["started"]) <= 60
+        ]
         newer_peers = [
             current(p)["started"]
             for p in unbound_peers
-            if current(p)["started"] > seg["started"]
+            if current(p)["started"] > seg["started"] + 60
         ]
         older_peers = [
             current(p)["started"]
@@ -1277,11 +1304,8 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
         ]
         if newer_peers:
             upper_bound = min(newer_peers) - 1
-        if older_peers:
-            launch_cap = seg["started"] + 300
-            upper_bound = (
-                min(upper_bound, launch_cap) if upper_bound is not None else launch_cap
-            )
+        if older_peers or overlapping_peers:
+            peer_ambiguous = True
     claimed = {
         s.get("conversation")
         for e in registry.values()
@@ -1344,7 +1368,12 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                     continue
                 found[conversation.name] = made
     elif seg["agent"] in opencode_like_harnesses():
-        return find_opencode_conversation(entry, seg, registry)
+        return find_opencode_conversation(
+            entry, seg, registry, upper_bound=upper_bound, peer_ambiguous=peer_ambiguous
+        )
+    if found and peer_ambiguous:
+        entry["_ambiguous"] = "other unbound streams in this folder"
+        return None
     if len(found) > 1:
         entry["_ambiguous"] = ", ".join(sorted(found))
     return next(iter(found)) if len(found) == 1 else None
@@ -2090,7 +2119,7 @@ def _claude_turn_finished(session_id: str | None) -> bool:
 
 
 _CLAUDE_BG_BADGE_RE = re.compile(
-    r"\b[1-9]\d*\s+(?:local agent|background task)s?\b", re.IGNORECASE
+    r"\b[1-9]\d*\s+local agents?\b", re.IGNORECASE
 )
 _CLAUDE_BG_AGENT_ROW_RE = re.compile(
     r"^\s*◯\s+\S+.*(?:·\s*↓\s*[\d.,]+k?\s*tokens|\b\d+[smh]\b)", re.IGNORECASE
@@ -2795,8 +2824,10 @@ def _protected_pids(proc_table: dict[int, tuple[int, int, str, int, str]]) -> se
 
 
 def _session_pane_pids(target: str) -> list[int]:
-    """Pane root PIDs for a tmux session (empty if the session does not exist)."""
-    res = tmux("list-panes", "-s", "-t", "=" + target, "-F", "#{pane_pid}", check=False)
+    """Pane root PIDs for an exact tmux session (empty if the session does not exist)."""
+    if tmux("has-session", "-t", "=" + target, check=False).returncode != 0:
+        return []
+    res = tmux("list-panes", "-s", "-t", "=" + target + ":", "-F", "#{pane_pid}", check=False)
     if res.returncode != 0 or not res.stdout:
         return []
     pids: list[int] = []
@@ -3176,8 +3207,8 @@ def start(
     except Exception:
         tmux("kill-session", "-t", "=" + name, check=False)
         raise
-    tmux("set-option", "-t", "=" + target, "mouse", "on", check=False)
-    tmux("set-option", "-t", "=" + target, "history-limit", "50000", check=False)
+    tmux("set-option", "-t", "=" + target + ":", "mouse", "on", check=False)
+    tmux("set-option", "-t", "=" + target + ":", "history-limit", "50000", check=False)
     if os.environ.get("DESK_TMUX_SOCKET") or os.environ.get("DESK_SHARED_TMUX_CONFIG") == "1":
         tmux("source-file", str(REPO / "tmux" / "desk.conf"), check=False)
 
@@ -6011,6 +6042,16 @@ def cmd_switch(args: argparse.Namespace) -> None:
             raise Refused(
                 f"the local GPU slot is exclusive and {holder} is using it: desk park {holder} first"
             )
+    # Pre-check conversation ambiguity BEFORE interrupting a busy turn (`--now`) so we never
+    # kill an active turn only to refuse the switch right after.
+    remember_conversation(registry, entry)
+    backfill_opencode_conversations(entry, to, registry)
+    pre_ambiguous = entry.pop("_last_ambiguous", None)
+    if not conversation_of(entry) and pre_ambiguous:
+        raise Refused(
+            f"cannot switch {entry['id']} without losing context: could not uniquely identify its {source} conversation ({pre_ambiguous}). "
+            f"Bind it first with: desk bind {entry['id']} SESSION_ID"
+        )
     session = sessions.get(session_name(entry, sessions))
     # Commands agy left running in the background end with it; the handoff lists them for the next agent.
     stopped: list[str] = []
@@ -6027,14 +6068,14 @@ def cmd_switch(args: argparse.Namespace) -> None:
                 stopped = agy_background_commands(screen_of(entry, sessions))
             tmux("send-keys", "-t", session["pane"], "Escape")
             time.sleep(2)
-    remember_conversation(registry, entry)
-    backfill_opencode_conversations(entry, to, registry)
-    ambiguous = entry.pop("_last_ambiguous", None)
-    if not conversation_of(entry) and ambiguous:
-        raise Refused(
-            f"cannot switch {entry['id']} without losing context: could not uniquely identify its {source} conversation ({ambiguous}). "
-            f"Bind it first with: desk bind {entry['id']} SESSION_ID"
-        )
+            remember_conversation(registry, entry)
+            backfill_opencode_conversations(entry, to, registry)
+            ambiguous = entry.pop("_last_ambiguous", None)
+            if not conversation_of(entry) and ambiguous:
+                raise Refused(
+                    f"cannot switch {entry['id']} without losing context: could not uniquely identify its {source} conversation ({ambiguous}). "
+                    f"Bind it first with: desk bind {entry['id']} SESSION_ID"
+                )
     do_handoff = needs_handoff(entry, to, args.note)
     reading = bool(do_handoff and wait)
     path = write_handoff(entry, to, args.note, stopped) if do_handoff else None
@@ -6239,18 +6280,22 @@ def cmd_fork(args: argparse.Namespace) -> None:
     project_root = Path(projects.get(entry["project"], entry["dir"]))
     folder = Path(entry["dir"])
     use_worktree = bool(getattr(args, "worktree", False))
+    created_worktree: tuple[Path, str] | None = None
     if use_worktree:
         wt_path = project_root / ".claude" / "worktrees" / new_stream
-        if not wt_path.exists():
-            start_rev = git(entry["dir"], "rev-parse", "HEAD") or "HEAD"
-            done = subprocess.run(
-                ["git", "-C", str(project_root), "worktree", "add", "-b", "desk/" + new_stream, str(wt_path), start_rev],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            if done.returncode:
-                raise Refused(f"could not create worktree: {done.stderr.strip()}")
+        if wt_path.exists():
+            raise Refused(f"worktree directory already exists: {wt_path}; choose a different --name")
+        start_rev = git(entry["dir"], "rev-parse", "HEAD") or "HEAD"
+        branch = "desk/" + new_stream
+        done = subprocess.run(
+            ["git", "-C", str(project_root), "worktree", "add", "-b", branch, str(wt_path), start_rev],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if done.returncode:
+            raise Refused(f"could not create worktree: {done.stderr.strip()}")
+        created_worktree = (wt_path, branch)
         require_worktree(project_root, wt_path)
         folder = wt_path
 
@@ -6309,15 +6354,32 @@ def cmd_fork(args: argparse.Namespace) -> None:
         else None
     )
 
-    start(new_entry, resume=False, prompt=prompt)
-
     def _apply_fork(disk: dict) -> bool:
         if new_key in disk:
             raise Refused(f"{new_key} already exists")
         disk[new_key] = new_entry
         return True
 
-    publish_start(new_entry, _apply_fork)
+    try:
+        start(new_entry, resume=False, prompt=prompt)
+        publish_start(new_entry, _apply_fork)
+    except Exception:
+        if path:
+            with contextlib.suppress(OSError):
+                Path(path).unlink()
+        if created_worktree:
+            wt_path, branch = created_worktree
+            subprocess.run(
+                ["git", "-C", str(project_root), "worktree", "remove", "--force", str(wt_path)],
+                capture_output=True,
+                check=False,
+            )
+            subprocess.run(
+                ["git", "-C", str(project_root), "branch", "-D", branch],
+                capture_output=True,
+                check=False,
+            )
+        raise
     found = remember_conversation(registry, new_entry, wait=30 if do_handoff else 0)
     said = [
         f"{new_key} forked from {entry['id']} ({to})"
@@ -7133,6 +7195,9 @@ def _park_inactive(args: argparse.Namespace) -> None:
             reason = "current" if sid == os.environ.get("DESK_STREAM", "").strip() else "kept"
             kept.append((sid, reason if state == "idle" else f"{reason}, {state}"))
             continue
+        if background_only(entry, state, sessions):
+            kept.append((sid, "background"))
+            continue
         if state in ("idle", "agent exited"):
             candidates.append(entry)
         else:
@@ -7175,52 +7240,83 @@ def _park_inactive(args: argparse.Namespace) -> None:
         print(f"No inactive streams to park{kept_note}")
         return
 
-    all_targets: dict[int, int] = {}
-    parked_convs: dict[str, str | None] = {}
+    # Validate all names and capture conversation IDs BEFORE killing the first session.
+    pre_convs: dict[str, str | None] = {}
     for entry in candidates:
         sid = entry["id"]
         check_name(registry, sid)
         remember_conversation(registry, entry)
-        parked_convs[sid] = conversation_of(entry)
-        clear_agy_status(entry)
-        if runner_of(entry) == "aoe":
-            aoe("session", "stop", entry["aoe"])
-        else:
-            targets = kill_session_tree(tmux_name(sid), reap=False)
-            all_targets.update(per_entry_trees.get(sid) or {})
-            all_targets.update(targets)
+        pre_convs[sid] = conversation_of(entry)
 
-    if all_targets:
-        _reap_process_tree(all_targets)
+    all_targets: dict[int, int] = {}
+    parked_entries: list[dict] = []
+    parked_convs: dict[str, str | None] = {}
+    fresh_sessions = open_sessions()
+    fresh_agents = claude_agents()
+    freed_rss_kb = 0
+    freed_swap_kb = 0
 
-    for entry in candidates:
-        _quiesce_opencode_on_park(entry, registry)
-
-    now = int(time.time())
-
-    def _mark_all_parked(disk: dict) -> bool:
-        changed = False
-        for sid, conv in parked_convs.items():
-            d_entry = disk.get(sid)
-            if not d_entry:
+    try:
+        for entry in candidates:
+            sid = entry["id"]
+            sname = session_name(entry, fresh_sessions)
+            if sname not in fresh_sessions:
                 continue
-            d_entry["parked"] = True
-            d_entry["parked_at"] = now
-            current(d_entry).pop("reading", None)
-            if conv and conversation_of(d_entry) is None:
-                current(d_entry)["conversation"] = conv
-            changed = True
-        return changed
+            live_state, _ = state_of(entry, fresh_sessions, fresh_agents, harnesses)
+            if live_state not in ("idle", "agent exited") or background_only(
+                entry, live_state, fresh_sessions
+            ):
+                kept.append((sid, live_state if live_state != "idle" else "background"))
+                continue
+            clear_agy_status(entry)
+            if runner_of(entry) == "aoe":
+                aoe("session", "stop", entry["aoe"])
+            else:
+                targets = kill_session_tree(tmux_name(sid), reap=False)
+                pre_tree = per_entry_trees.get(sid) or {}
+                rss_kb, swap_kb = _tree_mem_kb(pre_tree)
+                freed_rss_kb += rss_kb
+                freed_swap_kb += swap_kb
+                all_targets.update(pre_tree)
+                all_targets.update(targets)
+            parked_entries.append(entry)
+            parked_convs[sid] = pre_convs[sid]
+    finally:
+        if all_targets:
+            _reap_process_tree(all_targets)
+        for entry in parked_entries:
+            _quiesce_opencode_on_park(entry, registry)
+        if parked_convs:
+            now = int(time.time())
 
-    update_registry(_mark_all_parked)
+            def _mark_all_parked(disk: dict) -> bool:
+                changed = False
+                for sid, conv in parked_convs.items():
+                    d_entry = disk.get(sid)
+                    if not d_entry:
+                        continue
+                    d_entry["parked"] = True
+                    d_entry["parked_at"] = now
+                    current(d_entry).pop("reading", None)
+                    if conv and conversation_of(d_entry) is None:
+                        current(d_entry)["conversation"] = conv
+                    changed = True
+                return changed
+
+            update_registry(_mark_all_parked)
+
+    if not parked_entries:
+        kept_note = f" · kept {len(kept)} active" if kept else ""
+        print(f"No inactive streams to park{kept_note}")
+        return
     mem_parts: list[str] = []
-    if total_rss_kb > 0:
-        swap_part = f" (+{_format_mem_kb(total_swap_kb)} swap)" if total_swap_kb > 0 else ""
-        mem_parts.append(f"freed {_format_mem_kb(total_rss_kb)} RAM{swap_part}")
+    if freed_rss_kb > 0:
+        swap_part = f" (+{_format_mem_kb(freed_swap_kb)} swap)" if freed_swap_kb > 0 else ""
+        mem_parts.append(f"freed {_format_mem_kb(freed_rss_kb)} RAM{swap_part}")
     if kept:
         mem_parts.append(f"kept {len(kept)} active")
     suffix = f" · {' · '.join(mem_parts)}" if mem_parts else ""
-    print(f"Parked {len(candidates)} inactive stream(s){suffix}")
+    print(f"Parked {len(parked_entries)} inactive stream(s){suffix}")
 
 
 def cmd_park(args: argparse.Namespace) -> None:
@@ -7426,9 +7522,7 @@ def cmd_restore(args: argparse.Namespace) -> None:
             if project_filter and entry.get("project") != project_filter:
                 continue
             name = session_name(entry, sessions)
-            if name in sessions and not (
-                runner_of(entry) == "tmux" and agent_exited(sessions[name])
-            ):
+            if name in sessions:
                 continue
             if not include_gpu and harness_of(entry) in gpu_agents:
                 skipped_gpu.append(entry["id"])

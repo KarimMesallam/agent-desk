@@ -6321,9 +6321,10 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             clear=False,
         ):
             self.assertEqual(desk.find_conversation(entry_old, reg), "codex-old-1")
-            self.assertEqual(desk.find_conversation(entry_new, reg), "codex-new-1")
+            # Until the older peer is bound, the newer peer refuses to guess (guards lazy prompts).
+            self.assertIsNone(desk.find_conversation(entry_new, reg))
 
-            # Passive bind_live_conversations binds both streams into streams.json cleanly.
+            # Passive bind_live_conversations binds oldest-first so both streams bind cleanly.
             desk.write_json(desk.registry_file(), reg)
             live_sessions = {
                 desk.tmux_name("acme/website"): {"pane": "%1", "attached": False},
@@ -6334,8 +6335,12 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             self.assertEqual(desk.conversation_of(saved["acme/website"]), "codex-old-1")
             self.assertEqual(desk.conversation_of(saved["acme/proposal"]), "codex-new-1")
 
-    def test_switch_refuses_instead_of_dropping_context_when_conversation_is_ambiguous(self):
+    def test_switch_refuses_before_interrupt_when_ambiguous_and_allows_fresh_overlapping_streams(self):
         now = int(time.time())
+        codex_home = self.state / "codex_ambig"
+        day_dir = codex_home / "sessions" / "2026" / "12" / "16"
+        day_dir.mkdir(parents=True)
+
         seg_a = desk.segment("codex", None)
         seg_a["started"] = now
         seg_b = desk.segment("codex", None)
@@ -6357,22 +6362,78 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             "history": [seg_b],
         }
         reg = {"acme/alpha": entry_a, "acme/beta": entry_b}
+
+        # 1) Two fresh overlapping streams with ZERO candidate files on disk remain switchable!
         with (
-            mock.patch.dict(os.environ, {"DESK_HOME": str(self.state)}, clear=False),
+            mock.patch.dict(
+                os.environ,
+                {"DESK_HOME": str(self.state), "CODEX_HOME": str(codex_home)},
+                clear=False,
+            ),
             mock.patch.object(desk, "open_sessions", return_value={}),
+            mock.patch.object(desk, "start") as start_mock,
+            mock.patch.object(desk, "publish_start"),
+        ):
+            desk.write_json(desk.registry_file(), reg)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code_fresh = desk.main(["switch", "acme/alpha", "--to", "agy"])
+            self.assertEqual(code_fresh, 0)
+            start_mock.assert_called_once()
+
+        # 2) Once an unclaimed candidate file exists, --now MUST refuse BEFORE sending Escape!
+        ts_iso = desk.datetime.datetime.fromtimestamp(now + 5, tz=desk.datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        (day_dir / "rollout-2026-12-16T00-00-05-codex-ambig-1.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "session_meta",
+                    "payload": {"id": "codex-ambig-1", "cwd": str(self.workdir), "timestamp": ts_iso},
+                }
+            )
+            + "\n"
+        )
+        live = {desk.tmux_name("acme/alpha"): {"pane": "%9", "attached": False, "command": "codex"}}
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"DESK_HOME": str(self.state), "CODEX_HOME": str(codex_home)},
+                clear=False,
+            ),
+            mock.patch.object(desk, "open_sessions", return_value=live),
+            mock.patch.object(desk, "state_of", return_value=("busy", "")),
+            mock.patch.object(desk, "tmux") as tmux_mock,
             mock.patch.object(desk, "start") as start_mock,
         ):
             desk.write_json(desk.registry_file(), reg)
             err = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-                code = desk.main(["switch", "acme/alpha", "--to", "agy"])
+                code = desk.main(["switch", "acme/alpha", "--to", "agy", "--now"])
             self.assertEqual(code, 1)
             self.assertIn("without losing context", err.getvalue())
             self.assertIn("desk bind acme/alpha", err.getvalue())
             start_mock.assert_not_called()
-            # Registry must remain untouched on codex (never silently switched to blank agy).
+            # Escape must never have been sent to the busy pane!
+            for call in tmux_mock.call_args_list:
+                self.assertNotIn("Escape", call.args)
             saved = desk.read_json(desk.registry_file())["acme/alpha"]
             self.assertEqual(desk.harness_of(saved), "codex")
+
+        # 3) Lazy-prompt isolation (A at T, B at T+300, candidate created at T+360):
+        #    neither A (capped by upper_bound=T+299) nor B (older unbound peer A exists) mis-binds!
+        seg_lazy_a = desk.segment("codex", None)
+        seg_lazy_a["started"] = now - 400
+        seg_lazy_b = desk.segment("codex", None)
+        seg_lazy_b["started"] = now - 100
+        lazy_a = {"id": "acme/lazy-a", "dir": str(self.workdir), "history": [seg_lazy_a]}
+        lazy_b = {"id": "acme/lazy-b", "dir": str(self.workdir), "history": [seg_lazy_b]}
+        lazy_reg = {"acme/lazy-a": lazy_a, "acme/lazy-b": lazy_b}
+        with mock.patch.dict(
+            os.environ,
+            {"DESK_HOME": str(self.state), "CODEX_HOME": str(codex_home)},
+            clear=False,
+        ):
+            self.assertIsNone(desk.find_conversation(lazy_a, lazy_reg))
+            self.assertIsNone(desk.find_conversation(lazy_b, lazy_reg))
+            self.assertIn("other unbound streams", lazy_b.get("_ambiguous", ""))
 
     def test_fork_copies_full_context_keeps_source_alive_and_supports_same_harness_and_worktree(self):
         # Initialize a tiny real git repo so --worktree can be verified end-to-end.
@@ -6504,6 +6565,7 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             )
             self.assertEqual(desk._claude_effective_status("cid-1", seen, idle_screen), "idle")
 
+    @unittest.skipUnless(Path("/proc").is_dir(), "requires Linux /proc process tree reaping")
     def test_reap_process_tree_terminates_detached_children_and_guards_pid_reuse(self):
         # Spawn a real isolated session leader + grandchild that ignores SIGHUP (simulating MCP server).
         child_script = (
@@ -6718,7 +6780,7 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             self.assertGreaterEqual(parked_row[1], parked_row[0])
             self.assertIsNone(parked_row[2])
             self.assertEqual(parked_row[3], 0)
-            self.assertEqual(parked_row[4], "parked")
+            self.assertIsNone(parked_row[4])
             self.assertEqual(
                 conn.execute("SELECT wake_on_restart FROM session_inbox WHERE id='m1'").fetchone()[0],
                 0,
@@ -6746,3 +6808,27 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             self.assertEqual(peer_goal["status"], "active")
         finally:
             conn.close()
+
+    def test_kill_session_tree_exact_target_never_reaps_prefix_sibling_and_mouse_option_applies(self):
+        sock = f"desk-exact-target-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+        with mock.patch.dict(os.environ, {"DESK_TMUX_SOCKET": sock}, clear=False):
+            try:
+                res = desk.tmux("new-session", "-d", "-s", "acme/plan-codex", "sleep 30", check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                # Verify exact-target session-scoped mouse option succeeds with trailing colon.
+                opt_res = desk.tmux("set-option", "-t", "=acme/plan-codex:", "mouse", "on", check=False)
+                self.assertEqual(opt_res.returncode, 0, opt_res.stderr)
+                self.assertEqual(
+                    desk.tmux("show-options", "-t", "=acme/plan-codex:", "-v", "mouse").stdout.strip(),
+                    "on",
+                )
+                # Killing missing prefix session `acme/plan` must NOT match or kill `acme/plan-codex`!
+                self.assertEqual(desk._session_pane_pids("acme/plan"), [])
+                desk.kill_session_tree("acme/plan")
+                self.assertEqual(
+                    desk.tmux("has-session", "-t", "=acme/plan-codex", check=False).returncode,
+                    0,
+                    "sibling fork session acme/plan-codex must stay alive when killing missing acme/plan",
+                )
+            finally:
+                desk.tmux("kill-server", check=False)

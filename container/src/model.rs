@@ -847,13 +847,18 @@ impl Fleet {
         ids
     }
 
-    pub fn inactive_open_ids(&self, keep: Option<&str>) -> Vec<String> {
+    pub fn inactive_open_ids(
+        &self,
+        keep: Option<&str>,
+        keep_extra: &HashSet<String>,
+    ) -> Vec<String> {
         let mut ids: Vec<String> = self
             .streams
             .values()
             .filter(|s| {
                 s.in_desk
                     && keep != Some(s.id.as_str())
+                    && !keep_extra.contains(&s.id)
                     && matches!(s.state.as_str(), "idle" | "agent exited")
             })
             .map(|s| s.id.clone())

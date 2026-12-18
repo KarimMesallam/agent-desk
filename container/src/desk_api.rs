@@ -583,18 +583,16 @@ fn claude_background_agent_line(line: &str) -> bool {
             return true;
         }
     }
-    if trimmed.contains('·') {
-        for label in ["local agent", "background task"] {
-            if let Some(idx) = lower.find(label) {
-                let before = lower[..idx].trim_end();
-                let num = before
-                    .rsplit(|c: char| !c.is_ascii_digit())
-                    .next()
-                    .unwrap_or("");
-                if num.parse::<u32>().is_ok_and(|n| n >= 1) {
-                    return true;
-                }
-            }
+    if trimmed.contains('·')
+        && let Some(idx) = lower.find("local agent")
+    {
+        let before = lower[..idx].trim_end();
+        let num = before
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or("");
+        if num.parse::<u32>().is_ok_and(|n| n >= 1) {
+            return true;
         }
     }
     false

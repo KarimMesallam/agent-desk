@@ -1668,7 +1668,10 @@ impl PaletteState {
             "Restore all stopped streams".to_string()
         };
         let focused_id = state.active_stream_id();
-        let inactive_n = state.fleet.inactive_open_ids(focused_id).len();
+        let inactive_n = state
+            .fleet
+            .inactive_open_ids(focused_id, &state.typed_draft_streams)
+            .len();
         let park_inactive_label = if inactive_n > 0 {
             format!("Park all inactive streams ({inactive_n})")
         } else {

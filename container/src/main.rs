@@ -2147,12 +2147,21 @@ fn request_restore_all_stopped(state: &mut AppState, workers: &Workers) {
 }
 
 fn request_park_inactive(state: &mut AppState, workers: &Workers) {
-    let keep = state.active_stream_id().map(str::to_string);
-    let candidates = state.fleet.inactive_open_ids(keep.as_deref());
+    let focused = state.active_stream_id().map(str::to_string);
+    let candidates = state
+        .fleet
+        .inactive_open_ids(focused.as_deref(), &state.typed_draft_streams);
     if candidates.is_empty() {
         state.toast = Some(Toast::info("No inactive streams to park"));
         return;
     }
+    let mut keep: Vec<String> = state.typed_draft_streams.iter().cloned().collect();
+    if let Some(id) = focused
+        && !keep.contains(&id)
+    {
+        keep.push(id);
+    }
+    keep.sort();
     let count = candidates.len();
     if workers
         .action_tx
@@ -12629,10 +12638,16 @@ mod tests {
             "acme/parked".into(),
             make_stream("acme/parked", "parked", "parked"),
         );
+        st.fleet.streams.insert(
+            "acme/draft".into(),
+            make_stream("acme/draft", "draft", "idle"),
+        );
+        st.typed_draft_streams.insert("acme/draft".into());
         st.open_stream("acme/focused");
 
         assert_eq!(
-            st.fleet.inactive_open_ids(st.active_stream_id()),
+            st.fleet
+                .inactive_open_ids(st.active_stream_id(), &st.typed_draft_streams),
             vec!["acme/idle".to_string()]
         );
         assert_eq!(
@@ -12649,7 +12664,10 @@ mod tests {
 
         request_park_inactive(&mut st, &workers);
         match a_rx.try_recv().expect("ParkInactive should dispatch") {
-            ActionCmd::ParkInactive { keep } => assert_eq!(keep.as_deref(), Some("acme/focused")),
+            ActionCmd::ParkInactive { keep } => assert_eq!(
+                keep,
+                vec!["acme/draft".to_string(), "acme/focused".to_string()]
+            ),
             other => panic!("expected ActionCmd::ParkInactive, got {other:?}"),
         }
 

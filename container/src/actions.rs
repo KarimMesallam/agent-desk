@@ -46,7 +46,7 @@ pub enum ActionCmd {
         ids: Vec<String>,
     },
     ParkInactive {
-        keep: Option<String>,
+        keep: Vec<String>,
     },
     ActivateAllParked {
         ids: Vec<String>,
@@ -501,7 +501,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
         },
         ActionCmd::ParkInactive { keep } => {
             let mut args = vec!["park".into(), "--inactive".into()];
-            if let Some(id) = keep {
+            for id in keep {
                 args.push("--keep".into());
                 args.push(id);
             }

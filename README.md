@@ -212,7 +212,9 @@ desk reply [--stream STREAM] "summary"                        # Reply to a peer 
 desk shell [--cmd "..."] [--note "..."] [--windows]           # Open companion shell (stages only; -W = PowerShell on WSL2)
 desk usage [--json] [--refresh]                               # Per-harness consumption & limits
 desk switch STREAM --to codex [--note "..."]                  # Hand off conversation between harnesses
+desk fork STREAM --to codex [--worktree] [--note "..."]       # Branch conversation into a new stream (keeps source alive)
 desk park STREAM / desk restore STREAM                        # Stop & resume later on saved conversation
+desk park --inactive [--dry-run] / desk restore --all         # Bulk park idle streams to free RAM, or wake all parked streams
 desk bind STREAM SESSION_ID                                  # Resolve ambiguous Codex, agy or OpenCode sessions
 desk reload STREAM [--force]                                  # Restart harness in place on saved conversation
 desk rename STREAM NEW_NAME                                   # Live rename without restarting the agent
