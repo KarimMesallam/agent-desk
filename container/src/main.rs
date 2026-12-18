@@ -2148,19 +2148,19 @@ fn request_restore_all_stopped(state: &mut AppState, workers: &Workers) {
 
 fn request_park_inactive(state: &mut AppState, workers: &Workers) {
     let focused = state.active_stream_id().map(str::to_string);
+    let mut protected: std::collections::HashSet<String> = state.typed_draft_streams.clone();
+    protected.extend(state.slots.iter().cloned());
     let candidates = state
         .fleet
-        .inactive_open_ids(focused.as_deref(), &state.typed_draft_streams);
+        .inactive_open_ids(focused.as_deref(), &protected);
     if candidates.is_empty() {
         state.toast = Some(Toast::info("No inactive streams to park"));
         return;
     }
-    let mut keep: Vec<String> = state.typed_draft_streams.iter().cloned().collect();
-    if let Some(id) = focused
-        && !keep.contains(&id)
-    {
-        keep.push(id);
+    if let Some(id) = focused {
+        protected.insert(id);
     }
+    let mut keep: Vec<String> = protected.into_iter().collect();
     keep.sort();
     let count = candidates.len();
     if workers
@@ -12608,6 +12608,39 @@ mod tests {
             }
             other => panic!("expected ActionCmd::ForkStream, got {other:?}"),
         }
+
+        // Verify toggling Fork -> Switch (Ctrl+f) restores switch wait_only=false instead of leaking fork's wait_only=true!
+        handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
+        match st.modal.as_ref() {
+            Some(ModalState::SwitchHarness(f)) => {
+                assert!(!f.fork);
+                assert!(
+                    !f.wait_only,
+                    "toggling back to switch must not leak fork wait_only=true"
+                );
+            }
+            other => panic!("expected Switch modal after Ctrl+f toggle, got {other:?}"),
+        }
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
     }
 
     #[test]

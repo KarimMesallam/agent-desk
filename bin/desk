@@ -783,8 +783,8 @@ def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-            # Fallback by directory ONLY when no other live stream shares this folder and the
-            # session was created at or after this stream segment started.
+            # Fallback by directory ONLY when no other live stream shares this folder, the
+            # session was created at or after this stream segment started, and the match is unique.
             if (
                 not target_ids
                 and not has_other_live_in_folder
@@ -798,13 +798,16 @@ def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
                     "AND ((time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)) "
                     "     OR time_suspended IS NOT NULL OR resume_attempts > 0)"
                 ).fetchall()
+                matched: list[str] = []
                 for sid, directory, time_created in rows:
                     if not sid or not directory or str(sid) in other_active_convs:
                         continue
                     if (time_created or 0) < seg_started_ms - 5000:
                         continue
-                    if os.path.realpath(directory) == entry_folder and str(sid) not in target_ids:
-                        target_ids.append(str(sid))
+                    if os.path.realpath(directory) == entry_folder and str(sid) not in matched:
+                        matched.append(str(sid))
+                if len(matched) == 1:
+                    target_ids.append(matched[0])
 
             if not target_ids:
                 return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
@@ -931,6 +934,16 @@ def find_opencode_conversation(
         if len(fresh) > 1:
             entry["_ambiguous"] = ", ".join(sorted(x[2] for x in fresh))
         return fresh[0][2] if len(fresh) == 1 else None
+    if upper_bound is not None:
+        later = [
+            s["id"]
+            for s in sessions
+            if s["created"] > upper_bound
+            and s["id"] not in claimed_all
+            and _marker_ok(s["id"])
+        ]
+        if later:
+            entry["_ambiguous"] = "other unbound streams in this folder"
     # An older chat edited in the same directory does not identify a new launch.
     return None
 
@@ -1313,6 +1326,7 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
         if s.get("conversation")
     }
     found: dict[str, float] = {}
+    later_found = False
     if seg["agent"] == "codex":
         folder = os.path.realpath(entry["dir"])
         for path in codex_sessions().glob("*/*/*/rollout-*.jsonl"):
@@ -1326,7 +1340,7 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                 and meta.get("id") not in claimed
             ):
                 ts = epoch(meta.get("timestamp", "1970-01-01T00:00:00"))
-                if ts < since or (upper_bound is not None and ts > upper_bound):
+                if ts < since:
                     continue
                 m_stream, m_handoff = _codex_rollout_handoff_marker(path)
                 if expected_handoff:
@@ -1335,6 +1349,9 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                 elif m_handoff is not None or (
                     m_stream is not None and stream_id and m_stream != stream_id
                 ):
+                    continue
+                if upper_bound is not None and ts > upper_bound:
+                    later_found = True
                     continue
                 cid = str(meta["id"])
                 if cid not in found or ts < found[cid]:
@@ -1357,7 +1374,7 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                 if folder not in meta["workspaces"]:
                     continue
             made = _agy_transcript_started(conversation)
-            if made >= since and (upper_bound is None or made <= upper_bound):
+            if made >= since:
                 m_stream, m_handoff = _agy_conv_handoff_marker(conversation)
                 if expected_handoff:
                     if not same_handoff(m_handoff, expected_handoff):
@@ -1366,12 +1383,15 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                     m_stream is not None and stream_id and m_stream != stream_id
                 ):
                     continue
+                if upper_bound is not None and made > upper_bound:
+                    later_found = True
+                    continue
                 found[conversation.name] = made
     elif seg["agent"] in opencode_like_harnesses():
         return find_opencode_conversation(
             entry, seg, registry, upper_bound=upper_bound, peer_ambiguous=peer_ambiguous
         )
-    if found and peer_ambiguous:
+    if (found and peer_ambiguous) or (not found and later_found):
         entry["_ambiguous"] = "other unbound streams in this folder"
         return None
     if len(found) > 1:
@@ -2122,7 +2142,7 @@ _CLAUDE_BG_BADGE_RE = re.compile(
     r"\b[1-9]\d*\s+local agents?\b", re.IGNORECASE
 )
 _CLAUDE_BG_AGENT_ROW_RE = re.compile(
-    r"^\s*◯\s+\S+.*(?:·\s*↓\s*[\d.,]+k?\s*tokens|\b\d+[smh]\b)", re.IGNORECASE
+    r"^\s*◯\s+\S+.*·\s*↓\s*[\d.,]+k?\s*tokens", re.IGNORECASE
 )
 _CLAUDE_TASK_ID_RE = re.compile(r"<task-id>([^<\s]+)</task-id>")
 
@@ -2392,6 +2412,7 @@ def park_when_read(
         if not any(who == "agent" for _at, who, _text in said):
             continue
         stop_agent(entry)
+        _quiesce_opencode_on_park(entry, registry)
         entry["parked"] = True
         seg.pop("reading")
         parked.append(entry["id"])
@@ -3207,6 +3228,8 @@ def start(
     except Exception:
         tmux("kill-session", "-t", "=" + name, check=False)
         raise
+    # Session-scoped mouse on applies immediately to the created pane; history-limit applies
+    # to subsequent windows/splits in this session (pre-existing pane uses server default).
     tmux("set-option", "-t", "=" + target + ":", "mouse", "on", check=False)
     tmux("set-option", "-t", "=" + target + ":", "history-limit", "50000", check=False)
     if os.environ.get("DESK_TMUX_SOCKET") or os.environ.get("DESK_SHARED_TMUX_CONFIG") == "1":
@@ -6209,16 +6232,23 @@ FORK_CARRY_PROMPT = (
 
 
 def _default_fork_name(registry: dict, entry: dict, to: str) -> str:
-    """Pick `<stream>-<to>` (or `-2`, `-3`, ...) that does not collide with any existing stream."""
+    """Pick `<stream>-<to>` (or `-2`, `-3`, ...) that fits <=48 chars and does not collide."""
     project = entry["project"]
-    base = f"{entry['stream']}-{to}"
+    suffix = f"-{to}"
+    stem_max = max(1, 48 - len(suffix))
+    base = f"{entry['stream'][:stem_max].rstrip('._-') or 's'}{suffix}"
     taken_tmux = {tmux_name(k) for k in registry}
     for n in range(1, 100):
-        cand = base if n == 1 else f"{base}-{n}"
+        if n == 1:
+            cand = base
+        else:
+            num = f"-{n}"
+            cand = f"{base[: max(1, 48 - len(num))].rstrip('._-')}{num}"
         key = f"{project}/{cand}"
         if key not in registry and tmux_name(key) not in taken_tmux:
             return cand
-    return f"{base}-{uuid.uuid4().hex[:4]}"
+    tail = f"-{uuid.uuid4().hex[:4]}"
+    return f"{base[: max(1, 48 - len(tail))].rstrip('._-')}{tail}"
 
 
 def cmd_fork(args: argparse.Namespace) -> None:
@@ -6227,6 +6257,7 @@ def cmd_fork(args: argparse.Namespace) -> None:
     `--note` task or `--carry-on` is given."""
     registry = read_json(registry_file())
     entry = lookup(registry, args.stream)
+    resolve_worktree(entry)
     source, to = harness_of(entry), args.to
     allowed = switchable_harnesses()
     if to not in allowed:
@@ -6281,86 +6312,87 @@ def cmd_fork(args: argparse.Namespace) -> None:
     folder = Path(entry["dir"])
     use_worktree = bool(getattr(args, "worktree", False))
     created_worktree: tuple[Path, str] | None = None
-    if use_worktree:
-        wt_path = project_root / ".claude" / "worktrees" / new_stream
-        if wt_path.exists():
-            raise Refused(f"worktree directory already exists: {wt_path}; choose a different --name")
-        start_rev = git(entry["dir"], "rev-parse", "HEAD") or "HEAD"
-        branch = "desk/" + new_stream
-        done = subprocess.run(
-            ["git", "-C", str(project_root), "worktree", "add", "-b", branch, str(wt_path), start_rev],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if done.returncode:
-            raise Refused(f"could not create worktree: {done.stderr.strip()}")
-        created_worktree = (wt_path, branch)
-        require_worktree(project_root, wt_path)
-        folder = wt_path
-
-    note = getattr(args, "note", None)
-    has_note = bool(note and note.strip())
-    pause = (not has_note) if args.wait is None else bool(args.wait)
-    do_handoff = needs_handoff(entry, to, note, full=True)
-    path = (
-        write_handoff(entry, to, note, full=True, dest_stream=new_stream)
-        if do_handoff
-        else None
-    )
-
-    conversation = (
-        str(uuid.uuid4())
-        if (
-            to in claude_like_harnesses()
-            or to in gemini_like_harnesses()
-            or to in pi_like_harnesses()
-        )
-        else None
-    )
-    seg = segment(to, conversation)
-    if model:
-        seg["model"] = model
-    if path:
-        seg["handoff"] = str(path)
-
-    new_entry = {
-        "id": new_key,
-        "project": entry["project"],
-        "stream": new_stream,
-        "dir": str(folder),
-        "history": [seg],
-        "runner": "tmux",
-        "created": int(time.time()),
-        "parked": False,
-        "worktree": new_stream if use_worktree else None,
-        "forked_from": entry["id"],
-    }
-
-    shared_warn = (
-        " in another checkout; you have your own git worktree"
-        if use_worktree
-        else " in the same folder, so do not overwrite its uncommitted changes without coordinating"
-    )
-    prompt = (
-        (FORK_PAUSE_PROMPT if pause else FORK_CARRY_PROMPT).format(
-            stream=new_key,
-            origin=entry["id"],
-            source=source,
-            shared_warn=shared_warn,
-            path=path,
-        )
-        if path
-        else None
-    )
-
-    def _apply_fork(disk: dict) -> bool:
-        if new_key in disk:
-            raise Refused(f"{new_key} already exists")
-        disk[new_key] = new_entry
-        return True
-
+    path: Path | None = None
     try:
+        if use_worktree:
+            wt_path = project_root / ".claude" / "worktrees" / new_stream
+            if wt_path.exists():
+                raise Refused(f"worktree directory already exists: {wt_path}; choose a different --name")
+            start_rev = git(entry["dir"], "rev-parse", "HEAD") or "HEAD"
+            branch = "desk/" + new_stream
+            done = subprocess.run(
+                ["git", "-C", str(project_root), "worktree", "add", "-b", branch, str(wt_path), start_rev],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if done.returncode:
+                raise Refused(f"could not create worktree: {done.stderr.strip()}")
+            created_worktree = (wt_path, branch)
+            require_worktree(project_root, wt_path)
+            folder = wt_path
+
+        note = getattr(args, "note", None)
+        has_note = bool(note and note.strip())
+        pause = (not has_note) if args.wait is None else bool(args.wait)
+        do_handoff = needs_handoff(entry, to, note, full=True)
+        path = (
+            write_handoff(entry, to, note, full=True, dest_stream=new_stream)
+            if do_handoff
+            else None
+        )
+
+        conversation = (
+            str(uuid.uuid4())
+            if (
+                to in claude_like_harnesses()
+                or to in gemini_like_harnesses()
+                or to in pi_like_harnesses()
+            )
+            else None
+        )
+        seg = segment(to, conversation)
+        if model:
+            seg["model"] = model
+        if path:
+            seg["handoff"] = str(path)
+
+        new_entry = {
+            "id": new_key,
+            "project": entry["project"],
+            "stream": new_stream,
+            "dir": str(folder),
+            "history": [seg],
+            "runner": "tmux",
+            "created": int(time.time()),
+            "parked": False,
+            "worktree": new_stream if use_worktree else None,
+            "forked_from": entry["id"],
+        }
+
+        shared_warn = (
+            " in another checkout; you have your own git worktree"
+            if use_worktree
+            else " in the same folder, so do not overwrite its uncommitted changes without coordinating"
+        )
+        prompt = (
+            (FORK_PAUSE_PROMPT if pause else FORK_CARRY_PROMPT).format(
+                stream=new_key,
+                origin=entry["id"],
+                source=source,
+                shared_warn=shared_warn,
+                path=path,
+            )
+            if path
+            else None
+        )
+
+        def _apply_fork(disk: dict) -> bool:
+            if new_key in disk:
+                raise Refused(f"{new_key} already exists")
+            disk[new_key] = new_entry
+            return True
+
         start(new_entry, resume=False, prompt=prompt)
         publish_start(new_entry, _apply_fork)
     except Exception:
@@ -7205,6 +7237,7 @@ def _park_inactive(args: argparse.Namespace) -> None:
 
     proc_table = _snapshot_proc()
     per_entry_trees: dict[str, dict[int, int]] = {}
+    per_entry_mem: dict[str, tuple[int, int]] = {}
     total_rss_kb = 0
     total_swap_kb = 0
     for entry in candidates:
@@ -7215,6 +7248,7 @@ def _park_inactive(args: argparse.Namespace) -> None:
             tree = {}
         per_entry_trees[entry["id"]] = tree
         rss_kb, swap_kb = _tree_mem_kb(tree)
+        per_entry_mem[entry["id"]] = (rss_kb, swap_kb)
         total_rss_kb += rss_kb
         total_swap_kb += swap_kb
 
@@ -7274,7 +7308,7 @@ def _park_inactive(args: argparse.Namespace) -> None:
             else:
                 targets = kill_session_tree(tmux_name(sid), reap=False)
                 pre_tree = per_entry_trees.get(sid) or {}
-                rss_kb, swap_kb = _tree_mem_kb(pre_tree)
+                rss_kb, swap_kb = per_entry_mem.get(sid, (0, 0))
                 freed_rss_kb += rss_kb
                 freed_swap_kb += swap_kb
                 all_targets.update(pre_tree)
@@ -7282,10 +7316,8 @@ def _park_inactive(args: argparse.Namespace) -> None:
             parked_entries.append(entry)
             parked_convs[sid] = pre_convs[sid]
     finally:
-        if all_targets:
-            _reap_process_tree(all_targets)
-        for entry in parked_entries:
-            _quiesce_opencode_on_park(entry, registry)
+        # Mark parked in streams.json BEFORE reaping so Ctrl+C during grace wait cannot leave
+        # already-killed streams showing as "down".
         if parked_convs:
             now = int(time.time())
 
@@ -7304,6 +7336,10 @@ def _park_inactive(args: argparse.Namespace) -> None:
                 return changed
 
             update_registry(_mark_all_parked)
+        if all_targets:
+            _reap_process_tree(all_targets)
+        for entry in parked_entries:
+            _quiesce_opencode_on_park(entry, registry)
 
     if not parked_entries:
         kept_note = f" · kept {len(kept)} active" if kept else ""
@@ -7325,13 +7361,22 @@ def cmd_park(args: argparse.Namespace) -> None:
             raise Refused("pass either a stream name or --inactive, not both")
         _park_inactive(args)
         return
+    if (
+        getattr(args, "dry_run", False)
+        or getattr(args, "project", None)
+        or getattr(args, "keep", None)
+        or getattr(args, "include_current", False)
+    ):
+        raise Refused(
+            "--dry-run, --project, --keep, and --include-current are only valid with --inactive"
+        )
     if not getattr(args, "stream", None):
         raise Refused("pass a stream name, or --inactive to park all idle streams")
     registry = read_json(registry_file())
     entry = lookup(registry, args.stream)
     remember_conversation(registry, entry)
     stop_agent(entry)
-    _quiesce_opencode_on_park(entry, registry)
+    quiesced = _quiesce_opencode_on_park(entry, registry)
     entry["parked"] = True
     current(entry).pop("reading", None)
 
@@ -7347,8 +7392,13 @@ def cmd_park(args: argparse.Namespace) -> None:
         return True
 
     update_registry(_park)
+    goal_note = (
+        " (paused active OpenCode /goal; resume it inside the session after restoring)"
+        if quiesced.get("goals_paused")
+        else ""
+    )
     print(
-        f"{entry['id']} is parked; its conversation is kept. Reopen with: desk restore {entry['id']}"
+        f"{entry['id']} is parked; its conversation is kept{goal_note}. Reopen with: desk restore {entry['id']}"
     )
 
 

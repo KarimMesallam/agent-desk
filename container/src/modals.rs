@@ -574,12 +574,25 @@ impl SwitchForm {
     }
 
     pub fn default_fork_name_for(&self, state: &AppState, target: &str) -> String {
-        let base = format!("{}-{target}", self.source_stream);
+        let suffix = format!("-{target}");
+        let stem_max = 48usize.saturating_sub(suffix.len()).max(1);
+        let stem: String = self
+            .source_stream
+            .to_ascii_lowercase()
+            .chars()
+            .take(stem_max)
+            .collect();
+        let stem = stem.trim_end_matches(['.', '_', '-']);
+        let stem = if stem.is_empty() { "s" } else { stem };
+        let base = format!("{stem}{suffix}");
         for n in 1..100 {
             let cand = if n == 1 {
                 base.clone()
             } else {
-                format!("{base}-{n}")
+                let num = format!("-{n}");
+                let max_base = 48usize.saturating_sub(num.len()).max(1);
+                let prefix = base[..base.len().min(max_base)].trim_end_matches(['.', '_', '-']);
+                format!("{prefix}{num}")
             };
             let full = format!("{}/{cand}", self.project);
             if !state.fleet.streams.contains_key(&full) {
@@ -623,6 +636,12 @@ impl SwitchForm {
                 self.wait_only = self.note.trim().is_empty();
             }
             self.refresh_default_fork_name(state);
+        } else {
+            self.wait_only = state
+                .fleet
+                .streams
+                .get(&self.stream_id)
+                .is_some_and(|s| s.normalized_label() == "Parked");
         }
     }
 
@@ -650,11 +669,21 @@ impl SwitchForm {
         if trimmed.is_empty() {
             return Err("Fork stream name cannot be empty.".into());
         }
+        if trimmed.len() > 48 {
+            return Err("Fork stream name must be at most 48 characters.".into());
+        }
         if !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            || !trimmed.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
         {
-            return Err("Use letters, numbers, '-', '_' or '.' in stream name.".into());
+            return Err(
+                "Use lowercase letters, numbers, '-', '_' or '.' (starting with a letter or digit)."
+                    .into(),
+            );
         }
         let full = format!("{}/{trimmed}", self.project);
         if state.fleet.streams.contains_key(&full) {
@@ -1668,9 +1697,11 @@ impl PaletteState {
             "Restore all stopped streams".to_string()
         };
         let focused_id = state.active_stream_id();
+        let mut keep_visible: std::collections::HashSet<String> = state.typed_draft_streams.clone();
+        keep_visible.extend(state.slots.iter().cloned());
         let inactive_n = state
             .fleet
-            .inactive_open_ids(focused_id, &state.typed_draft_streams)
+            .inactive_open_ids(focused_id, &keep_visible)
             .len();
         let park_inactive_label = if inactive_n > 0 {
             format!("Park all inactive streams ({inactive_n})")

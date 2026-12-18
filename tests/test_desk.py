@@ -6432,6 +6432,7 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             clear=False,
         ):
             self.assertIsNone(desk.find_conversation(lazy_a, lazy_reg))
+            self.assertIn("other unbound streams", lazy_a.get("_ambiguous", ""))
             self.assertIsNone(desk.find_conversation(lazy_b, lazy_reg))
             self.assertIn("other unbound streams", lazy_b.get("_ambiguous", ""))
 
@@ -6641,6 +6642,14 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             mock.patch.object(desk, "_session_pane_pids", return_value=[]),
             mock.patch.object(desk, "kill_session_tree", side_effect=lambda t, **_k: killed.append(t) or {}),
         ):
+            # 0) Single-stream `desk park <stream> --dry-run` MUST refuse and never stop the stream!
+            dry_err = io.StringIO()
+            with mock.patch.object(desk, "stop_agent") as stop_mock:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(dry_err):
+                    self.assertEqual(desk.main(["park", "acme/idle-1", "--dry-run"]), 1)
+                stop_mock.assert_not_called()
+                self.assertIn("--inactive", dry_err.getvalue())
+
             # 1) Dry run previews without killing anything.
             dry_out = io.StringIO()
             with contextlib.redirect_stdout(dry_out):
