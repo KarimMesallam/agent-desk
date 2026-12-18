@@ -5637,6 +5637,33 @@ class ContainerIntegration(unittest.TestCase):
                 m_kill.assert_called_once_with(424242, desk.signal.SIGTERM)
                 self.assertEqual(pid_file.read_text().strip(), str(os.getpid()))
 
+    def test_voice_requests_use_supported_gemini_thinking_settings(self):
+        cases = [
+            ("openrouter", desk.DEFAULT_VOICE_MODEL_OPENROUTER, {"effort": "low"}),
+            ("openrouter", "google/gemini-3.7-flash", {"effort": "low"}),
+            ("openrouter", "google/gemini-3.5-flash-lite", {"effort": "minimal"}),
+            ("openrouter", "google/gemini-2.5-flash-lite", {"effort": "none"}),
+            ("openrouter", "other/audio", None),
+            ("gemini", "gemini-3.8-flash", {"thinkingLevel": "LOW"}),
+            ("gemini", "gemini-3-flash-preview", {"thinkingLevel": "MINIMAL"}),
+            ("gemini", "gemini-2.5-flash", {"thinkingBudget": 0}),
+        ]
+        for provider, model, expected in cases:
+            with self.subTest(model=model), mock.patch.object(desk.urllib.request, "urlopen") as send:
+                send.return_value.__enter__.return_value.read.return_value = b"{}"
+                desk._transcribe_audio_py(b"test", "wav", "audio/wav", "Transcribe", provider, model, "test-key")
+                body = json.loads(send.call_args.args[0].data)
+                if provider == "openrouter":
+                    self.assertEqual(body.get("reasoning"), expected)
+                else:
+                    self.assertEqual(body["generationConfig"].get("thinkingConfig"), expected)
+
+    def test_voice_vocab_respects_required_reasoning(self):
+        with mock.patch.object(desk.urllib.request, "urlopen") as send:
+            send.return_value.__enter__.return_value.read.return_value = b'{"choices":[{"message":{"content":"[]"}}]}'
+            desk._extract_vocab_terms_llm("test", "test-key", desk.DEFAULT_VOICE_MODEL_OPENROUTER)
+            self.assertEqual(json.loads(send.call_args.args[0].data)["reasoning"], {"effort": "low"})
+
     def test_voice_samples_play_links_and_project_vocab_seeding(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -5839,6 +5866,9 @@ class SwitchAndReloadModelTests(unittest.TestCase):
         self.workdir.mkdir()
         self.state = Path(self.tmp.name) / "state"
         self.state.mkdir()
+        env_patch = mock.patch.dict(os.environ, {"DESK_HOME": str(self.state)}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def test_switch_to_claude_passes_explicit_model_and_persists_on_segment(self):
         entry = {
@@ -6238,3 +6268,481 @@ class SwitchAndReloadModelTests(unittest.TestCase):
         )
         self.assertTrue(desk.busy_on_screen("codex", running))
         self.assertFalse(desk.busy_on_screen("codex", done))
+
+    def test_non_overlapping_unbound_codex_streams_and_reverted_rollouts_resolve_uniquely(self):
+        codex_home = self.state / "codex-home"
+        day_old = codex_home / "sessions" / "2026" / "12" / "12"
+        day_new = codex_home / "sessions" / "2026" / "12" / "15"
+        day_old.mkdir(parents=True)
+        day_new.mkdir(parents=True)
+
+        now = int(time.time())
+        old_start = now - 3 * 86400
+        new_start = now - 10
+        old_ts1 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_start + 3))
+        old_ts2 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_start + 3600))
+        new_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(new_start + 3))
+
+        # Older stream has two rollout files sharing the SAME conversation id (reverted/branched).
+        for fname, ts in [
+            ("rollout-2026-12-12T04-08-16-codex-old-1.jsonl", old_ts1),
+            ("rollout-2026-12-12T05-08-16-codex-old-1_turn2.jsonl", old_ts2),
+        ]:
+            (day_old / fname).write_text(
+                json.dumps(
+                    {
+                        "type": "session_meta",
+                        "payload": {"id": "codex-old-1", "cwd": str(self.workdir), "timestamp": ts},
+                    }
+                )
+                + "\n"
+            )
+        (day_new / "rollout-2026-12-15T14-30-44-codex-new-1.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "session_meta",
+                    "payload": {"id": "codex-new-1", "cwd": str(self.workdir), "timestamp": new_ts},
+                }
+            )
+            + "\n"
+        )
+
+        seg_old = desk.segment("codex", None)
+        seg_old["started"] = old_start
+        seg_new = desk.segment("codex", None)
+        seg_new["started"] = new_start
+        entry_old = {"id": "acme/website", "dir": str(self.workdir), "history": [seg_old]}
+        entry_new = {"id": "acme/proposal", "dir": str(self.workdir), "history": [seg_new]}
+        reg = {"acme/website": entry_old, "acme/proposal": entry_new}
+
+        with mock.patch.dict(
+            os.environ,
+            {"DESK_HOME": str(self.state), "CODEX_HOME": str(codex_home)},
+            clear=False,
+        ):
+            self.assertEqual(desk.find_conversation(entry_old, reg), "codex-old-1")
+            self.assertEqual(desk.find_conversation(entry_new, reg), "codex-new-1")
+
+            # Passive bind_live_conversations binds both streams into streams.json cleanly.
+            desk.write_json(desk.registry_file(), reg)
+            live_sessions = {
+                desk.tmux_name("acme/website"): {"pane": "%1", "attached": False},
+                desk.tmux_name("acme/proposal"): {"pane": "%2", "attached": False},
+            }
+            desk.bind_live_conversations(reg, live_sessions)
+            saved = desk.read_json(desk.registry_file())
+            self.assertEqual(desk.conversation_of(saved["acme/website"]), "codex-old-1")
+            self.assertEqual(desk.conversation_of(saved["acme/proposal"]), "codex-new-1")
+
+    def test_switch_refuses_instead_of_dropping_context_when_conversation_is_ambiguous(self):
+        now = int(time.time())
+        seg_a = desk.segment("codex", None)
+        seg_a["started"] = now
+        seg_b = desk.segment("codex", None)
+        seg_b["started"] = now + 2
+        entry_a = {
+            "id": "acme/alpha",
+            "project": "acme",
+            "stream": "alpha",
+            "dir": str(self.workdir),
+            "parked": False,
+            "history": [seg_a],
+        }
+        entry_b = {
+            "id": "acme/beta",
+            "project": "acme",
+            "stream": "beta",
+            "dir": str(self.workdir),
+            "parked": False,
+            "history": [seg_b],
+        }
+        reg = {"acme/alpha": entry_a, "acme/beta": entry_b}
+        with (
+            mock.patch.dict(os.environ, {"DESK_HOME": str(self.state)}, clear=False),
+            mock.patch.object(desk, "open_sessions", return_value={}),
+            mock.patch.object(desk, "start") as start_mock,
+        ):
+            desk.write_json(desk.registry_file(), reg)
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = desk.main(["switch", "acme/alpha", "--to", "agy"])
+            self.assertEqual(code, 1)
+            self.assertIn("without losing context", err.getvalue())
+            self.assertIn("desk bind acme/alpha", err.getvalue())
+            start_mock.assert_not_called()
+            # Registry must remain untouched on codex (never silently switched to blank agy).
+            saved = desk.read_json(desk.registry_file())["acme/alpha"]
+            self.assertEqual(desk.harness_of(saved), "codex")
+
+    def test_fork_copies_full_context_keeps_source_alive_and_supports_same_harness_and_worktree(self):
+        # Initialize a tiny real git repo so --worktree can be verified end-to-end.
+        subprocess.run(["git", "-C", str(self.workdir), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.workdir), "config", "user.email", "dev@example.com"], check=True)
+        subprocess.run(["git", "-C", str(self.workdir), "config", "user.name", "Dev"], check=True)
+        (self.workdir / "README.md").write_text("# Demo\n")
+        subprocess.run(["git", "-C", str(self.workdir), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.workdir), "commit", "-q", "-m", "init"], check=True)
+
+        # Source stream has TWO segments (agy -> codex); fork to agy must include FULL history, not just since agy!
+        seg0 = desk.segment("agy", "agy-orig-1")
+        seg0["ended"] = int(time.time()) - 500
+        seg1 = desk.segment("codex", "codex-orig-1")
+        source_entry = {
+            "id": "acme/plan",
+            "project": "acme",
+            "stream": "plan",
+            "dir": str(self.workdir),
+            "parked": False,
+            "runner": "tmux",
+            "history": [seg0, seg1],
+        }
+        def fake_happened(seg):
+            if seg.get("conversation") == "agy-orig-1":
+                return {"title": "Plan", "said": [("2026-12-16T01:00:00Z", "user", "First agy question")], "files": ["a.py"], "commands": [], "question": None, "record": "/tmp/agy.jsonl"}
+            return {"title": "Plan", "said": [("2026-12-16T02:00:00Z", "user", "Second codex question")], "files": ["b.py"], "commands": [], "question": None, "record": "/tmp/codex.jsonl"}
+
+        with (
+            mock.patch.dict(os.environ, {"DESK_HOME": str(self.state)}, clear=False),
+            mock.patch.object(desk, "open_sessions", return_value={}),
+            mock.patch.object(desk, "ask_desk", return_value={"summary": "Summary text", "desk": "Nothing pending."}),
+            mock.patch.object(desk, "happened", side_effect=fake_happened),
+            mock.patch.object(desk, "start") as start_mock,
+            mock.patch.object(desk, "publish_start", side_effect=lambda e, fn: desk.update_registry(fn)),
+            mock.patch.object(desk, "remember_conversation", return_value=None),
+        ):
+            desk.write_json(desk.config_file(), {"acme": str(self.workdir)})
+            desk.write_json(desk.registry_file(), {"acme/plan": source_entry})
+            # 1) Cross-harness fork without --note: pauses after reading, shared folder, full history, source untouched.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = desk.main(["fork", "acme/plan", "--to", "agy"])
+            self.assertEqual(code, 0)
+            self.assertIn("acme/plan-agy forked from acme/plan (agy)", out.getvalue())
+
+            reg_after = desk.read_json(desk.registry_file())
+            self.assertEqual(reg_after["acme/plan"]["history"], source_entry["history"])
+            forked = reg_after["acme/plan-agy"]
+            self.assertEqual(forked["forked_from"], "acme/plan")
+            self.assertEqual(forked["dir"], str(self.workdir))
+            self.assertIsNone(forked["worktree"])
+            handoff_path = Path(forked["history"][0]["handoff"])
+            self.assertTrue(handoff_path.is_file())
+            handoff_text = handoff_path.read_text()
+            self.assertIn("First agy question", handoff_text)
+            self.assertIn("Second codex question", handoff_text)
+
+            prompt1 = start_mock.call_args.kwargs["prompt"]
+            self.assertIn("Change nothing yet", prompt1)
+            self.assertIn("same folder", prompt1)
+            self.assertEqual(desk._parse_handoff_marker(prompt1), ("acme/plan-agy", str(handoff_path)))
+            self.assertTrue(desk._is_desk_bootstrap_prompt(prompt1))
+
+            # 2) Same-harness fork (codex -> codex) with --note and --worktree: carries on in a real git worktree.
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                code2 = desk.main(["fork", "acme/plan", "--to", "codex", "--worktree", "--note", "Try approach B"])
+            self.assertEqual(code2, 0)
+            reg_after2 = desk.read_json(desk.registry_file())
+            forked2 = reg_after2["acme/plan-codex"]
+            self.assertEqual(forked2["worktree"], "plan-codex")
+            self.assertTrue(Path(forked2["dir"]).is_dir())
+            self.assertNotEqual(Path(forked2["dir"]).resolve(), self.workdir.resolve())
+            prompt2 = start_mock.call_args.kwargs["prompt"]
+            self.assertIn("Carry on with the note", prompt2)
+            self.assertIn("own git worktree", prompt2)
+            self.assertEqual(
+                desk._parse_handoff_marker(prompt2),
+                ("acme/plan-codex", forked2["history"][0]["handoff"]),
+            )
+
+    def test_claude_background_agents_keep_stream_busy_until_completed(self):
+        transcript = self.state / "claude-bg.jsonl"
+        now = time.time()
+        started_ms = int((now - 120) * 1000)
+        ts_launch = desk.datetime.datetime.fromtimestamp(now - 60, tz=desk.datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        ts_done_turn = desk.datetime.datetime.fromtimestamp(now - 30, tz=desk.datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        ts_notify = desk.datetime.datetime.fromtimestamp(now - 10, tz=desk.datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        base_lines = [
+            json.dumps({
+                "type": "user",
+                "timestamp": ts_launch,
+                "toolUseResult": {"isAsync": True, "status": "async_launched", "agentId": "a111"},
+            }),
+            json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": ts_done_turn}),
+        ]
+        transcript.write_text("\n".join(base_lines) + "\n")
+        seen = {"status": "busy", "startedAt": started_ms}
+        idle_screen = "────────────────────\n❯ \n────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 4 agents\n"
+        bg_screen = (
+            "────────────────────\n❯ \n────────────────────\n"
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 4 agents · ↓ to manage\n"
+            "  ● main\n"
+            "  ◯ general-purpose  Searching critique.md   9m 49s · ↓ 231.2k tokens\n"
+        )
+
+        with mock.patch.object(desk, "transcript_of", return_value=transcript):
+            # Even with main turn_duration finished and a narrow/idle screen, open async_launched keeps busy.
+            self.assertEqual(desk._claude_effective_status("cid-1", seen, idle_screen), "busy")
+            # Active background-agent footer/rows also keep busy.
+            self.assertTrue(desk._claude_screen_has_background_agents(bg_screen))
+            self.assertFalse(desk._claude_screen_has_background_agents(idle_screen))
+
+            # Once <task-notification> arrives for a111 and screen no longer shows background agents, it becomes idle.
+            transcript.write_text(
+                "\n".join(
+                    base_lines
+                    + [
+                        json.dumps({
+                            "type": "user",
+                            "timestamp": ts_notify,
+                            "message": {"content": "<task-notification>\n<task-id>a111</task-id>\n</task-notification>"},
+                        }),
+                        json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": ts_notify}),
+                    ]
+                )
+                + "\n"
+            )
+            self.assertEqual(desk._claude_effective_status("cid-1", seen, idle_screen), "idle")
+
+    def test_reap_process_tree_terminates_detached_children_and_guards_pid_reuse(self):
+        # Spawn a real isolated session leader + grandchild that ignores SIGHUP (simulating MCP server).
+        child_script = (
+            "import signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+            "gc = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGHUP, signal.SIG_IGN); time.sleep(60)'])\n"
+            "print(gc.pid, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_script],
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            gc_pid = int(proc.stdout.readline().strip())
+            tree = desk._collect_session_tree([proc.pid])
+            self.assertIn(proc.pid, tree)
+            self.assertIn(gc_pid, tree)
+
+            # Wrong starttime guard: passing a mismatched starttime must never kill our own process!
+            self.assertEqual(desk._reap_process_tree({os.getpid(): -1}, sighup_grace=0.05, sigterm_grace=0.05, sigkill_grace=0.05), 0)
+
+            reaped = desk._reap_process_tree(tree, sighup_grace=0.05, sigterm_grace=1.0, sigkill_grace=0.5)
+            self.assertGreaterEqual(reaped, 2)
+            proc.wait(timeout=2)
+            # Grandchild must be genuinely dead (not an orphan).
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def test_park_inactive_and_restore_all_respect_active_current_and_gpu_streams(self):
+        desk.write_json(desk.config_file(), {"acme": str(self.workdir)})
+        reg = {
+            "acme/idle-1": {"id": "acme/idle-1", "project": "acme", "stream": "idle-1", "dir": str(self.workdir), "parked": False, "history": [desk.segment("claude", "c-1")]},
+            "acme/busy-1": {"id": "acme/busy-1", "project": "acme", "stream": "busy-1", "dir": str(self.workdir), "parked": False, "history": [desk.segment("claude", "c-2")]},
+            "acme/wait-1": {"id": "acme/wait-1", "project": "acme", "stream": "wait-1", "dir": str(self.workdir), "parked": False, "history": [desk.segment("codex", "x-1")]},
+            "acme/curr-1": {"id": "acme/curr-1", "project": "acme", "stream": "curr-1", "dir": str(self.workdir), "parked": False, "history": [desk.segment("agy", "a-1")]},
+            "acme/gpu-1": {"id": "acme/gpu-1", "project": "acme", "stream": "gpu-1", "dir": str(self.workdir), "parked": True, "history": [desk.segment("local-llm", "s-1")]},
+        }
+        desk.write_json(desk.registry_file(), reg)
+        live_sessions = {
+            desk.tmux_name("acme/idle-1"): {"pane": "%1", "attached": False, "command": "claude"},
+            desk.tmux_name("acme/busy-1"): {"pane": "%2", "attached": False, "command": "claude"},
+            desk.tmux_name("acme/wait-1"): {"pane": "%3", "attached": False, "command": "codex"},
+            desk.tmux_name("acme/curr-1"): {"pane": "%4", "attached": True, "command": "agy"},
+        }
+        fake_states = {
+            "acme/idle-1": ("idle", ""),
+            "acme/busy-1": ("busy", ""),
+            "acme/wait-1": ("needs you: approval", ""),
+            "acme/curr-1": ("idle", "yes"),
+        }
+        harnesses = {
+            **desk.DEFAULT_HARNESSES,
+            "local-llm": {"binary": "opencode-local", "exclusive_slot": "gpu", "opencode_like": True},
+        }
+        killed: list[str] = []
+        started: list[str] = []
+
+        with (
+            mock.patch.dict(os.environ, {"DESK_STREAM": "acme/curr-1"}, clear=False),
+            mock.patch.object(desk, "open_sessions", return_value=dict(live_sessions)),
+            mock.patch.object(desk, "claude_agents", return_value={}),
+            mock.patch.object(desk, "configured_harnesses", return_value=harnesses),
+            mock.patch.object(desk, "state_of", side_effect=lambda e, *_a, **_k: fake_states[e["id"]]),
+            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e: desk.conversation_of(e)),
+            mock.patch.object(desk, "_session_pane_pids", return_value=[]),
+            mock.patch.object(desk, "kill_session_tree", side_effect=lambda t, **_k: killed.append(t) or {}),
+        ):
+            # 1) Dry run previews without killing anything.
+            dry_out = io.StringIO()
+            with contextlib.redirect_stdout(dry_out):
+                self.assertEqual(desk.main(["park", "--inactive", "--dry-run"]), 0)
+            self.assertEqual(killed, [])
+            self.assertIn("acme/idle-1", dry_out.getvalue())
+            self.assertIn("Would keep 3 active", dry_out.getvalue())
+
+            # 2) Live park --inactive parks only idle-1 and leaves busy-1, wait-1, curr-1 running.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(desk.main(["park", "--inactive"]), 0)
+            self.assertEqual(killed, [desk.tmux_name("acme/idle-1")])
+            self.assertIn("Parked 1 inactive stream(s)", out.getvalue())
+            self.assertIn("kept 3 active", out.getvalue())
+            after_park = desk.read_json(desk.registry_file())
+            self.assertTrue(after_park["acme/idle-1"]["parked"])
+            self.assertFalse(after_park["acme/busy-1"]["parked"])
+            self.assertFalse(after_park["acme/curr-1"]["parked"])
+
+        # 3) restore --all activates parked non-GPU stream (idle-1) and skips GPU stream (gpu-1) by default.
+        live_after_park = {k: v for k, v in live_sessions.items() if k != desk.tmux_name("acme/idle-1")}
+        with (
+            mock.patch.object(desk, "open_sessions", return_value=live_after_park),
+            mock.patch.object(desk, "configured_harnesses", return_value=harnesses),
+            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e: desk.conversation_of(e)),
+            mock.patch.object(desk, "has_conversation", return_value=True),
+            mock.patch.object(desk, "start", side_effect=lambda e, **_k: started.append(e["id"])),
+        ):
+            out_r = io.StringIO()
+            with contextlib.redirect_stdout(out_r):
+                self.assertEqual(desk.main(["restore", "--all"]), 0)
+            self.assertEqual(started, ["acme/idle-1"])
+            self.assertIn("Activated 1 stream(s)", out_r.getvalue())
+            self.assertIn("skipped 1 GPU-slot", out_r.getvalue())
+            after_restore = desk.read_json(desk.registry_file())
+            self.assertFalse(after_restore["acme/idle-1"]["parked"])
+            self.assertTrue(after_restore["acme/gpu-1"]["parked"])
+
+    def test_park_quiesces_opencode_session_pauses_goal_and_clears_wake_on_restart(self):
+        oc_db = self.state / "opencode.db"
+        conn = desk.sqlite3.connect(str(oc_db))
+        conn.executescript(
+            """
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                directory TEXT,
+                title TEXT,
+                time_created INTEGER,
+                time_updated INTEGER,
+                time_busy INTEGER,
+                time_idle INTEGER,
+                time_suspended INTEGER,
+                resume_attempts INTEGER,
+                idle_outcome TEXT
+            );
+            CREATE TABLE session_inbox (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                wake_on_restart INTEGER
+            );
+            CREATE TABLE kv (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+            """
+        )
+        now_ms = int(time.time() * 1000)
+        goal_prefix = desk._OPENCODE_GOAL_KV_PREFIX
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?, NULL, ?, 'target', ?, ?, ?, ?, ?, 2, NULL)",
+            ("ses_park_me", str(self.workdir), now_ms - 5000, now_ms - 1000, now_ms - 1000, now_ms - 4000, now_ms - 2000),
+        )
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?, NULL, ?, 'live-peer', ?, ?, ?, ?, ?, 1, NULL)",
+            ("ses_peer_live", str(self.workdir), now_ms - 5000, now_ms - 1000, now_ms - 1000, now_ms - 4000, now_ms - 2000),
+        )
+        conn.execute("INSERT INTO session_inbox VALUES ('m1', 'ses_park_me', 1)")
+        conn.execute("INSERT INTO session_inbox VALUES ('m2', 'ses_peer_live', 1)")
+        conn.execute(
+            "INSERT INTO kv VALUES (?, ?)",
+            (
+                goal_prefix + "ses_park_me",
+                json.dumps({"id": "g1", "status": "active", "objective": "Build thing", "updatedAt": now_ms - 3000}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO kv VALUES (?, ?)",
+            (
+                goal_prefix + "ses_peer_live",
+                json.dumps({"id": "g2", "status": "active", "objective": "Peer task", "updatedAt": now_ms - 3000}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        harnesses = {
+            **desk.DEFAULT_HARNESSES,
+            "local-llm": {"binary": "opencode-local", "opencode_like": True, "exclusive_slot": "gpu"},
+        }
+        reg = {
+            "acme/local": {
+                "id": "acme/local",
+                "project": "acme",
+                "stream": "local",
+                "dir": str(self.workdir),
+                "parked": False,
+                "history": [desk.segment("local-llm", "ses_park_me")],
+            },
+            "acme/peer": {
+                "id": "acme/peer",
+                "project": "acme",
+                "stream": "peer",
+                "dir": str(self.workdir),
+                "parked": False,
+                "history": [desk.segment("local-llm", "ses_peer_live")],
+            },
+        }
+        desk.write_json(desk.registry_file(), reg)
+
+        with (
+            mock.patch.dict(os.environ, {"DESK_OPENCODE_DB": str(oc_db)}, clear=False),
+            mock.patch.object(desk, "configured_harnesses", return_value=harnesses),
+            mock.patch.object(desk, "stop_agent"),
+            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e: desk.conversation_of(e)),
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(desk.main(["park", "acme/local"]), 0)
+
+        conn = desk.sqlite3.connect(str(oc_db))
+        try:
+            parked_row = conn.execute(
+                "SELECT time_busy, time_idle, time_suspended, resume_attempts, idle_outcome FROM session_v2 WHERE id='ses_park_me'"
+            ).fetchone()
+            self.assertGreaterEqual(parked_row[1], parked_row[0])
+            self.assertIsNone(parked_row[2])
+            self.assertEqual(parked_row[3], 0)
+            self.assertEqual(parked_row[4], "parked")
+            self.assertEqual(
+                conn.execute("SELECT wake_on_restart FROM session_inbox WHERE id='m1'").fetchone()[0],
+                0,
+            )
+            goal = json.loads(
+                conn.execute("SELECT value FROM kv WHERE key=?", (goal_prefix + "ses_park_me",)).fetchone()[0]
+            )
+            self.assertEqual(goal["status"], "paused")
+            self.assertEqual(goal["reason"], "Paused by desk park")
+
+            # Live peer session in the same directory must remain completely untouched.
+            peer_row = conn.execute(
+                "SELECT time_busy, time_idle, time_suspended, resume_attempts FROM session_v2 WHERE id='ses_peer_live'"
+            ).fetchone()
+            self.assertGreater(peer_row[0], peer_row[1])
+            self.assertIsNotNone(peer_row[2])
+            self.assertEqual(peer_row[3], 1)
+            self.assertEqual(
+                conn.execute("SELECT wake_on_restart FROM session_inbox WHERE id='m2'").fetchone()[0],
+                1,
+            )
+            peer_goal = json.loads(
+                conn.execute("SELECT value FROM kv WHERE key=?", (goal_prefix + "ses_peer_live",)).fetchone()[0]
+            )
+            self.assertEqual(peer_goal["status"], "active")
+        finally:
+            conn.close()

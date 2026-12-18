@@ -45,6 +45,12 @@ pub enum ActionCmd {
     RestoreAllStopped {
         ids: Vec<String>,
     },
+    ParkInactive {
+        keep: Option<String>,
+    },
+    ActivateAllParked {
+        ids: Vec<String>,
+    },
     ResumeInterrupted {
         ids: Vec<String>,
     },
@@ -68,6 +74,16 @@ pub enum ActionCmd {
         to: String,
         note: String,
         now: bool,
+        wait: Option<bool>,
+        park_first: Option<String>,
+    },
+    ForkStream {
+        id: String,
+        project: String,
+        to: String,
+        name: String,
+        note: String,
+        worktree: bool,
         wait: Option<bool>,
         park_first: Option<String>,
     },
@@ -483,6 +499,51 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                 ..Default::default()
             },
         },
+        ActionCmd::ParkInactive { keep } => {
+            let mut args = vec!["park".into(), "--inactive".into()];
+            if let Some(id) = keep {
+                args.push("--keep".into());
+                args.push(id);
+            }
+            match run_desk(bin, &args) {
+                Ok(out) => {
+                    let msg = out
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("Parked inactive streams")
+                        .trim()
+                        .to_string();
+                    ok_outcome(msg)
+                }
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::ActivateAllParked { ids } => {
+            match run_desk(bin, &["restore".into(), "--all".into()]) {
+                Ok(out) => {
+                    let msg = out
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("Activated parked streams")
+                        .trim()
+                        .to_string();
+                    ActionOutcome {
+                        ok: true,
+                        message: msg,
+                        finished_restores: ids,
+                        ..Default::default()
+                    }
+                }
+                Err(e) => ActionOutcome {
+                    ok: false,
+                    message: e,
+                    finished_restores: ids,
+                    ..Default::default()
+                },
+            }
+        }
         ActionCmd::EndOutsideTab { session_id, now } => {
             let mut args = vec!["end".into(), session_id.clone()];
             if now {
@@ -562,6 +623,56 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
                         None => format!("Switched {id} → {to}"),
                     },
                     detach_session: Some(id),
+                    ..Default::default()
+                },
+                Err(e) => err_outcome(e),
+            }
+        }
+        ActionCmd::ForkStream {
+            id,
+            project,
+            to,
+            name,
+            note,
+            worktree,
+            wait,
+            park_first,
+        } => {
+            if let Some(holder) = &park_first
+                && let Err(e) = run_desk(bin, &["park".into(), holder.clone()])
+            {
+                return err_outcome(format!("could not park {holder}: {e}"));
+            }
+            let mut args = vec![
+                "fork".into(),
+                id.clone(),
+                "--to".into(),
+                to.clone(),
+                "--name".into(),
+                name.clone(),
+            ];
+            if worktree {
+                args.push("--worktree".into());
+            }
+            if !note.trim().is_empty() {
+                args.push("--note".into());
+                args.push(note.trim().to_string());
+            }
+            match wait {
+                Some(true) => args.push("--wait".into()),
+                Some(false) => args.push("--carry-on".into()),
+                None => {}
+            }
+            let new_id = format!("{project}/{name}");
+            match run_desk(bin, &args) {
+                Ok(_) => ActionOutcome {
+                    ok: true,
+                    message: match &park_first {
+                        Some(h) => format!("Parked {h} & forked {id} → {new_id} ({to})"),
+                        None => format!("Forked {id} → {new_id} ({to})"),
+                    },
+                    open_stream: Some((new_id, OpenTarget::Focus)),
+                    detach_session: park_first,
                     ..Default::default()
                 },
                 Err(e) => err_outcome(e),

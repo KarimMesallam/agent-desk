@@ -360,7 +360,7 @@ pub struct VoiceConfig {
         deserialize_with = "deserialize_opt_string"
     )]
     pub model: Option<String>,
-    /// Optional model ID for per-project vocabulary seeding (default: `deepseek/deepseek-v4.1-flash-1017`).
+    /// Optional model ID for per-project vocabulary seeding (default: `deepseek/deepseek-v4.1-flash-1214`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

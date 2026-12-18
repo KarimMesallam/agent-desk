@@ -567,6 +567,39 @@ fn claude_interrupt_footer_line(line: &str) -> bool {
         || stripped.starts_with("ctrl+c to interrupt ·")
 }
 
+fn claude_background_agent_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("· ↓ to manage") || (lower.contains("↓ to manage") && trimmed.contains('·'))
+    {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("◯ ") {
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower.contains("tokens") && rest.contains('↓') {
+            return true;
+        }
+    }
+    if trimmed.contains('·') {
+        for label in ["local agent", "background task"] {
+            if let Some(idx) = lower.find(label) {
+                let before = lower[..idx].trim_end();
+                let num = before
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap_or("");
+                if num.parse::<u32>().is_ok_and(|n| n >= 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_opencode_spinner_char(ch: char) -> bool {
     matches!(ch, '⬝' | '▪' | '■' | '□' | '▫')
 }
@@ -1070,6 +1103,11 @@ fn screen_looks_busy(agent: &str, screen: &str) -> bool {
                     .take(6)
                     .copied()
                     .any(claude_interrupt_footer_line)
+                || tail
+                    .iter()
+                    .take(10)
+                    .copied()
+                    .any(claude_background_agent_line)
         }
         "agy" => agy_screen_looks_busy(screen),
         _ => false,
@@ -1639,6 +1677,23 @@ mod tests {
              bypass permissions\n\
              ● main\n\
              ◯ Explore Reading nginx  35s · ↓ 71.7k tokens\n";
+        let busy_background_agents_after_main_turn = "──────────────────────────────── acme/ui ─\n\
+             ❯ \n\
+             ──────────────────────────────────────────────\n\
+               ◐ Sonnet 4.6 · max · █░░░░ 31%\n\
+               ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 4 agents · ↓ to manage\n\
+               ● main\n\
+               ◯ general-purpose  Searching critique.md  9m 49s · ↓ 231.2k tokens\n";
+        let idle_with_configured_agents = "──────────────────────────────── acme/ui ─\n\
+             ❯ \n\
+             ──────────────────────────────────────────────\n\
+               ◐ Opus 5.5 · xhigh · ███░░ 63%\n\
+               ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 4 agents\n";
+        assert!(screen_looks_busy(
+            "claude",
+            busy_background_agents_after_main_turn
+        ));
+        assert!(!screen_looks_busy("claude", idle_with_configured_agents));
         let idle_done = "✻ Baked for 5m 30s · done 3:57 PM\n\
              ──────────────────────────────── acme/build ─\n\
              ❯ \n\

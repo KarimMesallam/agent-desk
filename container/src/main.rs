@@ -1908,7 +1908,16 @@ fn paste_into_modal(modal: &mut ModalState, text: &str) {
         },
         ModalState::Rename(f) => f.new_name.push_str(text),
         ModalState::MoveTab(f) if f.field == 1 => f.name.push_str(text),
-        ModalState::SwitchHarness(f) if f.field == 1 => f.note.push_str(text),
+        ModalState::SwitchHarness(f) if !f.fork && f.field == 1 => f.note.push_str(text),
+        ModalState::SwitchHarness(f) if f.fork && f.field == 1 => {
+            f.fork_name.push_str(text);
+            f.fork_name_edited = true;
+            f.error = None;
+        }
+        ModalState::SwitchHarness(f) if f.fork && f.field == 2 => {
+            f.note.push_str(text);
+            f.sync_fork_wait_for_note();
+        }
         ModalState::Directive(f) if f.field == 2 => f.text.push_str(text),
         ModalState::Settings(f) => {
             if let Some(buf) = &mut f.adding_harness {
@@ -2137,6 +2146,57 @@ fn request_restore_all_stopped(state: &mut AppState, workers: &Workers) {
     }
 }
 
+fn request_park_inactive(state: &mut AppState, workers: &Workers) {
+    let keep = state.active_stream_id().map(str::to_string);
+    let candidates = state.fleet.inactive_open_ids(keep.as_deref());
+    if candidates.is_empty() {
+        state.toast = Some(Toast::info("No inactive streams to park"));
+        return;
+    }
+    let count = candidates.len();
+    if workers
+        .action_tx
+        .try_send(ActionCmd::ParkInactive { keep })
+        .is_ok()
+    {
+        state.toast = Some(Toast::working(format!(
+            "Parking {count} inactive stream(s) and reclaiming RAM…"
+        )));
+    } else {
+        state.toast = Some(Toast::error("Action queue is busy — try again in a moment"));
+    }
+}
+
+fn request_activate_all_parked(state: &mut AppState, workers: &Workers) {
+    let to_restore: Vec<String> = state
+        .fleet
+        .parked_non_gpu_ids()
+        .into_iter()
+        .filter(|id| !state.restoring_streams.contains(id))
+        .collect();
+    if to_restore.is_empty() {
+        state.toast = Some(Toast::info("No parked non-GPU streams to activate"));
+        return;
+    }
+    let count = to_restore.len();
+    if workers
+        .action_tx
+        .try_send(ActionCmd::ActivateAllParked {
+            ids: to_restore.clone(),
+        })
+        .is_ok()
+    {
+        for id in to_restore {
+            state.restoring_streams.insert(id);
+        }
+        state.toast = Some(Toast::working(format!(
+            "Activating {count} parked stream(s) in background…"
+        )));
+    } else {
+        state.toast = Some(Toast::error("Action queue is busy — try again in a moment"));
+    }
+}
+
 /// Reconcile `running.json` against the live fleet snapshot, persisting active Working streams
 /// and promoting any crashed/recreated ones into `interrupted_streams`.
 /// When `include_existing` is true (on startup), returns all currently interrupted IDs so the UI
@@ -2201,6 +2261,19 @@ fn open_switch_modal(state: &mut AppState) {
             let allowed = config::switchable_agents().join(", ");
             state.toast = Some(Toast::info(format!(
                 "Harness switch supports tmux streams on {allowed}."
+            )));
+        }
+    }
+}
+
+fn open_fork_modal(state: &mut AppState) {
+    if let Some(s) = target_stream_for_action(state) {
+        if let Some(form) = SwitchForm::for_fork(state, &s) {
+            state.modal = Some(ModalState::SwitchHarness(form));
+        } else {
+            let allowed = config::switchable_agents().join(", ");
+            state.toast = Some(Toast::info(format!(
+                "Forking supports tmux streams on {allowed}."
             )));
         }
     }
@@ -2439,6 +2512,10 @@ fn handle_key(
             }
             KeyCode::Char('s') => {
                 open_switch_modal(state);
+                return;
+            }
+            KeyCode::Char('f') => {
+                open_fork_modal(state);
                 return;
             }
             KeyCode::Char('g') | KeyCode::Char('D') => {
@@ -3099,6 +3176,10 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
                 open_switch_modal(state);
                 return;
             }
+            KeyCode::Char('f') => {
+                open_fork_modal(state);
+                return;
+            }
             _ => {}
         },
         ModalState::Settings(f) => match handle_settings_key(key, f, state) {
@@ -3290,64 +3371,145 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState, workers: &Workers) {
             }
             _ => {}
         },
-        ModalState::SwitchHarness(f) => match key.code {
-            KeyCode::Esc => return,
-            KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 4,
-            KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 3) % 4,
-            KeyCode::Left if f.field == 0 && !f.targets.is_empty() => {
-                f.target_idx = (f.target_idx + f.targets.len() - 1) % f.targets.len();
-                f.error = None;
-                f.park_holder_confirm = None;
-            }
-            KeyCode::Right if f.field == 0 && !f.targets.is_empty() => {
-                f.target_idx = (f.target_idx + 1) % f.targets.len();
-                f.error = None;
-                f.park_holder_confirm = None;
-            }
-            KeyCode::Char(' ') if f.field == 2 => f.now = !f.now,
-            KeyCode::Char(' ') if f.field == 3 => f.wait_only = !f.wait_only,
-            KeyCode::Backspace if f.field == 1 => {
-                f.note.pop();
-            }
-            KeyCode::Char(c) if f.field == 1 => f.note.push(c),
-            KeyCode::Enter => {
-                let park_first = if let Some(holder) = f.gpu_conflict(state).map(str::to_string) {
-                    if f.park_holder_confirm.as_deref() == Some(holder.as_str()) {
-                        Some(holder)
-                    } else {
-                        f.park_holder_confirm = Some(holder);
-                        f.error = None;
-                        state.modal = Some(modal);
-                        return;
-                    }
-                } else {
-                    None
-                };
-                if f.mid_turn && !f.now {
-                    f.now = true;
-                    f.error = Some(
-                        "Mid-turn: Enter again interrupts it and switches · Esc cancels".into(),
-                    );
-                    state.modal = Some(modal);
-                    return;
-                }
-                let to = f.selected_target().to_string();
-                state.toast = Some(Toast::working(match &park_first {
-                    Some(h) => format!("Parking {h} & switching {} → {to}…", f.stream_id),
-                    None => format!("Switching {} → {to}…", f.stream_id),
-                }));
-                let _ = workers.action_tx.try_send(ActionCmd::SwitchHarness {
-                    id: f.stream_id.clone(),
-                    to,
-                    note: f.note.clone(),
-                    now: f.now,
-                    wait: Some(f.wait_only),
-                    park_first,
-                });
+        ModalState::SwitchHarness(f) => {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('f'))
+            {
+                f.toggle_fork_mode(state);
+                state.modal = Some(modal);
                 return;
             }
-            _ => {}
-        },
+            if f.fork {
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 5,
+                    KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 4) % 5,
+                    KeyCode::Left if f.field == 0 => f.cycle_target(state, -1),
+                    KeyCode::Right if f.field == 0 => f.cycle_target(state, 1),
+                    KeyCode::Char(' ') if f.field == 3 => f.fork_worktree = !f.fork_worktree,
+                    KeyCode::Char(' ') if f.field == 4 => {
+                        f.wait_only = !f.wait_only;
+                        f.fork_wait_edited = true;
+                    }
+                    KeyCode::Backspace if f.field == 1 => {
+                        f.fork_name.pop();
+                        f.fork_name_edited = true;
+                        f.error = None;
+                    }
+                    KeyCode::Char(c) if f.field == 1 => {
+                        f.fork_name.push(c);
+                        f.fork_name_edited = true;
+                        f.error = None;
+                    }
+                    KeyCode::Backspace if f.field == 2 => {
+                        f.note.pop();
+                        f.sync_fork_wait_for_note();
+                    }
+                    KeyCode::Char(c) if f.field == 2 => {
+                        f.note.push(c);
+                        f.sync_fork_wait_for_note();
+                    }
+                    KeyCode::Enter => {
+                        let name = match f.validate_fork(state) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                f.error = Some(err);
+                                state.modal = Some(modal);
+                                return;
+                            }
+                        };
+                        let park_first =
+                            if let Some(holder) = f.gpu_conflict(state).map(str::to_string) {
+                                if f.park_holder_confirm.as_deref() == Some(holder.as_str()) {
+                                    Some(holder)
+                                } else {
+                                    f.park_holder_confirm = Some(holder);
+                                    f.error = None;
+                                    state.modal = Some(modal);
+                                    return;
+                                }
+                            } else {
+                                None
+                            };
+                        let to = f.selected_target().to_string();
+                        state.toast = Some(Toast::working(match &park_first {
+                            Some(h) => format!(
+                                "Parking {h} & forking {} → {}/{name} ({to})…",
+                                f.stream_id, f.project
+                            ),
+                            None => {
+                                format!("Forking {} → {}/{name} ({to})…", f.stream_id, f.project)
+                            }
+                        }));
+                        let _ = workers.action_tx.try_send(ActionCmd::ForkStream {
+                            id: f.stream_id.clone(),
+                            project: f.project.clone(),
+                            to,
+                            name,
+                            note: f.note.clone(),
+                            worktree: f.fork_worktree,
+                            wait: Some(f.wait_only),
+                            park_first,
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 4,
+                    KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 3) % 4,
+                    KeyCode::Left if f.field == 0 => f.cycle_target(state, -1),
+                    KeyCode::Right if f.field == 0 => f.cycle_target(state, 1),
+                    KeyCode::Char(' ') if f.field == 2 => f.now = !f.now,
+                    KeyCode::Char(' ') if f.field == 3 => f.wait_only = !f.wait_only,
+                    KeyCode::Backspace if f.field == 1 => {
+                        f.note.pop();
+                    }
+                    KeyCode::Char(c) if f.field == 1 => f.note.push(c),
+                    KeyCode::Enter => {
+                        let park_first =
+                            if let Some(holder) = f.gpu_conflict(state).map(str::to_string) {
+                                if f.park_holder_confirm.as_deref() == Some(holder.as_str()) {
+                                    Some(holder)
+                                } else {
+                                    f.park_holder_confirm = Some(holder);
+                                    f.error = None;
+                                    state.modal = Some(modal);
+                                    return;
+                                }
+                            } else {
+                                None
+                            };
+                        if f.mid_turn && !f.now {
+                            f.now = true;
+                            f.error = Some(
+                                "Mid-turn: Enter again interrupts it and switches · Esc cancels"
+                                    .into(),
+                            );
+                            state.modal = Some(modal);
+                            return;
+                        }
+                        let to = f.selected_target().to_string();
+                        state.toast = Some(Toast::working(match &park_first {
+                            Some(h) => format!("Parking {h} & switching {} → {to}…", f.stream_id),
+                            None => format!("Switching {} → {to}…", f.stream_id),
+                        }));
+                        let _ = workers.action_tx.try_send(ActionCmd::SwitchHarness {
+                            id: f.stream_id.clone(),
+                            to,
+                            note: f.note.clone(),
+                            now: f.now,
+                            wait: Some(f.wait_only),
+                            park_first,
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
         ModalState::Directive(f) => match key.code {
             KeyCode::Esc => return,
             KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 3,
@@ -3516,6 +3678,8 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
         }
         PaletteAction::ReloadStream => request_reload_stream(state, workers),
         PaletteAction::RestoreAllStopped => request_restore_all_stopped(state, workers),
+        PaletteAction::ParkInactive => request_park_inactive(state, workers),
+        PaletteAction::ActivateAllParked => request_activate_all_parked(state, workers),
         PaletteAction::ResumeInterrupted => request_resume_interrupted(state, workers),
         PaletteAction::ClearInterrupted => {
             let rs = persist::clear_interrupted(None);
@@ -3523,6 +3687,7 @@ fn execute_palette_action(action: PaletteAction, state: &mut AppState, workers: 
             state.toast = Some(Toast::info("Cleared crash-interrupted markers"));
         }
         PaletteAction::SwitchHarness => open_switch_modal(state),
+        PaletteAction::ForkStream => open_fork_modal(state),
         PaletteAction::BroadcastDirective => {
             state.modal = Some(ModalState::Directive(DirectiveForm::for_state(state)));
         }
@@ -7134,6 +7299,26 @@ mod tests {
         );
         assert!(!st.draft_streams.contains("desk/improve"));
         assert!(!st.typed_draft_streams.contains("desk/improve"));
+    }
+
+    #[test]
+    fn compact_notification_cannot_create_a_truncated_browser_link() {
+        let mut st = sample_state();
+        st.toast = Some(Toast::success(
+            "Opened in browser: https://example.org/long/destination/path",
+        ));
+        let (tx, _rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, tx);
+        let mut term = Terminal::new(TestBackend::new(57, 35)).unwrap();
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let bottom: String = (0..57)
+            .map(|x| term.backend().buffer()[(x, 34)].symbol())
+            .collect();
+        assert!(bottom.contains("https://example.org"), "{bottom}");
+        assert!((0..57).all(|x| st.link_at(x, 34).is_none()));
     }
 
     #[test]
@@ -12277,5 +12462,204 @@ mod tests {
             ActionCmd::ApproveSwitch { model, .. } => assert_eq!(model.as_deref(), Some("sonnet")),
             other => panic!("expected ActionCmd::ApproveSwitch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fork_modal_supports_same_harness_auto_naming_note_carry_on_and_worktree() {
+        let mut st = sample_state();
+        st.open_stream("acme/watch");
+        // Even while the source stream is Working mid-turn, Fork never asks to interrupt it.
+        if let Some(s) = st.fleet.streams.get_mut("acme/watch") {
+            s.state = "busy".into();
+            s.state_label = "Working".into();
+        }
+        let (a_tx, a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let mut pty_pool = PtyPool::new(4, None, bounded(4).0);
+
+        // Open Fork modal via Alt+f.
+        handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
+        match st.modal.as_ref() {
+            Some(ModalState::SwitchHarness(f)) => {
+                assert!(f.fork);
+                assert!(
+                    f.wait_only,
+                    "fork without note should default to pause & report"
+                );
+                assert!(!f.fork_worktree, "fork should default to shared folder");
+                assert!(
+                    f.targets.contains(&f.from_agent),
+                    "fork targets must include same harness"
+                );
+                assert!(f.fork_name.starts_with("watch-"));
+            }
+            other => panic!("expected Fork modal, got {other:?}"),
+        }
+
+        // Cycle to the last target (same harness) -> default name updates automatically.
+        let target_count = match st.modal.as_ref() {
+            Some(ModalState::SwitchHarness(f)) => f.targets.len(),
+            _ => 0,
+        };
+        for _ in 0..target_count.saturating_sub(1) {
+            handle_key(
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                &mut st,
+                &mut pty_pool,
+                &workers,
+                None,
+            );
+        }
+        let expected_same = match st.modal.as_ref() {
+            Some(ModalState::SwitchHarness(f)) => {
+                assert_eq!(f.selected_target(), f.from_agent);
+                assert_eq!(f.fork_name, format!("watch-{}", f.from_agent));
+                f.from_agent.clone()
+            }
+            _ => unreachable!(),
+        };
+
+        // Tab twice to Note (field 2), type a note -> automatically flips wait_only to false (carry on).
+        handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
+        for c in "Try B".chars() {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut st,
+                &mut pty_pool,
+                &workers,
+                None,
+            );
+        }
+        // Tab to Worktree (field 3) and toggle on with Space.
+        handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
+
+        // Press Enter -> immediately dispatches ActionCmd::ForkStream (no mid-turn interrupt confirm).
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            &mut pty_pool,
+            &workers,
+            None,
+        );
+        assert!(st.modal.is_none());
+        match a_rx.try_recv().expect("Enter should dispatch ForkStream") {
+            ActionCmd::ForkStream {
+                id,
+                project,
+                to,
+                name,
+                note,
+                worktree,
+                wait,
+                ..
+            } => {
+                assert_eq!(id, "acme/watch");
+                assert_eq!(project, "acme");
+                assert_eq!(to, expected_same);
+                assert_eq!(name, format!("watch-{expected_same}"));
+                assert_eq!(note, "Try B");
+                assert!(worktree);
+                assert_eq!(wait, Some(false));
+            }
+            other => panic!("expected ActionCmd::ForkStream, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn park_inactive_and_activate_all_palette_actions_respect_focused_and_busy_streams() {
+        let mut st = sample_state();
+        st.fleet.streams.clear();
+        let make_stream = |id: &str, name: &str, state: &str| StreamInfo {
+            id: id.into(),
+            project: "acme".into(),
+            name: name.into(),
+            agent: "claude".into(),
+            state: state.into(),
+            state_label: String::new(),
+            in_desk: true,
+            ..Default::default()
+        };
+        st.fleet.streams.insert(
+            "acme/focused".into(),
+            make_stream("acme/focused", "focused", "idle"),
+        );
+        st.fleet
+            .streams
+            .insert("acme/idle".into(), make_stream("acme/idle", "idle", "idle"));
+        st.fleet
+            .streams
+            .insert("acme/busy".into(), make_stream("acme/busy", "busy", "busy"));
+        st.fleet.streams.insert(
+            "acme/parked".into(),
+            make_stream("acme/parked", "parked", "parked"),
+        );
+        st.open_stream("acme/focused");
+
+        assert_eq!(
+            st.fleet.inactive_open_ids(st.active_stream_id()),
+            vec!["acme/idle".to_string()]
+        );
+        assert_eq!(
+            st.fleet.parked_non_gpu_ids(),
+            vec!["acme/parked".to_string()]
+        );
+
+        let (a_tx, a_rx) = bounded(4);
+        let (g_tx, _g_rx) = bounded(4);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+
+        request_park_inactive(&mut st, &workers);
+        match a_rx.try_recv().expect("ParkInactive should dispatch") {
+            ActionCmd::ParkInactive { keep } => assert_eq!(keep.as_deref(), Some("acme/focused")),
+            other => panic!("expected ActionCmd::ParkInactive, got {other:?}"),
+        }
+
+        request_activate_all_parked(&mut st, &workers);
+        match a_rx.try_recv().expect("ActivateAllParked should dispatch") {
+            ActionCmd::ActivateAllParked { ids } => {
+                assert_eq!(ids, vec!["acme/parked".to_string()])
+            }
+            other => panic!("expected ActionCmd::ActivateAllParked, got {other:?}"),
+        }
+        assert!(st.restoring_streams.contains("acme/parked"));
     }
 }

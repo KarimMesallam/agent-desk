@@ -731,6 +731,144 @@ def _opencode_sessions_in_dir(db_path: Path, folder: str, *, session_id: str | N
     return sessions
 
 
+_OPENCODE_GOAL_KV_PREFIX = "plugin:006f00700065006e0063006f00640065002e0067006f0061006c:session:"
+_OPENCODE_GOAL_INACTIVE_STATUSES = frozenset(
+    {"paused", "completed", "done", "cancelled", "canceled", "failed", "stopped"}
+)
+
+
+def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
+    """Quiesce OpenCode V2 SQLite state for a parked stream so `opencode-serve`
+    never auto-resumes it on reboot or restarts a paused/active `/goal` headlessly."""
+    oc_harnesses = opencode_like_harnesses()
+    if harness_of(entry) not in oc_harnesses and not any(
+        seg.get("agent") in oc_harnesses for seg in entry.get("history", [])
+    ):
+        return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
+    db = opencode_db()
+    if not db.is_file():
+        return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
+
+    target_ids: list[str] = []
+    for seg in entry.get("history", []):
+        if seg.get("agent") in oc_harnesses and seg.get("conversation"):
+            cid = str(seg["conversation"])
+            if cid not in target_ids:
+                target_ids.append(cid)
+
+    # Also track conversations explicitly claimed by OTHER non-parked streams so a directory
+    # fallback never touches a live peer stream sharing the same folder.
+    other_active_convs: set[str] = set()
+    for oid, other in registry.items():
+        if oid == entry.get("id") or other.get("parked"):
+            continue
+        for seg in other.get("history", []):
+            if seg.get("conversation"):
+                other_active_convs.add(str(seg["conversation"]))
+
+    now_ms = int(time.time() * 1000)
+    sessions_quiesced = 0
+    goals_paused = 0
+    inbox_cleared = 0
+    try:
+        conn = sqlite3.connect(str(db), timeout=5.0)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            # Fallback by directory if no conversation ID was saved yet (e.g. parked early).
+            if not target_ids and "session_v2" in tables and entry.get("dir"):
+                folder = os.path.realpath(entry["dir"])
+                rows = conn.execute(
+                    "SELECT id, directory FROM session_v2 "
+                    "WHERE (parent_id IS NULL OR parent_id = '') "
+                    "AND ((time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)) "
+                    "     OR time_suspended IS NOT NULL OR resume_attempts > 0)"
+                ).fetchall()
+                for sid, directory in rows:
+                    if not sid or not directory or str(sid) in other_active_convs:
+                        continue
+                    if os.path.realpath(directory) == folder and str(sid) not in target_ids:
+                        target_ids.append(str(sid))
+
+            if not target_ids:
+                return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
+
+            if "session_v2" in tables:
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(session_v2)").fetchall()
+                }
+                if {"time_idle", "time_busy", "time_suspended", "resume_attempts", "idle_outcome"} <= cols:
+                    for cid in target_ids:
+                        cur = conn.execute(
+                            "UPDATE session_v2 "
+                            "SET time_idle = MAX(COALESCE(time_idle, 0), COALESCE(time_busy, 0), ?), "
+                            "    time_suspended = NULL, "
+                            "    resume_attempts = 0, "
+                            "    idle_outcome = CASE WHEN idle_outcome IS NULL OR idle_outcome = '' THEN 'parked' ELSE idle_outcome END "
+                            "WHERE id = ? "
+                            "  AND ((time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)) "
+                            "       OR time_suspended IS NOT NULL "
+                            "       OR resume_attempts > 0)",
+                            (now_ms, cid),
+                        )
+                        sessions_quiesced += cur.rowcount
+
+            if "session_inbox" in tables:
+                cols = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(session_inbox)").fetchall()
+                }
+                if {"session_id", "wake_on_restart"} <= cols:
+                    for cid in target_ids:
+                        cur = conn.execute(
+                            "UPDATE session_inbox SET wake_on_restart = 0 "
+                            "WHERE session_id = ? AND wake_on_restart != 0",
+                            (cid,),
+                        )
+                        inbox_cleared += cur.rowcount
+
+            if "kv" in tables:
+                for cid in target_ids:
+                    key = _OPENCODE_GOAL_KV_PREFIX + cid
+                    row = conn.execute(
+                        "SELECT value FROM kv WHERE key = ?", (key,)
+                    ).fetchone()
+                    if not row or not isinstance(row[0], str):
+                        continue
+                    try:
+                        goal = json.loads(row[0])
+                    except ValueError:
+                        continue
+                    if not isinstance(goal, dict):
+                        continue
+                    status = str(goal.get("status") or "").strip().lower()
+                    if status and status not in _OPENCODE_GOAL_INACTIVE_STATUSES:
+                        goal["status"] = "paused"
+                        goal["reason"] = "Paused by desk park"
+                        goal["updatedAt"] = now_ms
+                        conn.execute(
+                            "UPDATE kv SET value = ? WHERE key = ?",
+                            (json.dumps(goal), key),
+                        )
+                        goals_paused += 1
+
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+    return {
+        "sessions": sessions_quiesced,
+        "goals_paused": goals_paused,
+        "inbox_cleared": inbox_cleared,
+    }
+
+
 def find_opencode_conversation(
     entry: dict, seg: dict, registry: dict
 ) -> str | None:
@@ -774,8 +912,14 @@ def find_opencode_conversation(
 
 
 _HANDOFF_MARKER_RE = re.compile(
-    r"You are taking over the desk stream (?P<stream>\S+) from \S+\..*?Read the handoff file (?P<path>[^\r\n]+?) first[.,]"
+    r"(?:You are taking over the desk stream|You are working on a fork) (?P<stream>\S+) (?:from \S+\.|of desk stream \S+).*?Read the handoff file (?P<path>[^\r\n]+?) first[.,]"
 )
+
+
+def _is_desk_bootstrap_prompt(text: str) -> bool:
+    return text.startswith(
+        ("You are taking over the desk stream ", "You are working on a fork ")
+    )
 
 
 def same_handoff(observed: str | None, expected: str) -> bool:
@@ -787,8 +931,11 @@ def same_handoff(observed: str | None, expected: str) -> bool:
 
 
 def _parse_handoff_marker(text: str) -> tuple[str | None, str | None]:
-    """Extract `(stream_id, handoff_path)` from a Desk switch prompt, or `(None, None)`."""
-    if not text or "You are taking over the desk stream " not in text:
+    """Extract `(stream_id, handoff_path)` from a Desk switch or fork prompt, or `(None, None)`."""
+    if not text or (
+        "You are taking over the desk stream " not in text
+        and "You are working on a fork " not in text
+    ):
         return (None, None)
     m = _HANDOFF_MARKER_RE.search(text)
     if not m:
@@ -920,7 +1067,10 @@ def _opencode_conv_handoff_marker(db: Path, session_id: str) -> tuple[str | None
     except sqlite3.Error:
         return (None, None)
     for (raw,) in rows:
-        if not isinstance(raw, str) or "You are taking over the desk stream " not in raw:
+        if not isinstance(raw, str) or (
+            "You are taking over the desk stream " not in raw
+            and "You are working on a fork " not in raw
+        ):
             continue
         try:
             parsed = json.loads(raw)
@@ -1092,24 +1242,53 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
     seg = current(entry)
     expected_handoff = seg.get("handoff")
     stream_id = entry.get("id")
-    if not expected_handoff and any(
-        sid != stream_id and peer.get("history") and harness_of(peer) == seg["agent"]
-        and not conversation_of(peer) and not current(peer).get("handoff")
-        and not (peer.get("parked") and peer.get("parked_at")
-                 and peer["parked_at"] < seg["started"] - 1)
-        and os.path.realpath(peer.get("dir", "")) == os.path.realpath(entry["dir"])
-        for sid, peer in registry.items()
-    ):
-        entry["_ambiguous"] = "other unbound streams in this folder"
-        return None
     since = seg["started"] - (2 if expected_handoff else 1)
+    upper_bound: float | None = None
+    if not expected_handoff:
+        entry_dir = os.path.realpath(entry["dir"])
+        unbound_peers = [
+            peer
+            for sid, peer in registry.items()
+            if sid != stream_id
+            and peer.get("history")
+            and harness_of(peer) == seg["agent"]
+            and not conversation_of(peer)
+            and not current(peer).get("handoff")
+            and not (
+                peer.get("parked")
+                and peer.get("parked_at")
+                and peer["parked_at"] < seg["started"] - 1
+            )
+            and os.path.realpath(peer.get("dir", "")) == entry_dir
+        ]
+        # Only unbound peers launched within 60s of this segment genuinely overlap at startup.
+        if any(abs(current(p)["started"] - seg["started"]) <= 60 for p in unbound_peers):
+            entry["_ambiguous"] = "other unbound streams in this folder"
+            return None
+        newer_peers = [
+            current(p)["started"]
+            for p in unbound_peers
+            if current(p)["started"] > seg["started"]
+        ]
+        older_peers = [
+            current(p)["started"]
+            for p in unbound_peers
+            if current(p)["started"] < seg["started"]
+        ]
+        if newer_peers:
+            upper_bound = min(newer_peers) - 1
+        if older_peers:
+            launch_cap = seg["started"] + 300
+            upper_bound = (
+                min(upper_bound, launch_cap) if upper_bound is not None else launch_cap
+            )
     claimed = {
         s.get("conversation")
         for e in registry.values()
         for s in e.get("history", [])
         if s.get("conversation")
     }
-    found = []
+    found: dict[str, float] = {}
     if seg["agent"] == "codex":
         folder = os.path.realpath(entry["dir"])
         for path in codex_sessions().glob("*/*/*/rollout-*.jsonl"):
@@ -1121,8 +1300,10 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                 and not meta.get("forked_from_id")
                 and os.path.realpath(meta.get("cwd", "")) == folder
                 and meta.get("id") not in claimed
-                and epoch(meta.get("timestamp", "1970-01-01T00:00:00")) >= since
             ):
+                ts = epoch(meta.get("timestamp", "1970-01-01T00:00:00"))
+                if ts < since or (upper_bound is not None and ts > upper_bound):
+                    continue
                 m_stream, m_handoff = _codex_rollout_handoff_marker(path)
                 if expected_handoff:
                     if not same_handoff(m_handoff, expected_handoff):
@@ -1131,7 +1312,9 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                     m_stream is not None and stream_id and m_stream != stream_id
                 ):
                     continue
-                found.append((epoch(meta["timestamp"]), meta["id"]))
+                cid = str(meta["id"])
+                if cid not in found or ts < found[cid]:
+                    found[cid] = float(ts)
     elif seg["agent"] == "agy":
         folder = os.path.realpath(entry["dir"])
         brain = agy_home() / "brain"
@@ -1150,7 +1333,7 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                 if folder not in meta["workspaces"]:
                     continue
             made = _agy_transcript_started(conversation)
-            if made >= since:
+            if made >= since and (upper_bound is None or made <= upper_bound):
                 m_stream, m_handoff = _agy_conv_handoff_marker(conversation)
                 if expected_handoff:
                     if not same_handoff(m_handoff, expected_handoff):
@@ -1159,19 +1342,22 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                     m_stream is not None and stream_id and m_stream != stream_id
                 ):
                     continue
-                found.append((made, conversation.name))
+                found[conversation.name] = made
     elif seg["agent"] in opencode_like_harnesses():
         return find_opencode_conversation(entry, seg, registry)
     if len(found) > 1:
-        entry["_ambiguous"] = ", ".join(sorted(cid for _, cid in found))
-    return found[0][1] if len(found) == 1 else None
+        entry["_ambiguous"] = ", ".join(sorted(found))
+    return next(iter(found)) if len(found) == 1 else None
 
 
-def remember_conversation(registry: dict, entry: dict, wait: float = 0) -> str | None:
+def remember_conversation(
+    registry: dict, entry: dict, wait: float = 0, quiet: bool = False
+) -> str | None:
     """Fill in the current segment's conversation id when the harness picked it, waiting up to `wait` seconds.
     Re-reads the on-disk registry on each poll and enforces atomic cross-stream claim uniqueness so parallel
     switches in the same folder can never claim each other's conversations. For `agy`, also self-heals a
     mistakenly saved subagent ID back to its top-level root conversation."""
+    entry.pop("_last_ambiguous", None)
     if harness_of(entry) == "agy" and conversation_of(entry):
         cid = conversation_of(entry)
         index = _agy_summary_index()
@@ -1249,8 +1435,29 @@ def remember_conversation(registry: dict, entry: dict, wait: float = 0) -> str |
         time.sleep(0.5)
     ambiguous = entry.pop("_ambiguous", None)
     if ambiguous and not conversation_of(entry):
-        print(f"{entry['id']} has no unique match ({ambiguous}). Use desk bind {entry['id']} SESSION_ID.", file=sys.stderr)
+        entry["_last_ambiguous"] = ambiguous
+        if not quiet:
+            print(f"{entry['id']} has no unique match ({ambiguous}). Use desk bind {entry['id']} SESSION_ID.", file=sys.stderr)
     return conversation_of(entry)
+
+
+def bind_live_conversations(registry: dict, sessions: dict[str, dict]) -> None:
+    """Passively bind live unbound codex/agy/opencode streams as soon as their session file appears."""
+    discoverable = ("codex", "agy", *opencode_like_harnesses())
+    unbound = [
+        entry
+        for entry in registry.values()
+        if not entry.get("parked")
+        and entry.get("history")
+        and conversation_of(entry) is None
+        and harness_of(entry) in discoverable
+        and session_name(entry, sessions) in sessions
+    ]
+    # Bind older streams first so each newly launched stream's window is cleanly narrowed.
+    unbound.sort(key=lambda e: current(e).get("started", 0))
+    for entry in unbound:
+        remember_conversation(registry, entry, wait=0, quiet=True)
+        entry.pop("_last_ambiguous", None)
 
 
 def pane_command(command: list[str], gate: str | None = None) -> str:
@@ -1882,9 +2089,106 @@ def _claude_turn_finished(session_id: str | None) -> bool:
     return False
 
 
-def _claude_effective_status(session_id: str | None, seen: dict) -> str:
+_CLAUDE_BG_BADGE_RE = re.compile(
+    r"\b[1-9]\d*\s+(?:local agent|background task)s?\b", re.IGNORECASE
+)
+_CLAUDE_BG_AGENT_ROW_RE = re.compile(
+    r"^\s*◯\s+\S+.*(?:·\s*↓\s*[\d.,]+k?\s*tokens|\b\d+[smh]\b)", re.IGNORECASE
+)
+_CLAUDE_TASK_ID_RE = re.compile(r"<task-id>([^<\s]+)</task-id>")
+
+
+def _claude_screen_has_background_agents(screen: str) -> bool:
+    """True when Claude's footer or agent tray shows running background agents/tasks."""
+    if not screen:
+        return False
+    tail = [line.strip() for line in screen.splitlines() if line.strip()][-10:]
+    for line in tail:
+        lower = line.lower()
+        if "· ↓ to manage" in lower or ("↓ to manage" in lower and "·" in line):
+            return True
+        if _CLAUDE_BG_AGENT_ROW_RE.search(line):
+            return True
+        if "·" in line and _CLAUDE_BG_BADGE_RE.search(line):
+            return True
+    return False
+
+
+def _claude_transcript_has_open_async_agents(
+    session_id: str | None, started_at_ms: float | None = None
+) -> bool:
+    """True when the Claude transcript shows a background agent launched in the current
+    process (`status: async_launched`) that has not yet reported a `<task-notification>`."""
+    if not session_id:
+        return False
+    transcript = transcript_of(session_id)
+    if not transcript:
+        return False
+    min_epoch = (float(started_at_ms) / 1000.0 - 5.0) if started_at_ms else None
+    try:
+        with open(transcript, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - 2 * 1024 * 1024)
+            fh.seek(start)
+            chunk = fh.read(size - start).decode(errors="replace")
+    except OSError:
+        return False
+    lines = chunk.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    open_agents: set[str] = set()
+    for line in lines:
+        if "async_launched" not in line and "<task-id>" not in line:
+            continue
+        if not line.startswith("{"):
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        tr = rec.get("toolUseResult")
+        if isinstance(tr, dict) and tr.get("status") == "async_launched":
+            aid = tr.get("agentId")
+            if isinstance(aid, str) and aid:
+                ts = rec.get("timestamp")
+                if min_epoch is not None and isinstance(ts, str) and ts:
+                    try:
+                        if epoch(ts) < min_epoch:
+                            continue
+                    except ValueError:
+                        pass
+                open_agents.add(aid)
+        if rec.get("type") == "user":
+            msg = rec.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            texts: list[str] = []
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and isinstance(block.get("text"), str):
+                        texts.append(block["text"])
+            for text in texts:
+                if "<task-id>" in text:
+                    for done_id in _CLAUDE_TASK_ID_RE.findall(text):
+                        open_agents.discard(done_id)
+    return bool(open_agents)
+
+
+def _claude_effective_status(
+    session_id: str | None, seen: dict, screen: str = ""
+) -> str:
     raw = seen.get("status") or seen.get("state") or "open"
     if raw == "busy" and _claude_turn_finished(session_id):
+        if _claude_screen_has_background_agents(
+            screen
+        ) or _claude_transcript_has_open_async_agents(
+            session_id, seen.get("startedAt")
+        ):
+            return "busy"
         return "idle"
     return raw
 
@@ -1930,7 +2234,12 @@ def state_of(
     waiting = seen.get("waitingFor")
     if waiting:
         return (f"needs you: {waiting}", attached)
-    return (_claude_effective_status(conversation_of(entry), seen), attached)
+    screen = open_sessions[name].get("screen") or ""
+    if (seen.get("status") or seen.get("state")) == "busy" and not screen:
+        pane = open_sessions[name].get("pane")
+        if pane:
+            screen = tmux("capture-pane", "-p", "-t", pane, check=False).stdout
+    return (_claude_effective_status(conversation_of(entry), seen, screen), attached)
 
 
 def screen_of(entry: dict, sessions: dict[str, dict]) -> str:
@@ -2045,7 +2354,7 @@ def park_when_read(
             continue
         said = happened(seg)["said"]
         if any(
-            who == "user" and not text.startswith(FIRST_PROMPT[:30])
+            who == "user" and not _is_desk_bootstrap_prompt(text)
             for _at, who, text in said
         ):
             seg.pop("reading")
@@ -2403,15 +2712,256 @@ def kill_grouped_views(target: str, views: list[str] | None = None) -> None:
         tmux("kill-session", "-t", "=" + name, check=False)
 
 
-def kill_session_tree(target: str) -> None:
-    """Kill a tmux session along with any `_desk_v_*` grouped views sharing its window.
-    Captures target groups up front, kills `target` first so `desk-ui` cannot race to attach a
-    new view, then re-scans `list-sessions` against those groups and detaches+kills the union."""
+_PROTECTED_PROCESS_NAMES = frozenset(
+    {"systemd", "init", "sshd", "tmux", "desk-ui", "beam.smp", "earlyoom", "dockerd", "containerd"}
+)
+
+
+def _read_proc_stat(pid: int) -> tuple[int, int, str, int, str] | None:
+    """Return `(ppid, sid, comm, starttime, state)` from `/proc/<pid>/stat`, or None."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    lparen = raw.find("(")
+    rparen = raw.rfind(")")
+    if lparen < 0 or rparen <= lparen:
+        return None
+    comm = raw[lparen + 1 : rparen]
+    rest = raw[rparen + 2 :].split()
+    if len(rest) < 20:
+        return None
+    try:
+        state = rest[0]
+        ppid = int(rest[1])
+        sid = int(rest[3])
+        starttime = int(rest[19])
+    except ValueError:
+        return None
+    return (ppid, sid, comm, starttime, state)
+
+
+def _read_proc_mem_kb(pid: int) -> tuple[int, int]:
+    """Return `(rss_kb, swap_kb)` from `/proc/<pid>/status`."""
+    rss_kb = 0
+    swap_kb = 0
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                rss_kb = int(line.split()[1])
+            elif line.startswith("VmSwap:"):
+                swap_kb = int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return (rss_kb, swap_kb)
+
+
+def _snapshot_proc() -> dict[int, tuple[int, int, str, int, str]]:
+    """Snapshot `/proc/<pid>/stat` for all numeric PIDs (empty dict on non-/proc OSes)."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return {}
+    table: dict[int, tuple[int, int, str, int, str]] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        info = _read_proc_stat(pid)
+        if info is not None:
+            table[pid] = info
+    return table
+
+
+def _protected_pids(proc_table: dict[int, tuple[int, int, str, int, str]]) -> set[int]:
+    """PIDs that must never be signalled when reaping a stream's process tree."""
+    protected: set[int] = {1, os.getpid()}
+    cur = os.getpid()
+    seen: set[int] = set()
+    while cur > 1 and cur not in seen:
+        seen.add(cur)
+        protected.add(cur)
+        info = proc_table.get(cur)
+        if not info:
+            break
+        cur = info[0]
+    for pid, (_, _, comm, _, _) in proc_table.items():
+        if comm in _PROTECTED_PROCESS_NAMES or comm.startswith("tmux:"):
+            protected.add(pid)
+    return protected
+
+
+def _session_pane_pids(target: str) -> list[int]:
+    """Pane root PIDs for a tmux session (empty if the session does not exist)."""
+    res = tmux("list-panes", "-s", "-t", "=" + target, "-F", "#{pane_pid}", check=False)
+    if res.returncode != 0 or not res.stdout:
+        return []
+    pids: list[int] = []
+    for line in res.stdout.splitlines():
+        tok = line.strip()
+        if tok.isdigit():
+            pid = int(tok)
+            if pid > 1:
+                pids.append(pid)
+    return pids
+
+
+def _collect_session_tree(
+    pane_pids: list[int],
+    proc_table: dict[int, tuple[int, int, str, int, str]] | None = None,
+) -> dict[int, int]:
+    """Return `{pid: starttime}` for all non-protected descendants of `pane_pids` plus
+    reparented helpers still belonging to a pane's private POSIX session (`sid == pane_pid`)."""
+    if not pane_pids:
+        return {}
+    table = _snapshot_proc() if proc_table is None else proc_table
+    if not table:
+        return {}
+    protected = _protected_pids(table)
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _, _, _, _) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    pane_sids = {
+        pid
+        for pid in pane_pids
+        if pid not in protected and pid in table and table[pid][1] == pid
+    }
+    collected: dict[int, int] = {}
+    stack = [pid for pid in pane_pids if pid not in protected and pid in table]
+    while stack:
+        pid = stack.pop()
+        if pid in collected or pid in protected:
+            continue
+        info = table.get(pid)
+        if not info:
+            continue
+        collected[pid] = info[3]
+        for child in children.get(pid, ()):
+            if child not in collected and child not in protected:
+                stack.append(child)
+    if pane_sids:
+        for pid, (_, sid, _, starttime, _) in table.items():
+            if sid in pane_sids and pid not in protected and pid not in collected:
+                collected[pid] = starttime
+    return collected
+
+
+def _tree_mem_kb(targets: dict[int, int]) -> tuple[int, int]:
+    """Sum `(rss_kb, swap_kb)` for live PIDs matching `(pid, starttime)` in `targets`."""
+    total_rss = 0
+    total_swap = 0
+    for pid, expected_start in targets.items():
+        info = _read_proc_stat(pid)
+        if not info or info[3] != expected_start or info[4] == "Z":
+            continue
+        rss, swap = _read_proc_mem_kb(pid)
+        total_rss += rss
+        total_swap += swap
+    return (total_rss, total_swap)
+
+
+def _format_mem_kb(kb: int) -> str:
+    """Format KiB cleanly as MiB or GiB."""
+    if kb <= 0:
+        return "0 MiB"
+    mib = kb / 1024.0
+    if mib < 1024.0:
+        return f"{mib:.0f} MiB"
+    return f"{mib / 1024.0:.2f} GiB"
+
+
+def _reap_process_tree(
+    targets: dict[int, int],
+    *,
+    sighup_grace: float = 0.5,
+    sigterm_grace: float = 2.0,
+    sigkill_grace: float = 0.5,
+) -> int:
+    """Wait for tmux SIGHUP exit, then escalate SIGTERM -> SIGKILL for verified survivors
+    (matched by `(pid, starttime)` so PID reuse can never hit an unrelated process)."""
+    if not targets or not Path("/proc").is_dir():
+        return 0
+    tracked = dict(targets)
+
+    def _alive() -> dict[int, int]:
+        live: dict[int, int] = {}
+        for pid, expected_start in list(tracked.items()):
+            info = _read_proc_stat(pid)
+            if info and info[3] == expected_start and info[4] != "Z":
+                live[pid] = expected_start
+        return live
+
+    initial_count = len(_alive())
+    if initial_count == 0:
+        return 0
+
+    def _expand_children(live: dict[int, int]) -> dict[int, int]:
+        if not live:
+            return live
+        table = _snapshot_proc()
+        protected = _protected_pids(table)
+        added = True
+        while added:
+            added = False
+            for pid, (ppid, _, _, starttime, state) in table.items():
+                if (
+                    ppid in live
+                    and pid not in live
+                    and pid not in protected
+                    and state != "Z"
+                ):
+                    live[pid] = starttime
+                    tracked[pid] = starttime
+                    added = True
+        return live
+
+    def _wait_for_exit(grace: float) -> dict[int, int]:
+        deadline = time.monotonic() + grace
+        while True:
+            live = _alive()
+            if not live or time.monotonic() >= deadline:
+                return live
+            time.sleep(0.05)
+
+    def _signal_all(live: dict[int, int], sig: int) -> None:
+        for pid, expected_start in live.items():
+            info = _read_proc_stat(pid)
+            if not info or info[3] != expected_start or info[4] == "Z":
+                continue
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+    live = _wait_for_exit(sighup_grace)
+    if live:
+        live = _expand_children(live)
+        _signal_all(live, signal.SIGTERM)
+        live = _wait_for_exit(sigterm_grace)
+    if live:
+        live = _expand_children(live)
+        _signal_all(live, signal.SIGKILL)
+        live = _wait_for_exit(sigkill_grace)
+    return max(0, initial_count - len(live))
+
+
+def kill_session_tree(target: str, *, reap: bool = True) -> dict[int, int]:
+    """Kill a tmux session along with any `_desk_v_*` grouped views sharing its window,
+    and reap the pane's full process tree (MCP servers, subshells, reparented helpers)
+    so kernel RAM/swap is actually freed. Pass `reap=False` to batch reaping across sessions."""
+    pane_pids = _session_pane_pids(target)
+    targets = _collect_session_tree(pane_pids)
     pre_views, target_groups = _grouped_views_for(target)
     tmux("kill-session", "-t", "=" + target, check=False)
     post_views, _ = _grouped_views_for(target, extra_groups=target_groups)
     all_views = list(dict.fromkeys(pre_views + post_views))
     kill_grouped_views(target, views=all_views)
+    if reap and targets:
+        _reap_process_tree(targets)
+    return targets
 
 
 def _wsl_gui_env() -> dict[str, str]:
@@ -2626,6 +3176,8 @@ def start(
     except Exception:
         tmux("kill-session", "-t", "=" + name, check=False)
         raise
+    tmux("set-option", "-t", "=" + target, "mouse", "on", check=False)
+    tmux("set-option", "-t", "=" + target, "history-limit", "50000", check=False)
     if os.environ.get("DESK_TMUX_SOCKET") or os.environ.get("DESK_SHARED_TMUX_CONFIG") == "1":
         tmux("source-file", str(REPO / "tmux" / "desk.conf"), check=False)
 
@@ -4465,6 +5017,7 @@ def cmd_ls(args: argparse.Namespace) -> None:
     agents = claude_agents()
     hand_back(sessions)
     follow_clears(registry, sessions, agents)
+    bind_live_conversations(registry, sessions)
     if park_when_read(registry, sessions, agents):
         sessions, rejected = verified_sessions()
     screen_panes = []
@@ -5123,10 +5676,12 @@ def tell_desk(path: str, body: dict) -> bool:
 # --- The handoff file a new harness starts from ------------------------------------------------------------------
 
 
-def handoff_segments(entry: dict, to: str) -> list[dict]:
+def handoff_segments(entry: dict, to: str, full: bool = False) -> list[dict]:
     """The segments the new harness has not seen: those since it last actually ran a conversation
-    for this stream, or all of them."""
+    for this stream, or all of them (always all when `full=True`, as in `desk fork`)."""
     history = entry["history"]
+    if full:
+        return list(history)
     last = max(
         (
             i
@@ -5139,12 +5694,12 @@ def handoff_segments(entry: dict, to: str) -> list[dict]:
 
 
 def backfill_opencode_conversations(
-    entry: dict, to: str, registry: dict
+    entry: dict, to: str, registry: dict, full: bool = False
 ) -> None:
     """Resolve missing OpenCode conversation ids on unseen segments before building a handoff."""
     oc_harnesses = opencode_like_harnesses()
     changed = False
-    for seg in handoff_segments(entry, to):
+    for seg in handoff_segments(entry, to, full=full):
         if seg["agent"] in oc_harnesses and not seg.get("conversation"):
             found = find_opencode_conversation(entry, seg, registry)
             if found:
@@ -5169,17 +5724,17 @@ def backfill_opencode_conversations(
         update_registry(_save)
 
 
-def needs_handoff(entry: dict, to: str, note: str | None) -> bool:
-    """Whether switching to `to` actually has conversation or work to hand off (or a user note)."""
+def needs_handoff(entry: dict, to: str, note: str | None, full: bool = False) -> bool:
+    """Whether switching/forking to `to` actually has conversation or work to hand off (or a user note)."""
     if note and note.strip():
         return True
-    for seg in handoff_segments(entry, to):
+    for seg in handoff_segments(entry, to, full=full):
         found = happened(seg)
         said = [
             line
             for line in found["said"]
             if line[1] == "agent"
-            or (line[1] == "user" and not line[2].startswith(FIRST_PROMPT[:30]))
+            or (line[1] == "user" and not _is_desk_bootstrap_prompt(line[2]))
         ]
         if said or found["files"] or found["commands"]:
             return True
@@ -5221,7 +5776,7 @@ def digest(entry: dict, seen: list[tuple[dict, dict]]) -> str:
     mine = [
         line
         for line in said
-        if line[1] == "user" and not line[2].startswith(FIRST_PROMPT[:30])
+        if line[1] == "user" and not _is_desk_bootstrap_prompt(line[2])
     ]
     replies = [line for line in said if line[1] == "agent"][-5:]
     files = list(dict.fromkeys(f for _seg, found in seen for f in found["files"]))[-40:]
@@ -5289,12 +5844,18 @@ def digest(entry: dict, seen: list[tuple[dict, dict]]) -> str:
 
 
 def write_handoff(
-    entry: dict, to: str, note: str | None, stopped: list[str] | None = None
+    entry: dict,
+    to: str,
+    note: str | None,
+    stopped: list[str] | None = None,
+    *,
+    full: bool = False,
+    dest_stream: str | None = None,
 ) -> Path:
     """The handoff file: user note, the background commands that stopped with the old harness, optional summary
     (when Desk server is reachable), what Desk knows of the stream, the digest, and where the full transcripts
     are. Kept outside the repo."""
-    seen = [(seg, happened(seg)) for seg in handoff_segments(entry, to)]
+    seen = [(seg, happened(seg)) for seg in handoff_segments(entry, to, full=full)]
     body = digest(entry, seen)
     reply = ask_desk(
         "/hooks/handoff", {"stream": entry["id"], "digest": body}, timeout=150
@@ -5309,12 +5870,14 @@ def write_handoff(
         known = reply.get("desk") or "Desk has nothing pending for this stream."
     source = harness_of(entry)
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    target_stream = dest_stream or entry["stream"]
+    prefix = f"{stamp}-fork-{source}-to-{to}" if dest_stream else f"{stamp}-{source}-to-{to}"
     path = (
         home()
         / "handoffs"
         / entry["project"]
-        / entry["stream"]
-        / f"{stamp}-{source}-to-{to}-{uuid.uuid4().hex}.md"
+        / target_stream
+        / f"{prefix}-{uuid.uuid4().hex}.md"
     )
     records = [
         f"- {stretch(seg)}: "
@@ -5325,10 +5888,17 @@ def write_handoff(
         )
         for seg, found in seen
     ]
+    if dest_stream:
+        dest_id = f"{entry['project']}/{dest_stream}"
+        heading = f"# Fork handoff: {entry['id']} → {dest_id}, from {source} to {to}"
+        written_by = "`desk fork`"
+    else:
+        heading = f"# Handoff: {entry['id']}, from {source} to {to}"
+        written_by = "`desk switch`"
     text = [
-        f"# Handoff: {entry['id']}, from {source} to {to}",
+        heading,
         "",
-        f"Written {time.strftime('%-d %b %Y %H:%M')} by `desk switch`.",
+        f"Written {time.strftime('%-d %b %Y %H:%M')} by {written_by}.",
         "",
     ]
     if note:
@@ -5459,6 +6029,12 @@ def cmd_switch(args: argparse.Namespace) -> None:
             time.sleep(2)
     remember_conversation(registry, entry)
     backfill_opencode_conversations(entry, to, registry)
+    ambiguous = entry.pop("_last_ambiguous", None)
+    if not conversation_of(entry) and ambiguous:
+        raise Refused(
+            f"cannot switch {entry['id']} without losing context: could not uniquely identify its {source} conversation ({ambiguous}). "
+            f"Bind it first with: desk bind {entry['id']} SESSION_ID"
+        )
     do_handoff = needs_handoff(entry, to, args.note)
     reading = bool(do_handoff and wait)
     path = write_handoff(entry, to, args.note, stopped) if do_handoff else None
@@ -5502,6 +6078,7 @@ def cmd_switch(args: argparse.Namespace) -> None:
         if conversation_of(old):
             entry["history"][-2]["conversation"] = conversation_of(old)
         entry.pop("_replace", None)
+        entry.pop("_last_ambiguous", None)
         disk[entry["id"]] = entry
         return True
 
@@ -5569,6 +6146,204 @@ def cmd_switch(args: argparse.Namespace) -> None:
         if do_handoff and not found:
             said.append(
                 f"Its {to} conversation id was not found yet; desk looks again on the next restore."
+            )
+        said.append(NO_HOOKS)
+    print("\n".join(said))
+
+
+# Fork bootstrap prompts. No apostrophes (claude wrapper strips them on the way to sg).
+FORK_PAUSE_PROMPT = (
+    "You are working on a fork {stream} of desk stream {origin} (from {source}). "
+    "{origin} is still active{shared_warn}. "
+    "Read the handoff file {path} first, open the transcripts it lists when you need more detail, "
+    "then check git status and the recent commits. Change nothing yet: no edits, no new files, "
+    "no builds or tests, no commits or pushes. Reply briefly with where the work stands and wait for instructions."
+)
+FORK_CARRY_PROMPT = (
+    "You are working on a fork {stream} of desk stream {origin} (from {source}). "
+    "{origin} is still active{shared_warn}. "
+    "Read the handoff file {path} first, open the transcripts it lists when you need more detail, "
+    "then check git status and the recent commits. Carry on with the note in the handoff, and do not redo work that is already finished."
+)
+
+
+def _default_fork_name(registry: dict, entry: dict, to: str) -> str:
+    """Pick `<stream>-<to>` (or `-2`, `-3`, ...) that does not collide with any existing stream."""
+    project = entry["project"]
+    base = f"{entry['stream']}-{to}"
+    taken_tmux = {tmux_name(k) for k in registry}
+    for n in range(1, 100):
+        cand = base if n == 1 else f"{base}-{n}"
+        key = f"{project}/{cand}"
+        if key not in registry and tmux_name(key) not in taken_tmux:
+            return cand
+    return f"{base}-{uuid.uuid4().hex[:4]}"
+
+
+def cmd_fork(args: argparse.Namespace) -> None:
+    """Fork a stream's conversation into a new sibling stream (same or another harness) without stopping or
+    modifying the original stream. By default the forked agent reads the full handoff and pauses unless a
+    `--note` task or `--carry-on` is given."""
+    registry = read_json(registry_file())
+    entry = lookup(registry, args.stream)
+    source, to = harness_of(entry), args.to
+    allowed = switchable_harnesses()
+    if to not in allowed:
+        raise Refused(
+            f"cannot fork to {to!r}; streams fork between {', '.join(allowed)}"
+        )
+    if source not in allowed:
+        raise Refused(
+            f"{entry['id']} runs in {source}; streams fork between {', '.join(allowed)}"
+        )
+    if runner_of(entry) == "aoe":
+        raise Refused(
+            f"{entry['id']} runs under Agent of Empires: forking is for desk's own runner"
+        )
+    raw_model = getattr(args, "model", None)
+    model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+    if model and model.lower() == "default":
+        model = None
+    if model and to not in claude_like_harnesses():
+        raise Refused(f"--model is only supported when forking to a Claude harness (not {to})")
+    fable_fallback = False
+    if raw_model is None and to == "claude" and _fable_exhausted_from_desk():
+        model = "opus"
+        fable_fallback = True
+    sessions = open_sessions()
+    if to in gpu_slot_harnesses():
+        holder = local_slot_holder(registry, sessions)
+        if holder:
+            raise Refused(
+                f"the local GPU slot is exclusive and {holder} is using it: desk park {holder} first"
+            )
+
+    raw_name = (getattr(args, "name", None) or "").strip()
+    new_stream = raw_name or _default_fork_name(registry, entry, to)
+    new_key = stream_id(entry["project"], new_stream)
+    check_name(registry, new_key)
+    if new_key in registry:
+        raise Refused(f"{new_key} already exists: choose a different --name")
+
+    # Resolve source conversation read-only (never interrupts or modifies the running source stream).
+    remember_conversation(registry, entry)
+    backfill_opencode_conversations(entry, to, registry, full=True)
+    ambiguous = entry.pop("_last_ambiguous", None)
+    if not conversation_of(entry) and ambiguous:
+        raise Refused(
+            f"cannot fork {entry['id']} without losing context: could not uniquely identify its {source} conversation ({ambiguous}). "
+            f"Bind it first with: desk bind {entry['id']} SESSION_ID"
+        )
+
+    projects = read_json(config_file())
+    project_root = Path(projects.get(entry["project"], entry["dir"]))
+    folder = Path(entry["dir"])
+    use_worktree = bool(getattr(args, "worktree", False))
+    if use_worktree:
+        wt_path = project_root / ".claude" / "worktrees" / new_stream
+        if not wt_path.exists():
+            start_rev = git(entry["dir"], "rev-parse", "HEAD") or "HEAD"
+            done = subprocess.run(
+                ["git", "-C", str(project_root), "worktree", "add", "-b", "desk/" + new_stream, str(wt_path), start_rev],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if done.returncode:
+                raise Refused(f"could not create worktree: {done.stderr.strip()}")
+        require_worktree(project_root, wt_path)
+        folder = wt_path
+
+    note = getattr(args, "note", None)
+    has_note = bool(note and note.strip())
+    pause = (not has_note) if args.wait is None else bool(args.wait)
+    do_handoff = needs_handoff(entry, to, note, full=True)
+    path = (
+        write_handoff(entry, to, note, full=True, dest_stream=new_stream)
+        if do_handoff
+        else None
+    )
+
+    conversation = (
+        str(uuid.uuid4())
+        if (
+            to in claude_like_harnesses()
+            or to in gemini_like_harnesses()
+            or to in pi_like_harnesses()
+        )
+        else None
+    )
+    seg = segment(to, conversation)
+    if model:
+        seg["model"] = model
+    if path:
+        seg["handoff"] = str(path)
+
+    new_entry = {
+        "id": new_key,
+        "project": entry["project"],
+        "stream": new_stream,
+        "dir": str(folder),
+        "history": [seg],
+        "runner": "tmux",
+        "created": int(time.time()),
+        "parked": False,
+        "worktree": new_stream if use_worktree else None,
+        "forked_from": entry["id"],
+    }
+
+    shared_warn = (
+        " in another checkout; you have your own git worktree"
+        if use_worktree
+        else " in the same folder, so do not overwrite its uncommitted changes without coordinating"
+    )
+    prompt = (
+        (FORK_PAUSE_PROMPT if pause else FORK_CARRY_PROMPT).format(
+            stream=new_key,
+            origin=entry["id"],
+            source=source,
+            shared_warn=shared_warn,
+            path=path,
+        )
+        if path
+        else None
+    )
+
+    start(new_entry, resume=False, prompt=prompt)
+
+    def _apply_fork(disk: dict) -> bool:
+        if new_key in disk:
+            raise Refused(f"{new_key} already exists")
+        disk[new_key] = new_entry
+        return True
+
+    publish_start(new_entry, _apply_fork)
+    found = remember_conversation(registry, new_entry, wait=30 if do_handoff else 0)
+    said = [
+        f"{new_key} forked from {entry['id']} ({to})"
+        + (f" in worktree {folder}" if use_worktree else "")
+        + (
+            f". Handoff: {path}"
+            if path
+            else " (source had no prior conversation yet — started fresh)."
+        )
+    ]
+    if fable_fallback:
+        said.append(
+            "Fable limit is exhausted; starting Claude on opus (pass --model sonnet to use Sonnet)."
+        )
+    elif model:
+        said.append(f"Using model: {model}.")
+    if path and pause:
+        said.append(
+            f"{new_key} will read the handoff and wait for your instructions; {entry['id']} stays untouched."
+        )
+    elif path:
+        said.append(f"{new_key} is carrying on with your note; {entry['id']} stays untouched.")
+    if to in ("codex", "agy"):
+        if do_handoff and not found:
+            said.append(
+                f"Its {to} conversation id was not found yet; desk binds it automatically once active."
             )
         said.append(NO_HOOKS)
     print("\n".join(said))
@@ -6315,11 +7090,152 @@ def cmd_paste(args: argparse.Namespace) -> None:
     print(f"pasted into {entry['id']}")
 
 
+def _park_inactive(args: argparse.Namespace) -> None:
+    """Park all open inactive (`idle` / `agent exited`) streams to reclaim RAM & swap,
+    never touching busy, waiting (`needs you`), or explicitly kept/current streams."""
+    registry = read_json(registry_file())
+    sessions = open_sessions()
+    agents = claude_agents()
+    harnesses = configured_harnesses()
+    project_filter = (getattr(args, "project", None) or "").strip() or None
+    if project_filter:
+        projects = read_json(config_file())
+        if project_filter not in projects and not any(
+            e.get("project") == project_filter for e in registry.values()
+        ):
+            raise Refused(f"no project {project_filter!r}")
+
+    keep_ids: set[str] = set()
+    for raw_keep in getattr(args, "keep", None) or []:
+        w = raw_keep.strip()
+        if not w:
+            continue
+        if w in registry:
+            keep_ids.add(w)
+        else:
+            keep_ids.add(lookup(registry, w)["id"])
+    if not getattr(args, "include_current", False):
+        cur_stream = os.environ.get("DESK_STREAM", "").strip()
+        if cur_stream and cur_stream in registry:
+            keep_ids.add(cur_stream)
+
+    candidates: list[dict] = []
+    kept: list[tuple[str, str]] = []
+    for entry in registry.values():
+        if project_filter and entry.get("project") != project_filter:
+            continue
+        name = session_name(entry, sessions)
+        if name not in sessions:
+            continue
+        sid = entry["id"]
+        state, _ = state_of(entry, sessions, agents, harnesses)
+        if sid in keep_ids:
+            reason = "current" if sid == os.environ.get("DESK_STREAM", "").strip() else "kept"
+            kept.append((sid, reason if state == "idle" else f"{reason}, {state}"))
+            continue
+        if state in ("idle", "agent exited"):
+            candidates.append(entry)
+        else:
+            kept.append((sid, state))
+
+    proc_table = _snapshot_proc()
+    per_entry_trees: dict[str, dict[int, int]] = {}
+    total_rss_kb = 0
+    total_swap_kb = 0
+    for entry in candidates:
+        if runner_of(entry) == "tmux":
+            pane_pids = _session_pane_pids(tmux_name(entry["id"]))
+            tree = _collect_session_tree(pane_pids, proc_table)
+        else:
+            tree = {}
+        per_entry_trees[entry["id"]] = tree
+        rss_kb, swap_kb = _tree_mem_kb(tree)
+        total_rss_kb += rss_kb
+        total_swap_kb += swap_kb
+
+    if getattr(args, "dry_run", False):
+        if not candidates:
+            print(f"No inactive streams to park ({len(kept)} active kept).")
+        else:
+            print(f"Would park {len(candidates)} inactive stream(s):")
+            for entry in candidates:
+                rss_kb, swap_kb = _tree_mem_kb(per_entry_trees[entry["id"]])
+                swap_note = f" + {_format_mem_kb(swap_kb)} swap" if swap_kb > 0 else ""
+                print(f"  park  {entry['id']}  ({_format_mem_kb(rss_kb)} RAM{swap_note})")
+            swap_total = f" (+{_format_mem_kb(total_swap_kb)} swap)" if total_swap_kb > 0 else ""
+            print(f"Estimated reclaimable: {_format_mem_kb(total_rss_kb)} RAM{swap_total}")
+        if kept:
+            print(f"Would keep {len(kept)} active stream(s):")
+            for sid, reason in kept:
+                print(f"  keep  {sid}  ({reason})")
+        return
+
+    if not candidates:
+        kept_note = f" · kept {len(kept)} active" if kept else ""
+        print(f"No inactive streams to park{kept_note}")
+        return
+
+    all_targets: dict[int, int] = {}
+    parked_convs: dict[str, str | None] = {}
+    for entry in candidates:
+        sid = entry["id"]
+        check_name(registry, sid)
+        remember_conversation(registry, entry)
+        parked_convs[sid] = conversation_of(entry)
+        clear_agy_status(entry)
+        if runner_of(entry) == "aoe":
+            aoe("session", "stop", entry["aoe"])
+        else:
+            targets = kill_session_tree(tmux_name(sid), reap=False)
+            all_targets.update(per_entry_trees.get(sid) or {})
+            all_targets.update(targets)
+
+    if all_targets:
+        _reap_process_tree(all_targets)
+
+    for entry in candidates:
+        _quiesce_opencode_on_park(entry, registry)
+
+    now = int(time.time())
+
+    def _mark_all_parked(disk: dict) -> bool:
+        changed = False
+        for sid, conv in parked_convs.items():
+            d_entry = disk.get(sid)
+            if not d_entry:
+                continue
+            d_entry["parked"] = True
+            d_entry["parked_at"] = now
+            current(d_entry).pop("reading", None)
+            if conv and conversation_of(d_entry) is None:
+                current(d_entry)["conversation"] = conv
+            changed = True
+        return changed
+
+    update_registry(_mark_all_parked)
+    mem_parts: list[str] = []
+    if total_rss_kb > 0:
+        swap_part = f" (+{_format_mem_kb(total_swap_kb)} swap)" if total_swap_kb > 0 else ""
+        mem_parts.append(f"freed {_format_mem_kb(total_rss_kb)} RAM{swap_part}")
+    if kept:
+        mem_parts.append(f"kept {len(kept)} active")
+    suffix = f" · {' · '.join(mem_parts)}" if mem_parts else ""
+    print(f"Parked {len(candidates)} inactive stream(s){suffix}")
+
+
 def cmd_park(args: argparse.Namespace) -> None:
+    if getattr(args, "inactive", False):
+        if getattr(args, "stream", None):
+            raise Refused("pass either a stream name or --inactive, not both")
+        _park_inactive(args)
+        return
+    if not getattr(args, "stream", None):
+        raise Refused("pass a stream name, or --inactive to park all idle streams")
     registry = read_json(registry_file())
     entry = lookup(registry, args.stream)
     remember_conversation(registry, entry)
     stop_agent(entry)
+    _quiesce_opencode_on_park(entry, registry)
     entry["parked"] = True
     current(entry).pop("reading", None)
 
@@ -6483,6 +7399,16 @@ def cmd_restore(args: argparse.Namespace) -> None:
     gpu_agents = gpu_slot_harnesses()
     only_interrupted = bool(getattr(args, "interrupted", False))
     send_continue = bool(getattr(args, "send_continue", False))
+    restore_all = bool(getattr(args, "all_streams", False))
+    include_gpu = bool(getattr(args, "include_gpu", False))
+    project_filter = (getattr(args, "project", None) or "").strip() or None
+    if project_filter:
+        projects = read_json(config_file())
+        if project_filter not in projects and not any(
+            e.get("project") == project_filter for e in registry.values()
+        ):
+            raise Refused(f"no project {project_filter!r}")
+    skipped_gpu: list[str] = []
     if only_interrupted:
         rs = load_running_state()
         interrupted_ids = [
@@ -6492,11 +7418,38 @@ def cmd_restore(args: argparse.Namespace) -> None:
             print("no crash-interrupted streams to restore")
             return
         chosen = [registry[sid] for sid in interrupted_ids]
+    elif restore_all:
+        if args.streams:
+            raise Refused("pass either stream names or --all/--parked, not both")
+        chosen = []
+        for entry in registry.values():
+            if project_filter and entry.get("project") != project_filter:
+                continue
+            name = session_name(entry, sessions)
+            if name in sessions and not (
+                runner_of(entry) == "tmux" and agent_exited(sessions[name])
+            ):
+                continue
+            if not include_gpu and harness_of(entry) in gpu_agents:
+                skipped_gpu.append(entry["id"])
+                continue
+            chosen.append(entry)
+        if not chosen:
+            if skipped_gpu:
+                print(
+                    f"All non-GPU streams are already open (skipped {len(skipped_gpu)} GPU-slot: pass --include-gpu)"
+                )
+            else:
+                print("All streams are already open")
+            return
     else:
         chosen = [lookup(registry, wanted) for wanted in args.streams] or [
-            e for e in registry.values() if not e.get("parked")
+            e
+            for e in registry.values()
+            if not e.get("parked")
+            and (not project_filter or e.get("project") == project_filter)
         ]
-    single_explicit = len(args.streams) == 1 and not only_interrupted
+    single_explicit = len(args.streams) == 1 and not only_interrupted and not restore_all
     health_cache: dict[str, bool] = {}
     freshly_restored: list[str] = []
     ready_for_continue: list[str] = []
@@ -6602,6 +7555,13 @@ def cmd_restore(args: argparse.Namespace) -> None:
     if failures:
         raise Refused(f"Restored {len(freshly_restored)} stream(s), skipped {len(failures)}. "
                       "Could not restore " + ", ".join(failures))
+    if restore_all:
+        gpu_note = (
+            f" (skipped {len(skipped_gpu)} GPU-slot: pass --include-gpu)"
+            if skipped_gpu
+            else ""
+        )
+        print(f"Activated {len(freshly_restored)} stream(s){gpu_note}")
 
 
 def clear_agy_status(entry: dict) -> None:
@@ -8736,7 +9696,7 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
 
 DEFAULT_VOICE_MODEL_OPENROUTER = "google/gemini-3.8-flash"
 DEFAULT_VOICE_MODEL_GEMINI = "gemini-2.5-flash"
-DEFAULT_VOICE_VOCAB_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+DEFAULT_VOICE_VOCAB_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 VOICE_VOCAB_TTL_SECS = 7 * 24 * 3600
 VOICE_VOCAB_MAX_TERMS = 50
 
@@ -8925,6 +9885,18 @@ def _collect_project_vocab_snapshot(project: str, project_dir: Path) -> str:
     return "\n\n".join(sections)[:8000]
 
 
+def _voice_reasoning_effort(model: str) -> str | None:
+    """Match voice.rs. Gemini 3.7/3.8 Flash reject both none and minimal."""
+    name = model.lower().removeprefix("google/")
+    if name.startswith("gemini-2.5-flash"):
+        return "none"
+    if name.startswith(("gemini-3-flash", "gemini-3.1-flash", "gemini-3.5-flash", "gemini-3.6-flash")):
+        return "minimal"
+    if name.startswith(("gemini-3", "gemini-4")):
+        return "low"
+    return None
+
+
 def _extract_vocab_terms_llm(
     snapshot: str, api_key: str, model: str, endpoint: str = "https://openrouter.ai/api/v1/chat/completions"
 ) -> list[str]:
@@ -8943,8 +9915,11 @@ def _extract_vocab_terms_llm(
             {"role": "user", "content": snapshot},
         ],
     }
-    if any(tag in model.lower() for tag in ("deepseek-v4", "deepseek-r1", "gemini-2.5", "gemini-3", "gemini-4")):
-        payload["reasoning"] = {"effort": "none"}
+    effort = _voice_reasoning_effort(model)
+    if any(tag in model.lower() for tag in ("deepseek-v4", "deepseek-r1")):
+        effort = "none"
+    if effort:
+        payload["reasoning"] = {"effort": effort}
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
@@ -9143,12 +10118,14 @@ def _transcribe_audio_py(
     api_key: str,
 ) -> tuple[str, int]:
     b64 = base64.b64encode(audio_bytes).decode("ascii")
-    disable_thinking = any(t in model.lower() for t in ("gemini-2.5", "gemini-3", "gemini-4"))
+    effort = _voice_reasoning_effort(model)
     t0 = time.monotonic()
     if provider == "gemini":
         gen_cfg: dict = {"temperature": 0.0}
-        if disable_thinking:
+        if effort == "none":
             gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        elif effort:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": effort.upper()}
         payload = {
             "contents": [
                 {
@@ -9187,8 +10164,8 @@ def _transcribe_audio_py(
                 }
             ],
         }
-        if disable_thinking:
-            payload["reasoning"] = {"effort": "none"}
+        if effort:
+            payload["reasoning"] = {"effort": effort}
         req = urllib.request.Request(
             "https://openrouter.ai/api/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -10081,15 +11058,61 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("text", nargs="+")
     p.set_defaults(run=cmd_paste)
 
-    p = sub.add_parser("park", help="stop a stream's agent and keep its conversation")
-    p.add_argument("stream")
+    p = sub.add_parser(
+        "park",
+        help="stop a stream's agent (or all inactive streams with --inactive) and keep conversations",
+    )
+    p.add_argument("stream", nargs="?", default=None)
+    p.add_argument(
+        "--inactive",
+        action="store_true",
+        help="park all open idle/exited streams to reclaim RAM (keeps busy, waiting, and current stream)",
+    )
+    p.add_argument(
+        "--project",
+        default=None,
+        help="with --inactive, only park idle streams in this project",
+    )
+    p.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        help="with --inactive, keep this stream running (repeatable)",
+    )
+    p.add_argument(
+        "--include-current",
+        action="store_true",
+        help="with --inactive, do not auto-exclude $DESK_STREAM",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="with --inactive, preview which streams would be parked and reclaimable RAM",
+    )
     p.set_defaults(run=cmd_park)
 
     p = sub.add_parser(
         "restore",
-        help="reopen streams that are down (after a reboot), resuming each conversation",
+        help="reopen stopped or parked streams, resuming each conversation",
     )
     p.add_argument("streams", nargs="*")
+    p.add_argument(
+        "--all",
+        "--parked",
+        dest="all_streams",
+        action="store_true",
+        help="activate all parked and stopped streams (skips GPU-slot streams unless --include-gpu)",
+    )
+    p.add_argument(
+        "--project",
+        default=None,
+        help="with --all or no stream args, only restore streams in this project",
+    )
+    p.add_argument(
+        "--include-gpu",
+        action="store_true",
+        help="with --all/--parked, also include local GPU-slot streams",
+    )
     p.add_argument(
         "--interrupted",
         action="store_true",
@@ -10170,6 +11193,44 @@ def parser() -> argparse.ArgumentParser:
         help="carry on with the work after reading (the default for an open stream)",
     )
     p.set_defaults(run=cmd_switch, wait=None)
+
+    p = sub.add_parser(
+        "fork",
+        help="fork a stream's conversation into a new sibling stream (same or another harness)",
+    )
+    p.add_argument("stream")
+    p.add_argument(
+        "--to",
+        required=True,
+        help="target harness (claude, codex, agy, or any configured switchable harness; may match source)",
+    )
+    p.add_argument("--name", help="name for the new forked stream (defaults to <stream>-<to>)")
+    p.add_argument(
+        "--worktree",
+        action="store_true",
+        help="create a separate git worktree for the fork (default: shared folder)",
+    )
+    p.add_argument("--note", help="task or direction for the fork (causes it to carry on instead of pausing)")
+    p.add_argument(
+        "--model",
+        help="Claude model override (e.g. opus, sonnet, or default; auto-selects opus if Fable is exhausted)",
+    )
+    fthen = p.add_mutually_exclusive_group()
+    fthen.add_argument(
+        "--wait",
+        dest="wait",
+        action="store_const",
+        const=True,
+        help="read the handoff, report where things stand, and wait for instructions (default when no --note)",
+    )
+    fthen.add_argument(
+        "--carry-on",
+        dest="wait",
+        action="store_const",
+        const=False,
+        help="carry on immediately after reading the handoff (default when --note is given)",
+    )
+    p.set_defaults(run=cmd_fork, wait=None)
 
     p = sub.add_parser(
         "rename",

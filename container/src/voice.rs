@@ -1219,9 +1219,28 @@ pub fn sanitize_transcript(raw: &str, duration_secs: f32) -> Result<String, Stri
     Ok(collapsed)
 }
 
-fn model_supports_reasoning_disable(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    m.contains("gemini-2.5") || m.contains("gemini-3") || m.contains("gemini-4")
+/// Keep in sync with _voice_reasoning_effort in bin/desk. Gemini 3.7/3.8 Flash
+/// require reasoning and reject both "none" and "minimal".
+fn voice_reasoning_effort(model: &str) -> Option<&'static str> {
+    let name = model.to_ascii_lowercase();
+    let name = name.strip_prefix("google/").unwrap_or(&name);
+    if name.starts_with("gemini-2.5-flash") {
+        Some("none")
+    } else if [
+        "gemini-3-flash",
+        "gemini-3.1-flash",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+    {
+        Some("minimal")
+    } else if name.starts_with("gemini-3") || name.starts_with("gemini-4") {
+        Some("low")
+    } else {
+        None
+    }
 }
 
 /// Save raw clip + diagnostic JSON sidecar in `~/.local/state/desk/voice-samples/` and prune > 5.
@@ -1412,10 +1431,8 @@ fn transcribe_openrouter_endpoint(
             ]
         }]
     });
-    if model_supports_reasoning_disable(model)
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("reasoning".into(), serde_json::json!({ "effort": "none" }));
+    if let Some(effort) = voice_reasoning_effort(model) {
+        body["reasoning"] = serde_json::json!({ "effort": effort });
     }
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -1451,13 +1468,11 @@ fn transcribe_gemini_endpoint(
 ) -> Result<String, String> {
     let b64 = base64_encode(&audio.bytes);
     let mut gen_cfg = serde_json::json!({ "temperature": 0.0 });
-    if model_supports_reasoning_disable(model)
-        && let Some(obj) = gen_cfg.as_object_mut()
-    {
-        obj.insert(
-            "thinkingConfig".into(),
-            serde_json::json!({ "thinkingBudget": 0 }),
-        );
+    if let Some(effort) = voice_reasoning_effort(model) {
+        gen_cfg["thinkingConfig"] = match effort {
+            "none" => serde_json::json!({ "thinkingBudget": 0 }),
+            level => serde_json::json!({ "thinkingLevel": level.to_ascii_uppercase() }),
+        };
     }
     let body = serde_json::json!({
         "contents": [{
@@ -1766,6 +1781,21 @@ mod tests {
     }
 
     #[test]
+    fn voice_effort_respects_each_gemini_preset() {
+        for (model, expected) in [
+            ("google/gemini-3.8-flash", Some("low")),
+            ("google/gemini-3.7-flash", Some("low")),
+            ("google/gemini-3.5-flash-lite", Some("minimal")),
+            ("google/gemini-2.5-flash-lite", Some("none")),
+            ("gemini-3-flash-preview", Some("minimal")),
+            ("gemini-2.5-flash", Some("none")),
+            ("other/audio", None),
+        ] {
+            assert_eq!(voice_reasoning_effort(model), expected, "{model}");
+        }
+    }
+
+    #[test]
     fn transcribes_via_openrouter_and_gemini_endpoints() {
         let audio = RecordedAudio {
             bytes: vec![0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4],
@@ -1784,7 +1814,7 @@ mod tests {
             stream_id: None,
         };
 
-        // 1) OpenRouter response shape + reasoning disabled for Gemini 3.8 Flash
+        // OpenRouter rejects disabled reasoning on the default Gemini 3.8 Flash.
         let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
         let p1 = l1.local_addr().unwrap().port();
         let t1 = std::thread::spawn(move || {
@@ -1802,17 +1832,17 @@ mod tests {
         let out1 = transcribe_openrouter_endpoint(
             &format!("http://127.0.0.1:{p1}"),
             "sk-or-test",
-            "google/gemini-3.8-flash",
+            &VoiceConfig::default().effective_model(),
             "Transcribe",
             &audio,
         )
         .unwrap();
         let req1 = t1.join().unwrap();
         assert_eq!(out1, "fix the bug in voice.rs");
-        assert!(
-            req1.contains(r#""effort":"none""#),
-            "Gemini 3.8 Flash must disable reasoning for low-latency transcription: {req1}"
-        );
+        let body: serde_json::Value =
+            serde_json::from_str(req1.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "google/gemini-3.8-flash");
+        assert_eq!(body["reasoning"]["effort"], "low");
 
         // 2) Direct Gemini response shape + thinkingBudget: 0
         let l2 = TcpListener::bind("127.0.0.1:0").unwrap();

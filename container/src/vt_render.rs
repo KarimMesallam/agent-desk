@@ -1111,4 +1111,25 @@ mod tests {
         assert_eq!(links[1].url, "https://example.com");
         assert_eq!(links[1].spans, vec![(0, 13, 16)]);
     }
+
+    #[test]
+    fn explicit_terminal_link_keeps_its_target_across_wrapped_rows() {
+        let mut term = Term::new(Config::default(), &SimpleDims(14, 4), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut term,
+            b"\x1b]8;;https://example.org/play\x07Watch animation on mobile\x1b]8;;\x07",
+        );
+        let pane = Rect::new(3, 1, 14, 4);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 24, 6));
+        let explicit = render_term(&term, pane, &mut buf, true);
+        let hits = crate::links::detect_and_style_links(&mut buf, &[pane], explicit);
+        for (x, y) in [(3, 1), (16, 1), (3, 2), (13, 2)] {
+            assert!(
+                hits.iter()
+                    .any(|h| h.contains(x, y) && h.url == "https://example.org/play")
+            );
+        }
+        assert!(!hits.iter().any(|h| h.contains(14, 2)));
+    }
 }

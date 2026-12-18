@@ -847,6 +847,36 @@ impl Fleet {
         ids
     }
 
+    pub fn inactive_open_ids(&self, keep: Option<&str>) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .streams
+            .values()
+            .filter(|s| {
+                s.in_desk
+                    && keep != Some(s.id.as_str())
+                    && matches!(s.state.as_str(), "idle" | "agent exited")
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn parked_non_gpu_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .streams
+            .values()
+            .filter(|s| {
+                s.in_desk
+                    && matches!(s.state.as_str(), "parked" | "down")
+                    && !crate::config::harness_is_gpu_slot(&s.agent)
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn rail_rows(&self, filter: &str, collapsed: &HashSet<String>) -> Vec<RailRow> {
         let q = filter.trim().to_lowercase();
         let mut rows = Vec::new();

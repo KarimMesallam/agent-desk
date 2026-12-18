@@ -452,15 +452,25 @@ impl SwitchProposalForm {
 #[derive(Debug, Clone)]
 pub struct SwitchForm {
     pub stream_id: String,
+    pub project: String,
+    pub source_stream: String,
     pub from_agent: String,
     pub targets: Vec<String>,
+    pub switch_targets: Vec<String>,
+    pub all_targets: Vec<String>,
     pub target_idx: usize,
     pub note: String,
     pub now: bool,
     pub wait_only: bool,
-    pub field: usize, // 0=target, 1=note, 2=now, 3=wait_only
+    /// When true, fork into a new sibling stream (`desk fork`) instead of replacing in-place.
+    pub fork: bool,
+    pub fork_name: String,
+    pub fork_name_edited: bool,
+    pub fork_worktree: bool,
+    pub fork_wait_edited: bool,
+    pub field: usize, // Switch: 0=target,1=note,2=now,3=wait_only | Fork: 0=target,1=name,2=note,3=worktree,4=wait_only
     pub error: Option<String>,
-    /// Set on first Enter when target GPU harness is busy; pressing Enter again parks this holder & switches.
+    /// Set on first Enter when target GPU harness is busy; pressing Enter again parks this holder & proceeds.
     pub park_holder_confirm: Option<String>,
     /// The agent is mid-turn or waiting on him (not just running commands in the background): Enter
     /// without Interrupt ticks it and asks once more instead of failing.
@@ -479,27 +489,178 @@ impl SwitchForm {
         {
             return None;
         }
-        let targets: Vec<String> = switchable
+        let switch_targets: Vec<String> = switchable
             .iter()
             .filter(|a| a.as_str() != s.agent.as_str())
             .cloned()
             .collect();
-        if targets.is_empty() {
+        if switch_targets.is_empty() {
             return None;
         }
+        let mut all_targets = switch_targets.clone();
+        all_targets.push(s.agent.clone());
+        let first_target = switch_targets[0].clone();
+        let default_name = format!("{}-{first_target}", s.name);
         Some(Self {
             stream_id: s.id.clone(),
+            project: s.project.clone(),
+            source_stream: s.name.clone(),
             from_agent: s.agent.clone(),
-            targets,
+            targets: switch_targets.clone(),
+            switch_targets,
+            all_targets,
             target_idx: 0,
             note: String::new(),
             now: false,
             wait_only: s.normalized_label() == "Parked",
+            fork: false,
+            fork_name: default_name,
+            fork_name_edited: false,
+            fork_worktree: false,
+            fork_wait_edited: false,
             field: 0,
             error: None,
             park_holder_confirm: None,
             mid_turn: matches!(s.normalized_label(), "Working" | "Needs you") && !s.background,
         })
+    }
+
+    pub fn for_fork(state: &AppState, s: &StreamInfo) -> Option<Self> {
+        Self::for_fork_with_agents(state, s, &config::switchable_agents())
+    }
+
+    pub fn for_fork_with_agents(
+        state: &AppState,
+        s: &StreamInfo,
+        switchable: &[String],
+    ) -> Option<Self> {
+        if !s.in_desk
+            || s.runner.as_deref() == Some("aoe")
+            || !switchable.iter().any(|a| a == &s.agent)
+        {
+            return None;
+        }
+        let switch_targets: Vec<String> = switchable
+            .iter()
+            .filter(|a| a.as_str() != s.agent.as_str())
+            .cloned()
+            .collect();
+        let mut all_targets = switch_targets.clone();
+        all_targets.push(s.agent.clone());
+        let mut form = Self {
+            stream_id: s.id.clone(),
+            project: s.project.clone(),
+            source_stream: s.name.clone(),
+            from_agent: s.agent.clone(),
+            targets: all_targets.clone(),
+            switch_targets,
+            all_targets,
+            target_idx: 0,
+            note: String::new(),
+            now: false,
+            wait_only: true,
+            fork: true,
+            fork_name: String::new(),
+            fork_name_edited: false,
+            fork_worktree: false,
+            fork_wait_edited: false,
+            field: 0,
+            error: None,
+            park_holder_confirm: None,
+            mid_turn: matches!(s.normalized_label(), "Working" | "Needs you") && !s.background,
+        };
+        form.refresh_default_fork_name(state);
+        Some(form)
+    }
+
+    pub fn default_fork_name_for(&self, state: &AppState, target: &str) -> String {
+        let base = format!("{}-{target}", self.source_stream);
+        for n in 1..100 {
+            let cand = if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{n}")
+            };
+            let full = format!("{}/{cand}", self.project);
+            if !state.fleet.streams.contains_key(&full) {
+                return cand;
+            }
+        }
+        base
+    }
+
+    pub fn refresh_default_fork_name(&mut self, state: &AppState) {
+        if !self.fork_name_edited {
+            let target = self.selected_target().to_string();
+            self.fork_name = self.default_fork_name_for(state, &target);
+        }
+    }
+
+    pub fn toggle_fork_mode(&mut self, state: &AppState) {
+        if !self.fork && self.all_targets.is_empty() {
+            return;
+        }
+        if self.fork && self.switch_targets.is_empty() {
+            return;
+        }
+        let cur_target = self.selected_target().to_string();
+        self.fork = !self.fork;
+        self.targets = if self.fork {
+            self.all_targets.clone()
+        } else {
+            self.switch_targets.clone()
+        };
+        self.target_idx = self
+            .targets
+            .iter()
+            .position(|t| t == &cur_target)
+            .unwrap_or(0);
+        self.field = 0;
+        self.error = None;
+        self.park_holder_confirm = None;
+        if self.fork {
+            if !self.fork_wait_edited {
+                self.wait_only = self.note.trim().is_empty();
+            }
+            self.refresh_default_fork_name(state);
+        }
+    }
+
+    pub fn cycle_target(&mut self, state: &AppState, delta: isize) {
+        if self.targets.is_empty() {
+            return;
+        }
+        let len = self.targets.len() as isize;
+        self.target_idx = ((self.target_idx as isize + delta).rem_euclid(len)) as usize;
+        self.error = None;
+        self.park_holder_confirm = None;
+        if self.fork {
+            self.refresh_default_fork_name(state);
+        }
+    }
+
+    pub fn sync_fork_wait_for_note(&mut self) {
+        if self.fork && !self.fork_wait_edited {
+            self.wait_only = self.note.trim().is_empty();
+        }
+    }
+
+    pub fn validate_fork(&self, state: &AppState) -> Result<String, String> {
+        let trimmed = self.fork_name.trim();
+        if trimmed.is_empty() {
+            return Err("Fork stream name cannot be empty.".into());
+        }
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err("Use letters, numbers, '-', '_' or '.' in stream name.".into());
+        }
+        let full = format!("{}/{trimmed}", self.project);
+        if state.fleet.streams.contains_key(&full) {
+            return Err(format!("{full} already exists."));
+        }
+        Ok(trimmed.to_string())
     }
 
     pub fn selected_target(&self) -> &str {
@@ -518,7 +679,7 @@ impl SwitchForm {
             .fleet
             .gpu_holder()
             .or(state.fleet.usage.gpu_holder.as_deref())
-            .filter(|&h| h != self.stream_id)
+            .filter(|&h| self.fork || h != self.stream_id)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1441,10 +1602,13 @@ pub enum PaletteAction {
     CloseStream,
     RestoreStream,
     RestoreAllStopped,
+    ParkInactive,
+    ActivateAllParked,
     ResumeInterrupted,
     ClearInterrupted,
     ReloadStream,
     SwitchHarness,
+    ForkStream,
     BroadcastDirective,
     ShowDirectiveQueue,
     ShowUsage,
@@ -1503,6 +1667,19 @@ impl PaletteState {
         } else {
             "Restore all stopped streams".to_string()
         };
+        let focused_id = state.active_stream_id();
+        let inactive_n = state.fleet.inactive_open_ids(focused_id).len();
+        let park_inactive_label = if inactive_n > 0 {
+            format!("Park all inactive streams ({inactive_n})")
+        } else {
+            "Park all inactive streams".to_string()
+        };
+        let parked_n = state.fleet.parked_non_gpu_ids().len();
+        let activate_all_label = if parked_n > 0 {
+            format!("Activate all parked streams ({parked_n})")
+        } else {
+            "Activate all parked streams".to_string()
+        };
         let mut cmds: Vec<(String, &'static str, PaletteAction)> = Vec::new();
         let interrupted_n = state.fleet.interrupted_streams.len();
         if interrupted_n > 0 {
@@ -1529,7 +1706,10 @@ impl PaletteState {
             ("Restore parked/stopped stream".into(), "r · resume saved conversation in background", PaletteAction::RestoreStream),
             ("Reload current harness".into(), "F5 / Ctrl+Space r · restart agent in-place on saved conversation", PaletteAction::ReloadStream),
             (restore_all_label, "A (in Rail/Wall) · reopen all unparked stopped streams after reboot", PaletteAction::RestoreAllStopped),
+            (park_inactive_label, "free RAM · parks idle streams, keeps busy, waiting & current stream", PaletteAction::ParkInactive),
+            (activate_all_label, "reopen all parked & stopped non-GPU streams", PaletteAction::ActivateAllParked),
             ("Switch harness".into(), "Alt+s · hand off claude ↔ codex ↔ agy", PaletteAction::SwitchHarness),
+            ("Fork stream".into(), "Alt+f · branch convo into new stream (any harness)", PaletteAction::ForkStream),
             ("Broadcast directive".into(), "Alt+g / Ctrl+Space b · send to stream, project, or all", PaletteAction::BroadcastDirective),
             (
                 if state.fleet.queued_directives.is_empty() {

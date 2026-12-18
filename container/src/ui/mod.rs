@@ -79,7 +79,7 @@ pub fn draw(
         None
     };
 
-    let stage_out = if !areas.stage_slots.is_empty() {
+    let mut stage_out = if !areas.stage_slots.is_empty() {
         stage::render(
             frame,
             &areas.stage_slots,
@@ -165,6 +165,14 @@ pub fn draw(
     {
         let overlay = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
         bottom_bar::render(frame, overlay, state, skim_rect.is_some());
+        // In compact layouts the notification covers the last terminal row.
+        // Neither a shortened URL in the message nor a hidden PTY link is clickable.
+        for (rect, _) in link_panes.iter_mut().chain(&mut stage_out.codex_link_panes) {
+            rect.height = rect.height.min(overlay.y.saturating_sub(rect.y));
+        }
+        for link in &mut osc8_links {
+            link.spans.retain(|(row, _, _)| *row < overlay.y);
+        }
     }
 
     // Apply translucent frosted grey veil over skimmed preview pane before modals so modals stay crisp.

@@ -1312,13 +1312,22 @@ fn render_move_tab(frame: &mut Frame, area: Rect, f: &MoveTabForm) {
 }
 
 fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm) {
-    let rect = centered(area, 80, 15);
+    let rect = centered(area, 82, if f.fork { 16 } else { 15 });
     frame.render_widget(Clear, rect);
-    let block = modal_block("Switch Harness (direct if empty, else writes handoff)");
+    let title = if f.fork {
+        "Fork Stream (keeps original running, copies full context)"
+    } else {
+        "Switch Harness (direct if empty, else writes handoff)"
+    };
+    let block = modal_block(title);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let target_hint = agent_status_hint(state, f.selected_target(), Some(&f.stream_id));
+    let target_hint = agent_status_hint(
+        state,
+        f.selected_target(),
+        if f.fork { None } else { Some(&f.stream_id) },
+    );
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
@@ -1332,44 +1341,95 @@ fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        field_line(
-            "Target",
-            config::harness_display_label(f.selected_target()),
-            f.field == 0,
-            &target_hint,
-        ),
-        field_line(
-            "Note",
-            f.note.clone(),
-            f.field == 1,
-            "(optional note in handoff)",
-        ),
-        field_line(
-            "Interrupt",
-            if f.now {
-                "[x] interrupt if mid-turn (--now)"
-            } else {
-                "[ ] wait for idle"
-            }
-            .into(),
-            f.field == 2,
-            "Space",
-        ),
-        field_line(
-            "Mode",
-            if f.wait_only {
-                "[x] read handoff only then park (--wait)"
-            } else {
-                "[ ] carry on with work (--carry-on)"
-            }
-            .into(),
-            f.field == 3,
-            "Space",
-        ),
     ];
+    if f.fork {
+        lines.extend([
+            field_line(
+                "Target",
+                config::harness_display_label(f.selected_target()),
+                f.field == 0,
+                &target_hint,
+            ),
+            field_line(
+                "Name",
+                f.fork_name.clone(),
+                f.field == 1,
+                &format!("→ {}/{}", f.project, f.fork_name.trim()),
+            ),
+            field_line(
+                "Note",
+                f.note.clone(),
+                f.field == 2,
+                "(optional task; switches to carry on)",
+            ),
+            field_line(
+                "Worktree",
+                if f.fork_worktree {
+                    "[x] new git worktree (--worktree)"
+                } else {
+                    "[ ] shared folder (sees uncommitted edits)"
+                }
+                .into(),
+                f.field == 3,
+                "Space",
+            ),
+            field_line(
+                "After fork",
+                if f.wait_only {
+                    "[x] read handoff & pause for instructions (--wait)"
+                } else {
+                    "[ ] carry on immediately (--carry-on)"
+                }
+                .into(),
+                f.field == 4,
+                "Space",
+            ),
+        ]);
+    } else {
+        lines.extend([
+            field_line(
+                "Target",
+                config::harness_display_label(f.selected_target()),
+                f.field == 0,
+                &target_hint,
+            ),
+            field_line(
+                "Note",
+                f.note.clone(),
+                f.field == 1,
+                "(optional note in handoff)",
+            ),
+            field_line(
+                "Interrupt",
+                if f.now {
+                    "[x] interrupt if mid-turn (--now)"
+                } else {
+                    "[ ] wait for idle"
+                }
+                .into(),
+                f.field == 2,
+                "Space",
+            ),
+            field_line(
+                "Mode",
+                if f.wait_only {
+                    "[x] read handoff only then park (--wait)"
+                } else {
+                    "[ ] carry on with work (--carry-on)"
+                }
+                .into(),
+                f.field == 3,
+                "Space",
+            ),
+        ]);
+    }
     if let Some(holder) = &f.park_holder_confirm {
         lines.push(Line::from(""));
-        lines.push(park_confirm_line(state, holder, "switch"));
+        lines.push(park_confirm_line(
+            state,
+            holder,
+            if f.fork { "fork" } else { "switch" },
+        ));
     } else if let Some(err) = &f.error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1381,7 +1441,11 @@ fn render_switch(frame: &mut Frame, area: Rect, state: &AppState, f: &SwitchForm
     } else {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            " Enter: switch harness · Esc: cancel",
+            if f.fork {
+                " Enter: fork stream · Ctrl+f: switch instead · Esc: cancel"
+            } else {
+                " Enter: switch harness · Ctrl+f: fork instead · Esc: cancel"
+            },
             Style::default().fg(theme::MUTED),
         )));
     }
@@ -3376,6 +3440,10 @@ fn render_help(frame: &mut Frame, area: Rect) {
         (
             "Alt+s",
             "Switch harness (claude ↔ codex ↔ agy ↔ opencode ↔ gemini ↔ pi ↔ local)",
+        ),
+        (
+            "Alt+f",
+            "Fork stream into a new sibling stream (same or another harness)",
         ),
         (
             "Alt+g / Ctrl+Space b",
