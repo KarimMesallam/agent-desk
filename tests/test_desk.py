@@ -6638,7 +6638,7 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             mock.patch.object(desk, "claude_agents", return_value={}),
             mock.patch.object(desk, "configured_harnesses", return_value=harnesses),
             mock.patch.object(desk, "state_of", side_effect=lambda e, *_a, **_k: fake_states[e["id"]]),
-            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e: desk.conversation_of(e)),
+            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e, **_k: desk.conversation_of(e)),
             mock.patch.object(desk, "_session_pane_pids", return_value=[]),
             mock.patch.object(desk, "kill_session_tree", side_effect=lambda t, **_k: killed.append(t) or {}),
         ):
@@ -6675,7 +6675,7 @@ class SwitchAndReloadModelTests(unittest.TestCase):
         with (
             mock.patch.object(desk, "open_sessions", return_value=live_after_park),
             mock.patch.object(desk, "configured_harnesses", return_value=harnesses),
-            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e: desk.conversation_of(e)),
+            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e, **_k: desk.conversation_of(e)),
             mock.patch.object(desk, "has_conversation", return_value=True),
             mock.patch.object(desk, "start", side_effect=lambda e, **_k: started.append(e["id"])),
         ):
@@ -6775,7 +6775,7 @@ class SwitchAndReloadModelTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"DESK_OPENCODE_DB": str(oc_db)}, clear=False),
             mock.patch.object(desk, "configured_harnesses", return_value=harnesses),
             mock.patch.object(desk, "stop_agent"),
-            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e: desk.conversation_of(e)),
+            mock.patch.object(desk, "remember_conversation", side_effect=lambda _r, e, **_k: desk.conversation_of(e)),
         ):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

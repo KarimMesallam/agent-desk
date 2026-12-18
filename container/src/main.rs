@@ -2149,6 +2149,7 @@ fn request_restore_all_stopped(state: &mut AppState, workers: &Workers) {
 fn request_park_inactive(state: &mut AppState, workers: &Workers) {
     let focused = state.active_stream_id().map(str::to_string);
     let mut protected: std::collections::HashSet<String> = state.typed_draft_streams.clone();
+    protected.extend(state.draft_streams.iter().cloned());
     protected.extend(state.slots.iter().cloned());
     let candidates = state
         .fleet
@@ -2160,7 +2161,10 @@ fn request_park_inactive(state: &mut AppState, workers: &Workers) {
     if let Some(id) = focused {
         protected.insert(id);
     }
-    let mut keep: Vec<String> = protected.into_iter().collect();
+    let mut keep: Vec<String> = protected
+        .into_iter()
+        .filter(|id| state.fleet.streams.get(id).is_some_and(|s| s.in_desk))
+        .collect();
     keep.sort();
     let count = candidates.len();
     if workers
@@ -12675,12 +12679,32 @@ mod tests {
             "acme/draft".into(),
             make_stream("acme/draft", "draft", "idle"),
         );
+        st.fleet.streams.insert(
+            "acme/detected".into(),
+            make_stream("acme/detected", "detected", "idle"),
+        );
+        st.fleet.streams.insert(
+            "outside-tab-1".into(),
+            StreamInfo {
+                id: "outside-tab-1".into(),
+                project: "acme".into(),
+                name: "outside-tab-1".into(),
+                agent: "claude".into(),
+                state: "idle".into(),
+                in_desk: false,
+                ..Default::default()
+            },
+        );
         st.typed_draft_streams.insert("acme/draft".into());
+        st.draft_streams.insert("acme/detected".into());
         st.open_stream("acme/focused");
+        st.slots.push("outside-tab-1".into());
 
+        let mut keep_set = st.typed_draft_streams.clone();
+        keep_set.extend(st.draft_streams.iter().cloned());
+        keep_set.extend(st.slots.iter().cloned());
         assert_eq!(
-            st.fleet
-                .inactive_open_ids(st.active_stream_id(), &st.typed_draft_streams),
+            st.fleet.inactive_open_ids(st.active_stream_id(), &keep_set),
             vec!["acme/idle".to_string()]
         );
         assert_eq!(
@@ -12699,7 +12723,11 @@ mod tests {
         match a_rx.try_recv().expect("ParkInactive should dispatch") {
             ActionCmd::ParkInactive { keep } => assert_eq!(
                 keep,
-                vec!["acme/draft".to_string(), "acme/focused".to_string()]
+                vec![
+                    "acme/detected".to_string(),
+                    "acme/draft".to_string(),
+                    "acme/focused".to_string(),
+                ]
             ),
             other => panic!("expected ActionCmd::ParkInactive, got {other:?}"),
         }

@@ -1698,6 +1698,7 @@ impl PaletteState {
         };
         let focused_id = state.active_stream_id();
         let mut keep_visible: std::collections::HashSet<String> = state.typed_draft_streams.clone();
+        keep_visible.extend(state.draft_streams.iter().cloned());
         keep_visible.extend(state.slots.iter().cloned());
         let inactive_n = state
             .fleet

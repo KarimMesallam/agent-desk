@@ -738,38 +738,34 @@ _OPENCODE_GOAL_INACTIVE_STATUSES = frozenset(
 
 
 def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
-    """Quiesce OpenCode V2 SQLite state for a parked stream so `opencode-serve`
-    never auto-resumes it on reboot or restarts a paused/active `/goal` headlessly."""
+    """Quiesce OpenCode V2 SQLite state for recorded OpenCode-like conversations owned by
+    this Desk stream so `opencode-serve` never auto-resumes it on reboot or restarts `/goal`
+    headlessly. Only explicitly recorded `history[].conversation` IDs are ever touched."""
     oc_harnesses = opencode_like_harnesses()
-    if harness_of(entry) not in oc_harnesses and not any(
-        seg.get("agent") in oc_harnesses for seg in entry.get("history", [])
-    ):
-        return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
-    db = opencode_db()
-    if not db.is_file():
-        return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
-
     target_ids: list[str] = []
     for seg in entry.get("history", []):
         if seg.get("agent") in oc_harnesses and seg.get("conversation"):
             cid = str(seg["conversation"])
             if cid not in target_ids:
                 target_ids.append(cid)
+    if not target_ids:
+        return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
+    db = opencode_db()
+    if not db.is_file():
+        return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
 
-    # Check if any OTHER non-parked stream shares this folder (including unbound peers).
-    entry_folder = os.path.realpath(entry["dir"]) if entry.get("dir") else None
-    has_other_live_in_folder = False
+    # Never touch a conversation still explicitly claimed by another non-parked stream.
     other_active_convs: set[str] = set()
     for oid, other in registry.items():
         if oid == entry.get("id") or other.get("parked"):
             continue
-        if entry_folder and other.get("dir") and os.path.realpath(other["dir"]) == entry_folder:
-            has_other_live_in_folder = True
         for seg in other.get("history", []):
             if seg.get("conversation"):
                 other_active_convs.add(str(seg["conversation"]))
+    target_ids = [cid for cid in target_ids if cid not in other_active_convs]
+    if not target_ids:
+        return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
 
-    seg_started_ms = int((current(entry).get("started") or 0) * 1000) if entry.get("history") else 0
     now_ms = int(time.time() * 1000)
     sessions_quiesced = 0
     goals_paused = 0
@@ -783,34 +779,6 @@ def _quiesce_opencode_on_park(entry: dict, registry: dict) -> dict[str, int]:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-            # Fallback by directory ONLY when no other live stream shares this folder, the
-            # session was created at or after this stream segment started, and the match is unique.
-            if (
-                not target_ids
-                and not has_other_live_in_folder
-                and "session_v2" in tables
-                and entry_folder
-                and seg_started_ms > 0
-            ):
-                rows = conn.execute(
-                    "SELECT id, directory, time_created FROM session_v2 "
-                    "WHERE (parent_id IS NULL OR parent_id = '') "
-                    "AND ((time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)) "
-                    "     OR time_suspended IS NOT NULL OR resume_attempts > 0)"
-                ).fetchall()
-                matched: list[str] = []
-                for sid, directory, time_created in rows:
-                    if not sid or not directory or str(sid) in other_active_convs:
-                        continue
-                    if (time_created or 0) < seg_started_ms - 5000:
-                        continue
-                    if os.path.realpath(directory) == entry_folder and str(sid) not in matched:
-                        matched.append(str(sid))
-                if len(matched) == 1:
-                    target_ids.append(matched[0])
-
-            if not target_ids:
-                return {"sessions": 0, "goals_paused": 0, "inbox_cleared": 0}
 
             if "session_v2" in tables:
                 cols = {
@@ -6176,6 +6144,8 @@ def cmd_switch(args: argparse.Namespace) -> None:
     )
     publish_start(entry, _apply_switch)
     clear_agy_status(previous)
+    if source in opencode_like_harnesses():
+        _quiesce_opencode_on_park(previous, registry)
     found = remember_conversation(registry, entry, wait=30 if do_handoff else 0)
     said = [
         f"{entry['id']} now runs in {to}"
@@ -7275,12 +7245,24 @@ def _park_inactive(args: argparse.Namespace) -> None:
         return
 
     # Validate all names and capture conversation IDs BEFORE killing the first session.
+    # Skip any candidate whose conversation is ambiguous so bulk park never drops context.
     pre_convs: dict[str, str | None] = {}
+    safe_candidates: list[dict] = []
     for entry in candidates:
         sid = entry["id"]
         check_name(registry, sid)
-        remember_conversation(registry, entry)
+        remember_conversation(registry, entry, quiet=True)
+        ambiguous = entry.pop("_last_ambiguous", None)
+        if not conversation_of(entry) and ambiguous:
+            kept.append((sid, f"ambiguous conversation ({ambiguous})"))
+            continue
         pre_convs[sid] = conversation_of(entry)
+        safe_candidates.append(entry)
+    candidates = safe_candidates
+    if not candidates:
+        kept_note = f" · kept {len(kept)} active" if kept else ""
+        print(f"No inactive streams to park{kept_note}")
+        return
 
     all_targets: dict[int, int] = {}
     parked_entries: list[dict] = []
@@ -7548,6 +7530,10 @@ def cmd_restore(args: argparse.Namespace) -> None:
     restore_all = bool(getattr(args, "all_streams", False))
     include_gpu = bool(getattr(args, "include_gpu", False))
     project_filter = (getattr(args, "project", None) or "").strip() or None
+    if only_interrupted and restore_all:
+        raise Refused("pass either --interrupted or --all/--parked, not both")
+    if project_filter and (only_interrupted or args.streams):
+        raise Refused("--project cannot be combined with explicit stream names or --interrupted")
     if project_filter:
         projects = read_json(config_file())
         if project_filter not in projects and not any(
@@ -7762,6 +7748,7 @@ def cmd_rm(args: argparse.Namespace) -> None:
                 f"{entry['id']} is open: desk park {entry['id']} first, or desk rm {entry['id']} --park"
             )
         stop_agent(entry)
+        _quiesce_opencode_on_park(entry, registry)
     update_registry(lambda disk: disk.pop(entry["id"], None) is not None)
     try:
         clear_shell_requests(entry["id"])
