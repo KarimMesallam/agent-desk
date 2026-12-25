@@ -98,7 +98,13 @@ An agent can ask you to run an interactive command with `desk shell` or the `ope
 
 ## Install
 
-### Prebuilt release (Linux / macOS / WSL2 — no Rust toolchain needed)
+### Homebrew (macOS / Linux)
+
+```bash
+brew install KarimMesallam/tap/agent-desk
+```
+
+### Prebuilt release (Linux / macOS / WSL2, no Rust toolchain needed)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KarimMesallam/agent-desk/main/scripts/install.sh | bash

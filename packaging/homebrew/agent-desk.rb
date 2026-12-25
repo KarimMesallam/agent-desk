@@ -1,26 +1,26 @@
 class AgentDesk < Formula
   desc "Vendor-neutral Rust TUI cockpit and CLI for cloud and local tmux coding agents"
   homepage "https://agent-desk.sh"
-  version "0.1.1"
+  version "0.2.1"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/KarimMesallam/agent-desk/releases/download/v#{version}/agent-desk-aarch64-apple-darwin.tar.gz"
-      sha256 "97828b83d4d2c904e091393e7b77c0d6697364706b3518924fed220f320c5486"
+      sha256 "67490ee8a5b014efe6e1993bc6d412dcfb238ae884b442e7c8d5c66f898f2d4d"
     else
       url "https://github.com/KarimMesallam/agent-desk/releases/download/v#{version}/agent-desk-x86_64-apple-darwin.tar.gz"
-      sha256 "b72c524e123a216e9a3a9d2bef622ccb49d6a2a5297273ccb5a12ec352406249"
+      sha256 "b56909824238e0ff1700ced445578960991bd72e555181b8c898ac153650f3d1"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/KarimMesallam/agent-desk/releases/download/v#{version}/agent-desk-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "a3b46dc333577afd62e8828f67f8c1953a424e92f7a81a00cc258d480d2450ff"
+      sha256 "a99d44cde29e08633483175d52f4a3b5616c296784681d58f8c0500c392d0eec"
     else
       url "https://github.com/KarimMesallam/agent-desk/releases/download/v#{version}/agent-desk-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "23e4e6a747550275cdcae336d0c1f553fac92f7a02da89afb05c500dee947f3e"
+      sha256 "8434a75cdb8fd5f5df98388fad4c5318e646d89dcddae6d794cd6ac60c56a5b4"
     end
   end
 
