@@ -14,12 +14,13 @@ use crossbeam_channel::Sender;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 static VIEW_SEQ: AtomicU64 = AtomicU64::new(1);
+static PTY_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub enum PtyNotice {
     Redraw(String),
     Clipboard(String),
-    Exited(String),
+    Exited(String, u64),
     ShellWatchReady,
 }
 
@@ -100,17 +101,21 @@ impl EventListener for PtyEventProxy {
 const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub struct LivePty {
+    id: u64,
     pub term: Arc<Mutex<Term<PtyEventProxy>>>,
     parser: Arc<Mutex<Processor>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     alive: Arc<AtomicBool>,
+    suppress_exit_notice: Arc<AtomicBool>,
     size: Mutex<(u16, u16)>,
     created_at: Instant,
     last_used: Mutex<Instant>,
     sync_deadline: Arc<Mutex<Option<Instant>>>,
     shell_tracker: Option<Arc<Mutex<crate::shell_watch::ShellStreamTracker>>>,
+    expects_osc133_prompt: bool,
+    is_powershell: bool,
 }
 
 #[cfg(test)]
@@ -211,7 +216,7 @@ impl LivePty {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
-        Self::spawn(key, cmd, cols, rows, notify, false)
+        Self::spawn(key, cmd, cols, rows, notify, false, false, false)
     }
 
     /// Resolve `powershell.exe` on `PATH` or via standard WSL2 Windows mount paths (needed in SSH
@@ -307,9 +312,21 @@ impl LivePty {
         cmd.env("DISABLE_AUTO_UPDATE", "true");
         cmd.env("DESK_UI", "1");
 
-        Self::spawn(key, cmd, cols, rows, notify, integrated)
+        let is_powershell = shell_kind == Some("powershell");
+        let expects_osc133_prompt = is_powershell || (!cfg!(test) && integrated);
+        Self::spawn(
+            key,
+            cmd,
+            cols,
+            rows,
+            notify,
+            integrated,
+            expects_osc133_prompt,
+            is_powershell,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         key: String,
         cmd: CommandBuilder,
@@ -317,6 +334,8 @@ impl LivePty {
         rows: u16,
         notify: Sender<PtyNotice>,
         track_shell_output: bool,
+        expects_osc133_prompt: bool,
+        is_powershell: bool,
     ) -> Result<Self, String> {
         let cols = cols.max(20);
         let rows = rows.max(5);
@@ -365,7 +384,9 @@ impl LivePty {
             proxy,
         )));
 
+        let pty_id = PTY_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let alive = Arc::new(AtomicBool::new(true));
+        let suppress_exit_notice = Arc::new(AtomicBool::new(false));
         let parser: Arc<Mutex<Processor>> = Arc::new(Mutex::new(Processor::new()));
         let sync_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let shell_tracker = if track_shell_output {
@@ -378,6 +399,7 @@ impl LivePty {
         let term_reader = Arc::clone(&term);
         let parser_reader = Arc::clone(&parser);
         let alive_reader = Arc::clone(&alive);
+        let suppress_exit_reader = Arc::clone(&suppress_exit_notice);
         let sync_deadline_reader = Arc::clone(&sync_deadline);
         let shell_tracker_reader = shell_tracker.clone();
         let key_reader = key.clone();
@@ -439,23 +461,128 @@ impl LivePty {
                     *dl = None;
                 }
                 alive_reader.store(false, Ordering::SeqCst);
-                let _ = notify.try_send(PtyNotice::Exited(key_reader));
+                if !suppress_exit_reader.load(Ordering::SeqCst) {
+                    let _ = notify.try_send(PtyNotice::Exited(key_reader, pty_id));
+                }
             })
             .map_err(|e| format!("spawn pty reader thread: {e}"))?;
 
         Ok(Self {
+            id: pty_id,
             term,
             parser,
             master: Mutex::new(pair.master),
             writer,
             child: Mutex::new(child),
             alive,
+            suppress_exit_notice,
             size: Mutex::new((cols, rows)),
             created_at: Instant::now(),
             last_used: Mutex::new(Instant::now()),
             sync_deadline,
             shell_tracker,
+            expects_osc133_prompt,
+            is_powershell,
         })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn is_powershell(&self) -> bool {
+        self.is_powershell
+    }
+
+    pub fn suppress_exit_notice(&self) {
+        self.suppress_exit_notice.store(true, Ordering::SeqCst);
+    }
+
+    pub fn age(&self) -> Duration {
+        self.created_at.elapsed()
+    }
+
+    pub fn supports_auto_run(&self) -> bool {
+        self.shell_tracker.is_some()
+    }
+
+    pub fn has_dirty_prompt(&self) -> bool {
+        self.shell_tracker
+            .as_ref()
+            .and_then(|t| t.lock().ok())
+            .is_some_and(|tr| tr.has_dirty_prompt())
+    }
+
+    pub fn mark_user_input(&self) {
+        if let Some(ref tracker) = self.shell_tracker
+            && let Ok(mut tr) = tracker.lock()
+        {
+            tr.mark_user_input();
+        }
+    }
+
+    pub fn clear_user_dirty(&self) {
+        if let Some(ref tracker) = self.shell_tracker
+            && let Ok(mut tr) = tracker.lock()
+        {
+            tr.clear_user_dirty();
+        }
+    }
+
+    pub fn is_prompt_ready(&self) -> bool {
+        if !self.is_alive() || self.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let Some(ref tracker) = self.shell_tracker else {
+            return false;
+        };
+        let Ok(tr) = tracker.lock() else {
+            return false;
+        };
+        if tr.is_in_command() {
+            return false;
+        }
+        if tr.is_prompt_ready() {
+            return true;
+        }
+        if self.expects_osc133_prompt {
+            return false;
+        }
+        if let Ok(t) = self.term.lock()
+            && !crate::vt_render::extract_visible_plain_text(&t)
+                .trim()
+                .is_empty()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Execute a non-sensitive `--run` command atomically with watch arming so echo bytes never
+    /// disarm or false-match `--expect` / `--on-done`.
+    pub fn run_command_with_watch(
+        &self,
+        cmd: &str,
+        spec: Option<crate::shell_watch::ShellWatchSpec>,
+    ) {
+        if let Some(ref tracker) = self.shell_tracker
+            && let Ok(mut tr) = tracker.lock()
+        {
+            tr.clear_user_dirty();
+            if let Some(spec) = spec {
+                tr.arm_watch(spec);
+            } else {
+                tr.disarm_watch();
+            }
+            tr.notify_enter_auto_run(cmd);
+        }
+        self.touch();
+        self.scroll_bottom();
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(cmd.as_bytes());
+            let _ = w.write_all(b"\r");
+            let _ = w.flush();
+        }
     }
 
     pub fn arm_watch(&self, spec: crate::shell_watch::ShellWatchSpec) {
@@ -619,7 +746,7 @@ impl Drop for LivePty {
 /// streams is <1 ms while unused streams detach cleanly and never block phone `desk fit`).
 pub struct PtyPool {
     views: HashMap<String, Arc<LivePty>>,
-    shells: HashMap<String, (Option<String>, Arc<LivePty>)>,
+    shells: HashMap<String, (Option<String>, String, Arc<LivePty>)>,
     /// Cooldown for sessions whose grouped tmux view exited immediately (<500ms, e.g. target was
     /// just parked externally), preventing a 60Hz `tmux` respawn storm until the next sync tick.
     attach_backoff: HashMap<String, Instant>,
@@ -726,15 +853,35 @@ impl PtyPool {
     pub fn get_existing_shell(&self, stream_id: &str) -> Option<Arc<LivePty>> {
         self.shells
             .get(stream_id)
-            .filter(|(_, v)| v.is_alive())
-            .map(|(_, v)| Arc::clone(v))
+            .filter(|(_, _, v)| v.is_alive())
+            .map(|(_, _, v)| Arc::clone(v))
+    }
+
+    pub fn is_current_shell_exit(&self, stream_id: &str, exited_id: u64) -> bool {
+        self.shells
+            .get(stream_id)
+            .is_some_and(|(_, _, pty)| pty.id() == exited_id)
+    }
+
+    pub fn shell_matches(
+        &self,
+        stream_id: &str,
+        wanted_kind: Option<&str>,
+        wanted_cwd: &str,
+    ) -> bool {
+        let Some((cur_kind, cur_cwd, v)) = self.shells.get(stream_id) else {
+            return false;
+        };
+        v.is_alive()
+            && cur_kind.as_deref() == wanted_kind
+            && (wanted_cwd.is_empty() || cur_cwd == wanted_cwd)
     }
 
     pub fn shell_entries(&self) -> Vec<(String, Arc<LivePty>)> {
         self.shells
             .iter()
-            .filter(|(_, (_, v))| v.is_alive())
-            .map(|(k, (_, v))| (k.clone(), Arc::clone(v)))
+            .filter(|(_, (_, _, v))| v.is_alive())
+            .map(|(k, (_, _, v))| (k.clone(), Arc::clone(v)))
             .collect()
     }
 
@@ -770,7 +917,7 @@ impl PtyPool {
     pub fn next_sync_deadline(&self) -> Option<Instant> {
         self.views
             .values()
-            .chain(self.shells.values().map(|(_, p)| p))
+            .chain(self.shells.values().map(|(_, _, p)| p))
             .filter_map(|p| p.sync_deadline.lock().ok().and_then(|d| *d))
             .min()
     }
@@ -784,7 +931,7 @@ impl PtyPool {
                 expired.push(key.clone());
             }
         }
-        for (stream_id, (_, pty)) in &self.shells {
+        for (stream_id, (_, _, pty)) in &self.shells {
             if pty.flush_expired_sync(now) {
                 expired.push(format!("shell:{stream_id}"));
             }
@@ -801,13 +948,15 @@ impl PtyPool {
         rows: u16,
     ) -> Result<Arc<LivePty>, String> {
         let wanted = shell_kind.map(str::to_string);
-        if let Some((cur_kind, existing)) = self.shells.get(stream_id) {
-            if existing.is_alive() && *cur_kind == wanted {
+        if let Some((cur_kind, cur_cwd, existing)) = self.shells.get(stream_id) {
+            if existing.is_alive() && *cur_kind == wanted && (cwd.is_empty() || cur_cwd == cwd) {
                 existing.touch();
                 existing.resize(cols, rows);
                 return Ok(Arc::clone(existing));
             }
-            self.shells.remove(stream_id);
+            if let Some((_, _, old)) = self.shells.remove(stream_id) {
+                old.suppress_exit_notice();
+            }
         }
         let live = Arc::new(LivePty::spawn_shell(
             format!("shell:{stream_id}"),
@@ -817,18 +966,24 @@ impl PtyPool {
             rows,
             self.notify.clone(),
         )?);
-        self.shells
-            .insert(stream_id.to_string(), (wanted, Arc::clone(&live)));
+        self.shells.insert(
+            stream_id.to_string(),
+            (wanted, cwd.to_string(), Arc::clone(&live)),
+        );
         Ok(live)
     }
 
     pub fn close_shell(&mut self, stream_id: &str) {
-        self.shells.remove(stream_id);
+        if let Some((_, _, old)) = self.shells.remove(stream_id) {
+            old.suppress_exit_notice();
+        }
     }
 
     pub fn clear_all(&mut self) {
         self.views.clear();
-        self.shells.clear();
+        for (_, (_, _, old)) in self.shells.drain() {
+            old.suppress_exit_notice();
+        }
         self.attach_backoff.clear();
     }
 }

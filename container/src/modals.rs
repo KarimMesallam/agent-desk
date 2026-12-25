@@ -1042,6 +1042,15 @@ impl ResumeChatForm {
                 choices.insert(0, agent.clone());
             }
             choices
+        } else if agent == "agy" || config::harness_is_agy_like(&agent) {
+            let mut choices: Vec<String> = config::configured_agents()
+                .into_iter()
+                .filter(|a| a == "agy" || config::harness_is_agy_like(a))
+                .collect();
+            if !choices.contains(&agent) {
+                choices.insert(0, agent.clone());
+            }
+            choices
         } else {
             vec![agent.clone()]
         };
@@ -1283,7 +1292,13 @@ impl SettingsForm {
             }
             (SettingsTab::Projects, r) => self.projects.get(r).map(|(_, dir)| dir.clone()),
             (SettingsTab::Voice, 2) => Some(self.cfg.voice.effective_model()),
-            (SettingsTab::Voice, 3) => Some(self.cfg.voice.api_key.clone().unwrap_or_default()),
+            (SettingsTab::Voice, 3) => {
+                if self.cfg.voice.effective_provider() == "whisper-local" {
+                    Some(self.cfg.voice.effective_whisper_url())
+                } else {
+                    Some(self.cfg.voice.api_key.clone().unwrap_or_default())
+                }
+            }
             (SettingsTab::Voice, 4) => Some(self.cfg.voice.effective_language()),
             (SettingsTab::Voice, 5) => Some(self.cfg.voice.vocabulary.clone().unwrap_or_default()),
             (SettingsTab::Voice, 6) => {
@@ -1403,8 +1418,18 @@ impl SettingsForm {
                 Ok(true)
             }
             (SettingsTab::Voice, row @ 2..=6) => {
+                let is_whisper = self.cfg.voice.effective_provider() == "whisper-local";
+                if row == 3
+                    && is_whisper
+                    && let Some(ref u) = opt_val
+                    && !u.starts_with("http://")
+                    && !u.starts_with("https://")
+                {
+                    return Err("Whisper URL must start with http:// or https://".into());
+                }
                 let msg = match row {
                     2 => "Saved voice model",
+                    3 if is_whisper => "Saved local Whisper URL",
                     3 => "Saved voice API key",
                     4 => "Saved voice language hint",
                     5 => "Saved voice vocabulary hints",
@@ -1413,6 +1438,7 @@ impl SettingsForm {
                 self.apply_cfg_mutation(msg, None, |cfg| {
                     match row {
                         2 => cfg.voice.model = opt_val,
+                        3 if is_whisper => cfg.voice.whisper_url = opt_val,
                         3 => cfg.voice.api_key = opt_val,
                         4 => cfg.voice.language = opt_val,
                         5 => cfg.voice.vocabulary = opt_val,

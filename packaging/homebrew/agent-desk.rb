@@ -1,6 +1,6 @@
 class AgentDesk < Formula
-  desc "Native Rust TUI cockpit and CLI for parallel tmux coding agents"
-  homepage "https://github.com/KarimMesallam/agent-desk"
+  desc "Vendor-neutral Rust TUI cockpit and CLI for cloud and local tmux coding agents"
+  homepage "https://agent-desk.sh"
   version "0.1.1"
   license "MIT"
 

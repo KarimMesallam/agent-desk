@@ -36,15 +36,12 @@ pub fn draw(
         area,
     );
 
-    let compact_mobile = matches!(
-        crate::layout::Breakpoint::from_width(area.width),
-        crate::layout::Breakpoint::S | crate::layout::Breakpoint::Xs
-    );
-    // Keep mobile Stage height stable (no SIGWINCH resize jitter when toasts/leader appear);
-    // transient toasts & leader hints render as a 1-row overlay at the bottom edge instead.
-    let hide_bottom_bar = compact_mobile
-        && state.focus != crate::model::FocusTarget::Rail
-        && state.mode != crate::model::WorkspaceMode::Wall;
+    let compact_viewport = crate::layout::is_compact_viewport(area);
+    // Hide the idle bottom shortcut-guide strip in Zen mode (`Alt+z`) at any size and on
+    // compact/short viewports so maximum real estate goes to the live workspace. Keep Stage
+    // height stable (no SIGWINCH resize jitter when toasts/leader/filter prompts appear);
+    // transient bars render as a 1-row overlay at the bottom edge instead.
+    let hide_bottom_bar = state.mode == crate::model::WorkspaceMode::Zen || compact_viewport;
 
     let areas = compute_shell(
         area,
@@ -100,7 +97,7 @@ pub fn draw(
         osc8_links.extend(stage::render_companion_shell(
             frame, shell_area, state, pty_pool,
         ));
-        let inner_rect = if compact_mobile && shell_area.height > 1 {
+        let inner_rect = if compact_viewport && shell_area.height > 1 {
             Some(Rect::new(
                 shell_area.x,
                 shell_area.y + 1,
@@ -161,7 +158,9 @@ pub fn draw(
         && (state.toast.is_some()
             || state.leader_since.is_some()
             || state.leader_num_prefix.is_some()
-            || state.resize_drag.is_some())
+            || state.resize_drag.is_some()
+            || state.filtering_rail
+            || state.wall_filtering)
     {
         let overlay = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
         bottom_bar::render(frame, overlay, state, skim_rect.is_some());

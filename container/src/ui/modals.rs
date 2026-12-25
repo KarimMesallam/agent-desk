@@ -773,43 +773,88 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
         ]));
     }
     for h in &state.fleet.usage.harnesses {
-        if h.plan_id.is_some()
+        if matches!(h.id.as_str(), "claude" | "codex" | "agy")
             || h.exclusive_slot.as_deref() == Some("gpu")
             || h.id == "opencode"
             || gpu_rows.iter().any(|(id, _)| id == &h.id)
         {
             continue;
         }
-        let (window, meter, color, resets, status) = match &h.health {
-            Some(hl) if !hl.online => (
-                "endpoint",
-                "offline".to_string(),
-                theme::CORAL,
-                "—".to_string(),
-                "server offline".to_string(),
-            ),
-            Some(hl) if hl.loaded == Some(false) => (
-                "endpoint",
-                "standby".to_string(),
-                theme::MUTED,
-                format_context_len(hl.max_context).unwrap_or_else(|| "—".into()),
-                "no model loaded".to_string(),
-            ),
-            Some(hl) => (
-                "endpoint",
-                "online".to_string(),
-                theme::MINT,
-                format_context_len(hl.max_context).unwrap_or_else(|| "—".into()),
-                hl.model.clone().unwrap_or_else(|| "online".into()),
-            ),
-            None => (
-                "—",
-                usage_bar(None, 10),
-                theme::MUTED,
-                "—".to_string(),
-                "no plan meter".to_string(),
-            ),
-        };
+        let (window, pct_txt, pct_style, meter, color, resets, status) =
+            if let Some(pid) = h.plan_id.as_deref() {
+                let matched_plan = state.fleet.usage.plans.iter().find(|p| p.id == pid);
+                let plan_name = matched_plan.map(|p| p.name.as_str()).unwrap_or(pid);
+                let live_peak = matched_plan
+                    .and_then(|p| {
+                        let active = p
+                            .windows
+                            .iter()
+                            .filter(|w| !w.reset)
+                            .filter_map(|w| w.used)
+                            .max();
+                        if active.is_some() {
+                            active
+                        } else if !p.windows.is_empty() {
+                            Some(0)
+                        } else {
+                            None
+                        }
+                    })
+                    .or(h.peak_used);
+                let col = pct_color(live_peak, None);
+                let pct = live_peak
+                    .map(|u| format!("{u:>4}%"))
+                    .unwrap_or_else(|| "    —".into());
+                (
+                    "shares plan",
+                    pct,
+                    Style::default().fg(col).add_modifier(Modifier::BOLD),
+                    usage_bar(live_peak, 10),
+                    col,
+                    "—".to_string(),
+                    format!("uses {plan_name} quota"),
+                )
+            } else {
+                let (w, m, c, r, s) = match &h.health {
+                    Some(hl) if !hl.online => (
+                        "endpoint",
+                        "offline".to_string(),
+                        theme::CORAL,
+                        "—".to_string(),
+                        "server offline".to_string(),
+                    ),
+                    Some(hl) if hl.loaded == Some(false) => (
+                        "endpoint",
+                        "standby".to_string(),
+                        theme::MUTED,
+                        format_context_len(hl.max_context).unwrap_or_else(|| "—".into()),
+                        "no model loaded".to_string(),
+                    ),
+                    Some(hl) => (
+                        "endpoint",
+                        "online".to_string(),
+                        theme::MINT,
+                        format_context_len(hl.max_context).unwrap_or_else(|| "—".into()),
+                        hl.model.clone().unwrap_or_else(|| "online".into()),
+                    ),
+                    None => (
+                        "—",
+                        usage_bar(None, 10),
+                        theme::MUTED,
+                        "—".to_string(),
+                        "no plan meter".to_string(),
+                    ),
+                };
+                (
+                    w,
+                    "    —".to_string(),
+                    Style::default().fg(theme::MUTED),
+                    m,
+                    c,
+                    r,
+                    s,
+                )
+            };
         let label_short: String = h.name.chars().take(17).collect();
         let status_short: String = status.chars().take(24).collect();
         lines.push(Line::from(vec![
@@ -823,7 +868,7 @@ fn render_usage(frame: &mut Frame, area: Rect, state: &AppState) {
                 format!(" {:<11}", window),
                 Style::default().fg(theme::QUIET),
             ),
-            Span::styled(format!(" {:>5}", "—"), Style::default().fg(theme::MUTED)),
+            Span::styled(format!(" {pct_txt}"), pct_style),
             Span::styled(format!("  {:<12}", meter), Style::default().fg(color)),
             Span::styled(
                 format!(" {:<12}", resets),
@@ -2837,23 +2882,38 @@ fn render_settings(
         SettingsTab::Voice => {
             let v = &f.cfg.voice;
             let prov = v.effective_provider();
-            let prov_label = if prov == "gemini" {
-                "Gemini API (direct)"
-            } else {
-                "OpenRouter"
+            let prov_label = match prov {
+                "gemini" => "Gemini API (direct)",
+                "whisper-local" => "Local Whisper (OpenAI API)",
+                _ => "OpenRouter",
             };
-            let key_display = match v.resolved_api_key() {
-                Some((k, "config")) => {
-                    let prefix: String = k.chars().take(6).collect();
-                    format!("{prefix}••• (config)")
-                }
-                Some((_, src)) => format!("active ({src})"),
-                None => "not set".to_string(),
-            };
-            let key_color = if v.resolved_api_key().is_some() {
-                theme::MINT
+            let (cred_label, cred_value, cred_color, cred_hint) = if prov == "whisper-local" {
+                (
+                    "Endpoint URL",
+                    v.effective_whisper_url(),
+                    theme::MINT,
+                    "Enter to customize URL (blank = $WHISPER_URL or 127.0.0.1:2023)",
+                )
             } else {
-                theme::CORAL
+                let key_display = match v.resolved_api_key() {
+                    Some((k, "config")) => {
+                        let prefix: String = k.chars().take(6).collect();
+                        format!("{prefix}••• (config)")
+                    }
+                    Some((_, src)) => format!("active ({src})"),
+                    None => "not set".to_string(),
+                };
+                let key_color = if v.resolved_api_key().is_some() {
+                    theme::MINT
+                } else {
+                    theme::CORAL
+                };
+                (
+                    "API key",
+                    key_display,
+                    key_color,
+                    "Enter to store in config.json (leave blank to use env var)",
+                )
             };
             let lang = v.effective_language();
             let lang_label = match lang.as_str() {
@@ -2881,21 +2941,22 @@ fn render_settings(
                     label: "Provider".into(),
                     value: prov_label.into(),
                     value_color: theme::BLUE,
-                    hint: "Switching providers clears the saved API key".into(),
+                    hint: "←→ cycle OpenRouter / Gemini / Local Whisper (clears saved API key)"
+                        .into(),
                     swatch: None,
                 },
                 SettingRow {
                     label: "Model".into(),
                     value: v.effective_model(),
                     value_color: theme::AMBER,
-                    hint: "←→ cycle Flash Lite / Flash · Enter custom model".into(),
+                    hint: "←→ cycle presets · Enter custom model".into(),
                     swatch: None,
                 },
                 SettingRow {
-                    label: "API key".into(),
-                    value: key_display,
-                    value_color: key_color,
-                    hint: "Enter to store in config.json (leave blank to use env var)".into(),
+                    label: cred_label.into(),
+                    value: cred_value,
+                    value_color: cred_color,
+                    hint: cred_hint.into(),
                     swatch: None,
                 },
                 SettingRow {
@@ -3389,8 +3450,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
             "Open any URL or file path (relative/abs/.md) in your browser",
         ),
         (
-            "Drag borders / Alt+[ ] { }",
-            "Resize Left/Right sidebars (or < > in sidebar; Alt+0 reset)",
+            "Drag borders / Alt+[ ] ( ) { }",
+            "Resize Left/Right sidebars (or ← → / , . in sidebar; Alt+0 reset)",
         ),
         (
             "Drag / 2x / 3x click",

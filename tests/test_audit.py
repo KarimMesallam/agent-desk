@@ -6,8 +6,10 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from unittest.mock import patch
@@ -51,7 +53,19 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("DESK_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("SHELL", "/bin/bash")
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    # Build a minimal PATH before tmux starts so developer-installed agent CLIs
+    # (e.g. ~/.local/bin/pi or Homebrew agent binaries) never leak into tests.
+    sysbin = tmp_path / "_sysbin"
+    sysbin.mkdir()
+    (sysbin / "python3").symlink_to(sys.executable)
+    for tool in ("tmux", "git"):
+        resolved = shutil.which(tool)
+        if resolved:
+            (sysbin / tool).symlink_to(resolved)
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join([str(tmp_path), str(sysbin), "/usr/bin", "/bin"]),
+    )
     monkeypatch.setenv("DESK_NO_UPDATE_CHECK", "1")
     desk.write_json(desk.config_file(), {"app": str(tmp_path)})
     try:

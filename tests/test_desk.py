@@ -3162,6 +3162,71 @@ class ContainerIntegration(unittest.TestCase):
                 self.assertEqual(saved_watch["expect"], "Logged in as *|AUTH_OK")
                 self.assertTrue(saved_watch["on_done"])
 
+                # 4b) --run and --close validate, guard sensitive cmds, and persist cleanly.
+                bad_run = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"DESK_HOME": str(state), "DESK_STREAM": "p/dev"}),
+                    contextlib.redirect_stderr(bad_run),
+                ):
+                    self.assertEqual(desk.main(["shell", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "echo hi", "--close"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "sudo id", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "/usr/bin/sudo id", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "'sudo' id", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "git push origin main", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "git -C repo push", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "rm -rf /tmp/x", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "rm -r -f /tmp/x", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "rm -rv -f /tmp/x", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "Remove-Item -Recurse -Force C:\\x", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "Remove-Item -r -fo C:\\x", "--run"]), 1)
+                    self.assertEqual(desk.main(["shell", "--cmd", "Start-Process ps -Verb 'RunAs'", "--run"]), 1)
+                # Non-sensitive hyphenated filenames with rm must NOT be falsely blocked.
+                for safe_cmd in (
+                    "rm my-folder",
+                    "rm build-artifact.zip",
+                    "rm -f test-report.log",
+                    "rm -r my-file",
+                ):
+                    self.assertIsNone(desk._SENSITIVE_AUTO_RUN_RE.search(safe_cmd), safe_cmd)
+
+                run_out = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"DESK_HOME": str(state), "DESK_STREAM": "p/dev"}),
+                    contextlib.redirect_stdout(run_out),
+                ):
+                    self.assertEqual(
+                        desk.main(
+                            [
+                                "shell",
+                                "--note",
+                                "Run check",
+                                "--cmd",
+                                "echo ok",
+                                "--run",
+                                "--on-done",
+                            ]
+                        ),
+                        0,
+                    )
+                self.assertIn("running: echo ok", run_out.getvalue())
+                self.assertIn("auto-close", run_out.getvalue())
+                self.assertEqual(srv.recv(16), b"1")
+                requests2 = [json.loads(p.read_text()) for p in (state / "shell-requests").glob("*.json")]
+                saved_run = next(row for row in requests2 if row.get("auto_run"))
+                self.assertTrue(saved_run["auto_run"])
+                self.assertTrue(saved_run["close_on_done"])
+                self.assertTrue(saved_run["on_done"])
+
+                list_txt = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"DESK_HOME": str(state)}),
+                    contextlib.redirect_stdout(list_txt),
+                ):
+                    self.assertEqual(desk.main(["shell", "--list"]), 0)
+                self.assertIn("auto_run", list_txt.getvalue())
+                self.assertIn("close_on_done", list_txt.getvalue())
+
                 # 5) --clear removes the pending file.
                 clr_out = io.StringIO()
                 with (
@@ -3254,7 +3319,7 @@ class ContainerIntegration(unittest.TestCase):
             self.assertIn("Gemini (agy)", out_table.getvalue())
             self.assertIn("Local GPU", out_table.getvalue())
 
-            # Verify agy multi-space & tab-separated output parser.
+            # Verify agy multi-space, tab-separated, and 100%-remaining (no reset timestamp) output.
             sample_agy = (
                 "Quota:\n"
                 "Gemini Models          Weekly Limit Remaining     41%   2026-12-08 12:56 EET\n"
@@ -3266,6 +3331,197 @@ class ContainerIntegration(unittest.TestCase):
             self.assertEqual(parsed[0]["used"], 59)
             self.assertEqual(parsed[1]["name"], "5-hour")
             self.assertEqual(parsed[1]["used"], 7)
+
+            sample_agy_full = (
+                "Gemini Models\tWeekly Limit Remaining\t100%\t\n"
+                "Gemini Models\tFive Hour Limit Remaining\t100%\n"
+                "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n"
+            )
+            parsed_full = desk._parse_agy_usage_output(sample_agy_full, now)
+            self.assertEqual(len(parsed_full), 2)
+            self.assertEqual(parsed_full[0]["name"], "weekly")
+            self.assertEqual(parsed_full[0]["used"], 0)
+            self.assertIsNone(parsed_full[0]["resets_at"])
+            self.assertEqual(parsed_full[1]["name"], "5-hour")
+            self.assertEqual(parsed_full[1]["used"], 0)
+
+            # Verify custom agy_like harness links to the shared gemini plan without
+            # displacing agy as primary harness in `desk usage`, while endpoint-backed
+            # custom harnesses with health_url keep their endpoint meter.
+            desk.write_json(
+                state / "config.json",
+                {
+                    "harnesses": {
+                        "gui": {
+                            "binary": "agy-gui",
+                            "agy_like": True,
+                            "label": "Fast GUI (Helium)",
+                        },
+                        "remote-cl": {
+                            "binary": "claude-remote",
+                            "claude_like": True,
+                            "health_url": "http://127.0.0.1:1/health",
+                            "label": "Remote Claude",
+                        },
+                    }
+                },
+            )
+            out_shared_json = io.StringIO()
+            out_shared_tbl = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "DESK_HOME": str(state),
+                        "DESK_CODEX_SESSIONS": str(root / "no-codex"),
+                    },
+                ),
+                mock.patch.object(desk, "open_sessions", return_value={}),
+                mock.patch.object(desk, "_try_phoenix_usage", return_value=None),
+                mock.patch.object(
+                    desk,
+                    "probe_harness_health",
+                    return_value={"online": True, "loaded": True, "model": "vllm-70b"},
+                ),
+            ):
+                with contextlib.redirect_stdout(out_shared_json):
+                    self.assertEqual(desk.main(["usage", "--json"]), 0)
+                with contextlib.redirect_stdout(out_shared_tbl):
+                    self.assertEqual(desk.main(["usage"]), 0)
+            shared_payload = json.loads(out_shared_json.getvalue())
+            gui_row = next(h for h in shared_payload["harnesses"] if h["id"] == "gui")
+            self.assertEqual(gui_row["plan_id"], "gemini")
+            self.assertEqual(gui_row["peak_used"], 15)
+            remote_row = next(h for h in shared_payload["harnesses"] if h["id"] == "remote-cl")
+            self.assertIsNone(remote_row["plan_id"])
+            self.assertIn("Fast GUI (Helium)", out_shared_tbl.getvalue())
+            self.assertIn("shares plan", out_shared_tbl.getvalue())
+            self.assertIn("uses Gemini (agy) quota", out_shared_tbl.getvalue())
+            self.assertIn("Remote Claude", out_shared_tbl.getvalue())
+            self.assertIn("vllm-70b", out_shared_tbl.getvalue())
+
+            # Verify _probe_live_claude runs with -p, NO_BROWSER=1, nobrowser first in PATH.
+            fake_claude = root / "fake-claude"
+            fake_claude.write_text(
+                """#!/bin/sh
+[ "$1" = "-p" ] || exit 1
+[ "$NO_BROWSER" = "1" ] || exit 1
+case "$PATH" in
+  */nobrowser:*) ;;
+  *) exit 1 ;;
+esac
+grep -q '"subtype": "get_usage"' || grep -q '"subtype":"get_usage"' || exit 1
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"usage","response":{"rate_limits":{"seven_day":{"utilization":42,"resets_at":"2099-01-01T00:00:00Z"}}}}}\\n'
+""",
+                encoding="utf-8",
+            )
+            fake_claude.chmod(0o755)
+            with mock.patch.dict(os.environ, {"DESK_CLAUDE_BIN": str(fake_claude)}):
+                probed_cl = desk._probe_live_claude(now)
+            self.assertIn("claude", probed_cl)
+            self.assertEqual(probed_cl["claude"][1][0]["used"], 42)
+
+    def test_codex_live_usage_probe_overrides_stale_rollouts_and_fallback_skips_empty_rollout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            sessions = root / "codex-sessions" / "2026" / "12" / "25"
+            sessions.mkdir(parents=True)
+
+            future_ts = int(time.time()) + 2 * 86_400
+            stale_rollout = sessions / "rollout-2026-12-25T00-00-00-stale.jsonl"
+            empty_rollout = sessions / "rollout-2026-12-25T01-00-00-empty.jsonl"
+            stale_rollout.write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-25T00:00:00Z",
+                        "payload": {
+                            "rate_limits": {
+                                "primary": {
+                                    "used_percent": 56.0,
+                                    "window_minutes": 10080,
+                                    "resets_at": future_ts,
+                                }
+                            }
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            empty_rollout.write_text(
+                json.dumps({"timestamp": "2026-12-25T01:00:00Z", "payload": {}}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(stale_rollout, (1_700_000_000, 1_700_000_000))
+            os.utime(empty_rollout, (1_700_003_600, 1_700_003_600))
+
+            # Persistent server stub that emits a notification + response in the same write
+            # and stays open (regression for buffered readline() + select() deadlock).
+            fake_codex = root / "fake-codex"
+            fake_codex.write_text(
+                f"""#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*|*'"method": "initialize"'*)
+      printf '{{"method":"configWarning","params":{{}}}}\\n{{"id":1,"result":{{"userAgent":"fake-codex/0.1"}}}}\\n'
+      ;;
+    *'"method":"account/rateLimits/read"'*|*'"method": "account/rateLimits/read"'*)
+      printf '{{"id":2,"method":"server/ping","params":{{}}}}\\n{{"id":2,"result":{{"rateLimits":{{"limitId":"codex","primary":{{"usedPercent":91,"windowDurationMins":10080,"resetsAt":{future_ts}}},"secondary":null}}}}}}\\n'
+      sleep 30
+      ;;
+  esac
+done
+""",
+                encoding="utf-8",
+            )
+            fake_codex.chmod(0o755)
+
+            env = {
+                "DESK_HOME": str(state),
+                "DESK_CODEX_SESSIONS": str(root / "codex-sessions"),
+                "DESK_CODEX_BIN": str(fake_codex),
+            }
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(desk, "open_sessions", return_value={}),
+                mock.patch.object(desk, "_try_phoenix_usage", return_value=None),
+                mock.patch.object(desk, "_probe_live_claude", return_value={}),
+                mock.patch.object(desk, "_probe_live_gemini", return_value=[]),
+            ):
+                # 1) Rollout fallback skips the newer empty rollout file and still finds 56%.
+                _, rollout_wins = desk._read_codex_latest_rate_limits()
+                self.assertEqual(len(rollout_wins), 1)
+                self.assertEqual(rollout_wins[0]["used"], 56)
+
+                # 2) Live --refresh probes codex app-server (91%), overriding stale rollout (56%),
+                #    and caches it so subsequent non-refresh local calls also report 91%.
+                out_refresh = io.StringIO()
+                with contextlib.redirect_stdout(out_refresh):
+                    self.assertEqual(desk.main(["usage", "--refresh", "--json"]), 0)
+                refreshed = json.loads(out_refresh.getvalue())
+                codex_plan = next(p for p in refreshed["plans"] if p["id"] == "codex")
+                self.assertEqual(codex_plan["windows"][0]["used"], 91)
+                self.assertTrue(any("Codex" in a["text"] for a in refreshed["alerts"]))
+
+                out_cached = io.StringIO()
+                with contextlib.redirect_stdout(out_cached):
+                    self.assertEqual(desk.main(["usage", "--json"]), 0)
+                cached = json.loads(out_cached.getvalue())
+                codex_cached = next(p for p in cached["plans"] if p["id"] == "codex")
+                self.assertEqual(codex_cached["windows"][0]["used"], 91)
+
+                # 3) A subsequent failed --refresh must preserve the cached 91% over stale 56% rollout.
+                out_failed_refresh = io.StringIO()
+                with (
+                    mock.patch.object(desk, "_probe_live_codex", return_value=[]),
+                    contextlib.redirect_stdout(out_failed_refresh),
+                ):
+                    self.assertEqual(desk.main(["usage", "--refresh", "--json"]), 0)
+                failed_refreshed = json.loads(out_failed_refresh.getvalue())
+                codex_preserved = next(p for p in failed_refreshed["plans"] if p["id"] == "codex")
+                self.assertEqual(codex_preserved["windows"][0]["used"], 91)
 
     def test_init_bootstraps_config_project_and_bundled_skill(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5764,6 +6020,147 @@ class ContainerIntegration(unittest.TestCase):
                     desk.main(["voice", "test", "last", "--model", "google/gemini-3.8-flash", "--raw"])
                 self.assertIn("check AcmeApp ledger balances now", buf.getvalue())
 
+                # 6) `desk voice test last --provider whisper-local --raw --url ...` sends multipart without an API key
+                captured: dict[str, object] = {}
+
+                class _FakeResp:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_a):
+                        return False
+
+                    def read(self) -> bytes:
+                        return b'{"text": "open settings and click save"}'
+
+                def _fake_urlopen(req, timeout=45):
+                    captured["url"] = req.full_url
+                    captured["ct"] = req.get_header("Content-type") or ""
+                    captured["auth"] = req.get_header("Authorization")
+                    captured["body"] = req.data
+                    return _FakeResp()
+
+                desk.write_json(state / "config.json", {"voice": {}})
+                buf2 = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "", "GEMINI_API_KEY": ""}, clear=False),
+                    mock.patch.object(desk.urllib.request, "urlopen", side_effect=_fake_urlopen),
+                    contextlib.redirect_stdout(buf2),
+                ):
+                    desk.main(
+                        [
+                            "voice",
+                            "test",
+                            "last",
+                            "--provider",
+                            "whisper-local",
+                            "--url",
+                            "http://127.0.0.1:2023/v1/audio/transcriptions",
+                            "--raw",
+                        ]
+                    )
+                self.assertEqual(captured["url"], "http://127.0.0.1:2023/v1/audio/transcriptions")
+                self.assertIn("multipart/form-data; boundary=", str(captured["ct"]))
+                self.assertIsNone(captured["auth"])
+                self.assertIn(b'name="file"; filename="audio.m4a"', captured["body"])
+                self.assertIn(b'name="model"\r\n\r\nwhisper-1', captured["body"])
+                self.assertIn("open settings and click save", buf2.getvalue())
+
+                # 6b) Empty/None vocab must not raise AttributeError, and non-http(s) URLs must be refused
+                for vp in (state / "voice-vocab").glob("*.json"):
+                    vp.unlink()
+                buf3 = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "", "GEMINI_API_KEY": ""}, clear=False),
+                    mock.patch.object(desk.urllib.request, "urlopen", side_effect=_fake_urlopen),
+                    contextlib.redirect_stdout(buf3),
+                ):
+                    desk.main(
+                        [
+                            "voice",
+                            "test",
+                            "last",
+                            "--provider",
+                            "whisper-local",
+                            "--url",
+                            "http://127.0.0.1:2023/v1/audio/transcriptions",
+                            "--vocab",
+                            "",
+                            "--raw",
+                        ]
+                    )
+                self.assertIn("open settings and click save", buf3.getvalue())
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_bad = desk.main(
+                        [
+                            "voice",
+                            "test",
+                            "last",
+                            "--provider",
+                            "whisper-local",
+                            "--url",
+                            "file:///etc/passwd",
+                            "--raw",
+                        ]
+                    )
+                self.assertNotEqual(rc_bad, 0)
+                self.assertIn("http:// or https://", err_buf.getvalue())
+
+                # 7) desk-agy-hook pins and preserves custom `agy_like` harness names (e.g. `gui`)
+                import importlib.machinery
+                import importlib.util
+
+                hook_loader = importlib.machinery.SourceFileLoader(
+                    "desk_agy_hook_mod", str(Path(__file__).resolve().parents[1] / "bin" / "desk-agy-hook")
+                )
+                hook_spec = importlib.util.spec_from_loader(hook_loader.name, hook_loader)
+                assert hook_spec is not None
+                hook_mod = importlib.util.module_from_spec(hook_spec)
+                hook_loader.exec_module(hook_mod)
+
+                desk.write_json(
+                    state / "config.json",
+                    {"harnesses": {"gui": {"binary": "agy-gui", "agy_like": True}}},
+                )
+                reg_file = state / "streams.json"
+                desk.write_json(
+                    reg_file,
+                    {
+                        "acme/gui": {
+                            "dir": str(state),
+                            "history": [
+                                {
+                                    "agent": "gui",
+                                    "conversation": None,
+                                    "started": 1000,
+                                    "ended": None,
+                                    "handoff": None,
+                                    "launch": "L1",
+                                }
+                            ],
+                        }
+                    },
+                )
+                with (
+                    mock.patch.dict(os.environ, {"DESK_HOME": str(state)}, clear=False),
+                    mock.patch.object(
+                        hook_mod,
+                        "agy_conversation_info",
+                        side_effect=lambda cid: (cid, False, {os.path.realpath(str(state))}, True),
+                    ),
+                ):
+                    hook_mod.pin_conversation("acme/gui", "conv-root-1", True)
+                    reg1 = json.loads(reg_file.read_text())
+                    self.assertEqual(reg1["acme/gui"]["history"][-1]["conversation"], "conv-root-1")
+                    self.assertEqual(reg1["acme/gui"]["history"][-1]["agent"], "gui")
+                    # Simulate /clear switching to conv-root-2 inside the same gui pane
+                    hook_mod.pin_conversation("acme/gui", "conv-root-2", True)
+                    reg2 = json.loads(reg_file.read_text())
+                    self.assertEqual(len(reg2["acme/gui"]["history"]), 2)
+                    self.assertEqual(reg2["acme/gui"]["history"][-1]["conversation"], "conv-root-2")
+                    self.assertEqual(reg2["acme/gui"]["history"][-1]["agent"], "gui")
+
     def test_nested_ui_guard_and_interrupted_running_tracker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -6841,3 +7238,75 @@ class SwitchAndReloadModelTests(unittest.TestCase):
                 )
             finally:
                 desk.tmux("kill-server", check=False)
+
+    def test_agy_like_custom_harness_command_switchable_and_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            desk.write_json(
+                cfg_dir / "config.json",
+                {
+                    "harnesses": {
+                        "gui": {
+                            "binary": "agy-gui",
+                            "agy_like": True,
+                            "worktree": False,
+                            "label": "Fast GUI",
+                            "tag": "ui",
+                        }
+                    }
+                },
+            )
+            with mock.patch.dict(os.environ, {"DESK_HOME": str(cfg_dir)}, clear=False):
+                self.assertIn("gui", desk.agy_like_harnesses())
+                self.assertIn("gui", desk.switchable_harnesses())
+                self.assertTrue(desk.screen_probed_harness("gui"))
+                self.assertEqual(desk.read_only_flags("gui"), ["--mode", "plan"])
+                self.assertEqual(
+                    desk.agent_command("gui", "conv-123", "demo", True, None, [], yolo=True),
+                    ["agy-gui", "--conversation", "conv-123", "--dangerously-skip-permissions"],
+                )
+                self.assertEqual(
+                    desk.agent_command("gui", None, "demo", False, None, [], prompt="open app"),
+                    ["agy-gui", "-i", "open app"],
+                )
+                self.assertTrue(
+                    desk.busy_on_screen(
+                        "gui",
+                        "⠋ Thinking…\n────────\n> \n────────\nesc to cancel\n",
+                    )
+                )
+                # Shared agy_like family triggers peer ambiguity instead of stealing each other's brain dir.
+                agy_dir = cfg_dir / "agy-home"
+                brain_dir = agy_dir / "brain" / "conv-from-gui"
+                logs_dir = brain_dir / ".system_generated" / "logs"
+                logs_dir.mkdir(parents=True)
+                now_ts = time.time()
+                transcript = logs_dir / "transcript.jsonl"
+                transcript.write_text('{"role":"user","text":"hi"}\n', encoding="utf-8")
+                os.utime(transcript, (now_ts + 2, now_ts + 2))
+                os.utime(brain_dir, (now_ts + 2, now_ts + 2))
+                proj_dir = cfg_dir / "proj"
+                proj_dir.mkdir()
+                reg = {
+                    "p/a": {
+                        "id": "p/a",
+                        "dir": str(proj_dir),
+                        "history": [{"agent": "agy", "started": now_ts}],
+                    },
+                    "p/b": {
+                        "id": "p/b",
+                        "dir": str(proj_dir),
+                        "history": [{"agent": "gui", "started": now_ts + 1}],
+                    },
+                }
+                with mock.patch.dict(os.environ, {"DESK_AGY_HOME": str(agy_dir)}):
+                    self.assertIsNone(desk.find_conversation(reg["p/a"], reg))
+                    self.assertIn("other unbound streams", reg["p/a"].get("_ambiguous", ""))
+
+                # Whisper ISO language normalization accepts valid tags and drops freeform/multi-lang hints.
+                self.assertEqual(desk._normalize_whisper_language("EN-US"), "en")
+                self.assertEqual(desk._normalize_whisper_language("ar_EG"), "ar")
+                self.assertIsNone(desk._normalize_whisper_language("auto"))
+                self.assertIsNone(desk._normalize_whisper_language("en,ar"))
+                self.assertIsNone(desk._normalize_whisper_language("en ar"))
+                self.assertIsNone(desk._normalize_whisper_language("-en"))

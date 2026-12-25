@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::MouseEvent;
@@ -308,6 +309,12 @@ pub struct ShellRequest {
     /// When true, auto-deliver command output + exit code back to `stream` upon completion.
     #[serde(default)]
     pub on_done: bool,
+    /// When true, auto-paste `cmd` + Enter into the companion shell once its prompt is ready.
+    #[serde(default)]
+    pub auto_run: bool,
+    /// When true, auto-close the companion shell drawer after watch output is delivered.
+    #[serde(default)]
+    pub close_on_done: bool,
 }
 
 impl ShellRequest {
@@ -318,6 +325,7 @@ impl ShellRequest {
             expect: self.expect.clone(),
             on_done: self.on_done,
             staged: !self.sanitized_cmd().is_empty(),
+            auto_run: self.auto_run,
         };
         (spec.staged && spec.is_active() && !self.launch.is_empty()).then_some(spec)
     }
@@ -1143,6 +1151,7 @@ pub enum ClickTarget {
     InspectorTab(InspectorTab),
     TopBarWallToggle,
     TopBarToggleRail,
+    TopBarToggleZen,
     TopBarNextUrgent,
     TopBarQueue,
     TopBarUsage,
@@ -1563,6 +1572,17 @@ pub fn extract_quote_block_at(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingShellDelivery {
+    pub request_id: String,
+    pub launch: Option<String>,
+    pub text: String,
+    pub close_on_done: bool,
+    pub created_at: Instant,
+    pub next_attempt_at: Instant,
+    pub retries: u8,
+}
+
 pub struct AppState {
     pub fleet: Fleet,
     pub mode: WorkspaceMode,
@@ -1590,6 +1610,7 @@ pub struct AppState {
     pub inspector_width: Option<u16>,
     pub shell_height: Option<u16>,
     pub resize_drag: Option<ResizeDrag>,
+    pub last_left_down: Option<(u16, u16)>,
     pub inspector_tab: InspectorTab,
     pub inspector_scroll: u16,
     /// Maximum valid scroll offset computed during the last Inspector render (prevents overshoot).
@@ -1647,8 +1668,14 @@ pub struct AppState {
     pub shell_cwd_overrides: HashMap<String, String>,
     /// Optional per-stream shell kind override (e.g. `"powershell"` via `desk shell --windows`).
     pub shell_kind_overrides: HashMap<String, String>,
-    /// Staged single-line command waiting for the companion shell prompt to initialize before prefill.
+    /// Staged single-line command waiting for manual `Alt+y` paste (or `--run` prompt readiness).
     pub pending_shell_stage: HashMap<String, (String, Instant)>,
+    /// Streams whose staged command was requested with `--run` and is awaiting prompt readiness.
+    pub pending_shell_auto_run: HashMap<String, Instant>,
+    /// Completed companion-shell watch deliveries waiting for the agent stream to become idle.
+    pub pending_shell_deliveries: HashMap<String, std::collections::VecDeque<PendingShellDelivery>>,
+    /// Companion-shell deliveries currently in flight to `desk send --if-idle`.
+    pub inflight_shell_deliveries: HashMap<String, PendingShellDelivery>,
     /// Pending watch spec (`Some(spec)` = arm, `None` = disarm stale watch) to apply once the
     /// companion shell PTY is available.
     pub pending_shell_watch: HashMap<String, Option<crate::shell_watch::ShellWatchSpec>>,
@@ -1658,6 +1685,14 @@ pub struct AppState {
     pub switch_offered_for: Option<String>,
     /// True while the outer terminal window has OS focus (tracked via `EnableFocusChange`).
     pub terminal_focused: bool,
+    /// Unique identifier for this `desk-ui` client process (used for multi-device active-client lease).
+    pub client_id: String,
+    /// Path to the shared active-client lease file (`None` in unit tests unless explicitly set).
+    pub active_client_lease_path: Option<PathBuf>,
+    /// Epoch milliseconds of the last real human interaction on this client (key/click/scroll/focus).
+    pub last_local_input_ms: u64,
+    /// Epoch milliseconds of the last debounced write to `active_client_lease_path`.
+    pub last_lease_touch_ms: u64,
     /// When true, suppress audio notification bells for this session (toggleable in Command Palette).
     pub sound_muted: bool,
     /// When true, suppress bells for the currently focused active Stage stream.
@@ -1712,6 +1747,7 @@ impl AppState {
             inspector_width: None,
             shell_height: None,
             resize_drag: None,
+            last_left_down: None,
             inspector_tab: InspectorTab::Overview,
             inspector_scroll: 0,
             inspector_max_scroll: 0,
@@ -1747,10 +1783,21 @@ impl AppState {
             shell_cwd_overrides: HashMap::new(),
             shell_kind_overrides: HashMap::new(),
             pending_shell_stage: HashMap::new(),
+            pending_shell_auto_run: HashMap::new(),
+            pending_shell_deliveries: HashMap::new(),
+            inflight_shell_deliveries: HashMap::new(),
             pending_shell_watch: HashMap::new(),
             notified_shell_requests: HashSet::new(),
             switch_offered_for: None,
             terminal_focused: true,
+            client_id: crate::persist::new_client_id(),
+            active_client_lease_path: if cfg!(test) || popup_mode {
+                None
+            } else {
+                Some(crate::persist::active_client_path())
+            },
+            last_local_input_ms: crate::persist::unix_now_ms(),
+            last_lease_touch_ms: 0,
             sound_muted: !crate::config::sound_enabled(),
             sound_background_only: crate::config::sound_background_only(),
             bell_ready_at: if cfg!(test) {
@@ -1785,6 +1832,63 @@ impl AppState {
     pub fn active_stream(&self) -> Option<&StreamInfo> {
         self.active_stream_id()
             .and_then(|id| self.fleet.streams.get(id))
+    }
+
+    /// Record real human input on this Desk client and update the shared active-client lease
+    /// (debounced on hot input unless `force` is true, e.g. on startup attach or `FocusGained`).
+    pub fn record_local_activity(&mut self, force: bool) {
+        if self.popup_mode {
+            return;
+        }
+        let now_ms = crate::persist::unix_now_ms();
+        self.last_local_input_ms = now_ms;
+        let Some(path) = self.active_client_lease_path.as_deref() else {
+            return;
+        };
+        if force
+            || now_ms.saturating_sub(self.last_lease_touch_ms)
+                >= crate::persist::ACTIVE_CLIENT_TOUCH_DEBOUNCE_MS
+        {
+            crate::persist::write_active_client_at(path, &self.client_id, now_ms);
+            self.last_lease_touch_ms = now_ms;
+        }
+    }
+
+    /// True if this client should play notification chimes right now under the last-input-wins lease.
+    pub fn is_active_client_for_chime(&self) -> bool {
+        if self.popup_mode {
+            return false;
+        }
+        let Some(path) = self.active_client_lease_path.as_deref() else {
+            return true;
+        };
+        let lease = crate::persist::read_active_client_at(path);
+        crate::persist::is_active_client_for_chime(
+            lease.as_ref(),
+            &self.client_id,
+            crate::persist::unix_now_ms(),
+            crate::persist::ACTIVE_CLIENT_LEASE_MS,
+        )
+    }
+
+    /// True if this client may passively auto-`mark_seen` an incoming completion on its active stream.
+    pub fn can_auto_mark_seen(&self) -> bool {
+        if self.popup_mode {
+            return false;
+        }
+        let lease = self
+            .active_client_lease_path
+            .as_deref()
+            .and_then(crate::persist::read_active_client_at);
+        crate::persist::can_auto_mark_seen(
+            lease.as_ref(),
+            &self.client_id,
+            self.last_local_input_ms,
+            self.terminal_focused,
+            crate::persist::unix_now_ms(),
+            crate::persist::ACTIVE_CLIENT_LEASE_MS,
+            crate::persist::AUTO_MARK_SEEN_IDLE_MS,
+        )
     }
 
     pub fn link_at(&self, col: u16, row: u16) -> Option<&str> {
@@ -2175,7 +2279,26 @@ impl AppState {
             || self.voice_transcribing
     }
 
-    /// Open the companion shell for `req.stream` with its banner and optional staged command (never executed).
+    /// Whether an incoming `ShellRequest` may replace any existing companion-shell banner for
+    /// `req.stream`. Prevents re-activating the same request ID, letting an older request overwrite
+    /// a newer banner, or clobbering a running watched command (even when hidden via `Alt+t`),
+    /// while allowing consecutive `desk shell` calls once the prior watch finishes or disarms.
+    pub fn can_replace_shell_banner(&self, req: &ShellRequest) -> bool {
+        let Some(existing) = self.active_shell_banners.get(&req.stream) else {
+            return true;
+        };
+        if !req.id.is_empty() && existing.id == req.id {
+            return false;
+        }
+        if req.created_at < existing.created_at {
+            return false;
+        }
+        let actively_watching =
+            !self.pending_shell_stage.contains_key(&req.stream) && existing.watch_spec().is_some();
+        !actively_watching
+    }
+
+    /// Open the companion shell for `req.stream` with its banner and optional staged command.
     /// Returns `true` if focus moved to `CompanionShell`, or `false` if focus stayed where the user was.
     pub fn activate_shell_request(&mut self, req: ShellRequest) -> bool {
         let stream_id = req.stream.clone();
@@ -2191,10 +2314,17 @@ impl AppState {
         }
         let staged = req.sanitized_cmd();
         if !staged.is_empty() {
+            let now = Instant::now();
             self.pending_shell_stage
-                .insert(stream_id.clone(), (staged, Instant::now()));
+                .insert(stream_id.clone(), (staged, now));
+            if req.auto_run {
+                self.pending_shell_auto_run.insert(stream_id.clone(), now);
+            } else {
+                self.pending_shell_auto_run.remove(&stream_id);
+            }
         } else {
             self.pending_shell_stage.remove(&stream_id);
+            self.pending_shell_auto_run.remove(&stream_id);
         }
         // A manual paste may never happen. Do not capture an unrelated command while waiting.
         let armed = if self.pending_shell_stage.contains_key(&stream_id) {
@@ -2203,8 +2333,10 @@ impl AppState {
             req.watch_spec()
         };
         self.pending_shell_watch.insert(stream_id.clone(), armed);
-        let should_focus =
-            req.focus && self.modal.is_none() && !self.is_writing_in_stage(&stream_id);
+        let should_focus = !req.auto_run
+            && req.focus
+            && self.modal.is_none()
+            && !self.is_writing_in_stage(&stream_id);
         self.open_companion_shells.insert(stream_id.clone());
         self.active_shell_banners.insert(stream_id, req);
         if self.mode == WorkspaceMode::Zen {

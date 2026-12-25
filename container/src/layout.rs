@@ -23,6 +23,15 @@ impl Breakpoint {
     }
 }
 
+/// True when the viewport is narrow (`< 85` cols) or vertically short (`<= 28` rows),
+/// such as phones and pocket handheld terminals where idle chrome steals scarce real estate.
+pub fn is_compact_viewport(area: Rect) -> bool {
+    matches!(
+        Breakpoint::from_width(area.width),
+        Breakpoint::S | Breakpoint::Xs
+    ) || area.height <= 28
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellAreas {
     #[allow(dead_code)]

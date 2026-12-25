@@ -109,7 +109,11 @@ pub fn read_local_projects() -> Vec<ProjectInfo> {
 }
 
 pub fn read_shell_requests() -> Vec<ShellRequest> {
-    let dir = shell_requests_dir();
+    read_shell_requests_in(&desk_home())
+}
+
+fn read_shell_requests_in(base: &std::path::Path) -> Vec<ShellRequest> {
+    let dir = base.join("shell-requests");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -126,7 +130,7 @@ pub fn read_shell_requests() -> Vec<ShellRequest> {
             out.push(req);
         }
     }
-    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
     let mut seen = std::collections::HashSet::new();
     out.retain(|r| seen.insert(r.stream.clone()));
     out
@@ -155,7 +159,27 @@ fn claim_shell_request_in(base: &std::path::Path, req: &ShellRequest) -> bool {
     let Some(matches) = matches_launch(base, req) else {
         return false;
     };
-    std::fs::remove_file(path).is_ok() && matches
+    let claimed = std::fs::remove_file(path).is_ok() && matches;
+    if claimed {
+        // Drop any older-or-equal superseded request files for the same stream so they cannot
+        // resurface after the newer request finishes.
+        if let Ok(entries) = std::fs::read_dir(base.join("shell-requests")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&p)
+                    && let Ok(older) = serde_json::from_slice::<ShellRequest>(&bytes)
+                    && older.stream == req.stream
+                    && older.created_at <= req.created_at
+                {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+    claimed
 }
 
 pub fn shell_request_current(req: &ShellRequest) -> bool {
@@ -355,11 +379,13 @@ fn read_local_snapshot_with_screens(
                     .unwrap_or("claude");
                 let is_claude_like =
                     agent == "claude" || crate::config::harness_is_claude_like(agent);
+                let is_agy_like = crate::config::harness_is_agy_like(agent);
                 let is_opencode_like = crate::config::harness_is_opencode_like(agent);
                 let is_gemini_like = crate::config::harness_is_gemini_like(agent);
                 let is_pi_like = crate::config::harness_is_pi_like(agent);
                 let has_custom_busy = crate::config::harness_busy_pattern(agent).is_some();
-                if !matches!(agent, "agy" | "codex")
+                if agent != "codex"
+                    && !is_agy_like
                     && !is_claude_like
                     && !is_opencode_like
                     && !is_gemini_like
@@ -429,7 +455,7 @@ fn read_local_snapshot_with_screens(
                 None,
             ),
             Some(f) => {
-                let agy_wait = if agent == "agy" {
+                let agy_wait = if crate::config::harness_is_agy_like(&agent) {
                     agy_waiting
                         .iter()
                         .find(|w| {
@@ -1107,7 +1133,7 @@ fn screen_looks_busy(agent: &str, screen: &str) -> bool {
                     .copied()
                     .any(claude_background_agent_line)
         }
-        "agy" => agy_screen_looks_busy(screen),
+        a if crate::config::harness_is_agy_like(a) => agy_screen_looks_busy(screen),
         _ => false,
     }
 }
@@ -1647,6 +1673,57 @@ mod tests {
         .unwrap();
         assert_eq!(super::matches_launch(&dir, &req), Some(false));
         assert!(!super::claim_shell_request_in(&dir, &req));
+
+        // Claiming a newer request removes strictly older superseded files for the same stream
+        // without touching other streams.
+        std::fs::write(
+            dir.join("streams.json"),
+            r#"{"p/s":{"history":[{"launch":"B"}]},"p/other":{"history":[{"launch":"C"}]}}"#,
+        )
+        .unwrap();
+        let older_id = "1".repeat(32);
+        let newer_id = "2".repeat(32);
+        let other_id = "3".repeat(32);
+        std::fs::write(
+            q.join(format!("{older_id}.json")),
+            format!(r#"{{"id":"{older_id}","launch":"B","stream":"p/s","created_at":100}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            q.join(format!("{newer_id}.json")),
+            format!(r#"{{"id":"{newer_id}","launch":"B","stream":"p/s","created_at":200}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            q.join(format!("{other_id}.json")),
+            format!(r#"{{"id":"{other_id}","launch":"C","stream":"p/other","created_at":50}}"#),
+        )
+        .unwrap();
+        let newer_req = crate::model::ShellRequest {
+            id: newer_id.clone(),
+            launch: "B".into(),
+            stream: "p/s".into(),
+            created_at: 200,
+            ..Default::default()
+        };
+        let read = super::read_shell_requests_in(&dir);
+        assert_eq!(
+            read.iter()
+                .find(|r| r.stream == "p/s")
+                .map(|r| r.id.as_str()),
+            Some(newer_id.as_str()),
+            "read_shell_requests must return the newest request per stream"
+        );
+        assert!(super::claim_shell_request_in(&dir, &newer_req));
+        assert!(!q.join(format!("{newer_id}.json")).exists());
+        assert!(
+            !q.join(format!("{older_id}.json")).exists(),
+            "older superseded request for same stream must be removed on claim"
+        );
+        assert!(
+            q.join(format!("{other_id}.json")).exists(),
+            "other stream's pending request must stay intact"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

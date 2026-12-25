@@ -147,6 +147,8 @@ pub struct HarnessConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_like: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_like: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_like: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_like: Option<bool>,
@@ -227,6 +229,7 @@ impl HarnessConfig {
         self.binary.is_none()
             && self.extra_args.is_empty()
             && self.claude_like.is_none()
+            && self.agy_like.is_none()
             && self.opencode_like.is_none()
             && self.gemini_like.is_none()
             && self.pi_like.is_none()
@@ -336,6 +339,8 @@ impl FilesConfig {
 pub const DEFAULT_VOICE_PROVIDER: &str = "openrouter";
 pub const DEFAULT_VOICE_MODEL_OPENROUTER: &str = "google/gemini-3.8-flash";
 pub const DEFAULT_VOICE_MODEL_GEMINI: &str = "gemini-2.5-flash";
+pub const DEFAULT_VOICE_MODEL_WHISPER_LOCAL: &str = "whisper-1";
+pub const DEFAULT_VOICE_WHISPER_URL: &str = "http://127.0.0.1:2023/v1/audio/transcriptions";
 pub const DEFAULT_VOICE_LANGUAGE: &str = "auto";
 pub const DEFAULT_VOICE_MAX_SECS: u32 = 120;
 
@@ -346,14 +351,14 @@ pub struct VoiceConfig {
         deserialize_with = "deserialize_bool_or_true"
     )]
     pub enabled: bool,
-    /// `"openrouter"` (default) or `"gemini"` (direct Google Gemini API).
+    /// `"openrouter"` (default), `"gemini"` (direct Google Gemini API), or `"whisper-local"` (local OpenAI-compatible STT).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_opt_string"
     )]
     pub provider: Option<String>,
-    /// Model ID, e.g. `google/gemini-3.8-flash` or `gemini-2.5-flash`.
+    /// Model ID, e.g. `google/gemini-3.8-flash`, `gemini-2.5-flash`, or `whisper-1`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -374,6 +379,13 @@ pub struct VoiceConfig {
         deserialize_with = "deserialize_opt_string"
     )]
     pub api_key: Option<String>,
+    /// Optional OpenAI-compatible transcription endpoint for `"whisper-local"` (falls back to `$WHISPER_URL` or `http://127.0.0.1:2023/v1/audio/transcriptions`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string"
+    )]
+    pub whisper_url: Option<String>,
     /// Language hint: `"auto"` (Arabic + English code-switching), `"en"`, `"ar-EG"`, or custom.
     #[serde(
         default,
@@ -417,6 +429,7 @@ impl Default for VoiceConfig {
             model: None,
             vocab_model: None,
             api_key: None,
+            whisper_url: None,
             language: None,
             vocabulary: None,
             input_device: None,
@@ -438,6 +451,7 @@ impl VoiceConfig {
             && self.model.is_none()
             && self.vocab_model.is_none()
             && self.api_key.is_none()
+            && self.whisper_url.is_none()
             && self.language.is_none()
             && self.vocabulary.is_none()
             && self.input_device.is_none()
@@ -454,8 +468,31 @@ impl VoiceConfig {
             .as_deref()
         {
             Some("gemini") | Some("google") => "gemini",
+            Some("whisper-local") | Some("whisper") | Some("local") => "whisper-local",
             _ => DEFAULT_VOICE_PROVIDER,
         }
+    }
+
+    pub fn requires_api_key(&self) -> bool {
+        self.effective_provider() != "whisper-local"
+    }
+
+    pub fn effective_whisper_url(&self) -> String {
+        if let Some(u) = self
+            .whisper_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return u.to_string();
+        }
+        if let Ok(u) = std::env::var("WHISPER_URL") {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        DEFAULT_VOICE_WHISPER_URL.to_string()
     }
 
     pub fn effective_model(&self) -> String {
@@ -467,10 +504,10 @@ impl VoiceConfig {
         {
             return m.to_string();
         }
-        if self.effective_provider() == "gemini" {
-            DEFAULT_VOICE_MODEL_GEMINI.to_string()
-        } else {
-            DEFAULT_VOICE_MODEL_OPENROUTER.to_string()
+        match self.effective_provider() {
+            "gemini" => DEFAULT_VOICE_MODEL_GEMINI.to_string(),
+            "whisper-local" => DEFAULT_VOICE_MODEL_WHISPER_LOCAL.to_string(),
+            _ => DEFAULT_VOICE_MODEL_OPENROUTER.to_string(),
         }
     }
 
@@ -498,6 +535,9 @@ impl VoiceConfig {
             .filter(|s| !s.is_empty())
         {
             return Some((k.to_string(), "config"));
+        }
+        if self.effective_provider() == "whisper-local" {
+            return None;
         }
         if self.effective_provider() == "gemini" {
             if let Ok(k) = std::env::var("GEMINI_API_KEY")
@@ -851,6 +891,7 @@ impl UserConfig {
             .iter()
             .filter(|(k, c)| {
                 (c.claude_like == Some(true)
+                    || c.agy_like == Some(true)
                     || c.opencode_like == Some(true)
                     || c.gemini_like == Some(true)
                     || c.pi_like == Some(true)
@@ -931,6 +972,13 @@ impl UserConfig {
         agent == "gemini"
     }
 
+    pub fn harness_is_agy_like(&self, agent: &str) -> bool {
+        if let Some(flag) = self.harnesses.get(agent).and_then(|c| c.agy_like) {
+            return flag;
+        }
+        agent == "agy"
+    }
+
     pub fn harness_is_pi_like(&self, agent: &str) -> bool {
         if let Some(flag) = self.harnesses.get(agent).and_then(|c| c.pi_like) {
             return flag;
@@ -948,7 +996,7 @@ impl UserConfig {
         {
             return Some(flag.to_string());
         }
-        if agent == "agy" || self.harness_is_gemini_like(agent) {
+        if self.harness_is_agy_like(agent) || self.harness_is_gemini_like(agent) {
             return Some("-i".to_string());
         }
         if self.harness_is_opencode_like(agent) {
@@ -1248,6 +1296,10 @@ pub fn harness_is_opencode_like(agent: &str) -> bool {
 
 pub fn harness_is_gemini_like(agent: &str) -> bool {
     with_config(|c| c.harness_is_gemini_like(agent))
+}
+
+pub fn harness_is_agy_like(agent: &str) -> bool {
+    with_config(|c| c.harness_is_agy_like(agent))
 }
 
 pub fn harness_is_pi_like(agent: &str) -> bool {

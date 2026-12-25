@@ -1,6 +1,8 @@
 # agent-desk (`desk`)
 
-A native Rust TUI cockpit and CLI for running multiple CLI coding agents (`claude`, `codex`, `gemini`, `opencode`, `pi`, `agy` (Antigravity), or any custom CLI harness) in parallel across multiple repositories — backed by `tmux` so every agent survives terminal closes, SSH drops, and restarts, from desktop or mobile (Termux over Tailscale).
+**Own the workspace. Swap the intelligence.**
+
+`agent-desk` is an open-source Rust TUI cockpit and CLI that runs cloud coding agents (`claude`, `codex`, `agy`, `gemini`, `opencode`, `pi`) and local GPU models together over standard `tmux`. Every stream survives terminal closes, SSH drops, and restarts, on desktop or mobile (Termux over Tailscale). Quit the TUI anytime (`Alt+Shift+Q`) and all `tmux` sessions keep running untouched.
 
 <p align="center">
   <img src="docs/assets/demo-cockpit.gif" alt="agent-desk cockpit demo: Quiet Linear fleet rail, clickable Markdown & code links, live Git Diff, read-only frosted skim preview, side-by-side split, Mission Control Wall, per-harness consumption limits, and Resume Past Chat" width="100%" />
@@ -8,15 +10,15 @@ A native Rust TUI cockpit and CLI for running multiple CLI coding agents (`claud
 
 ## Why
 
-Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs:
+Each AI CLI assumes it is the only agent you use, traps your work inside one provider's quota window, and ignores the local GPU on your desk. Running 4 to 10 coding agents across several repos quickly outgrows raw `tmux` tabs:
 
-- You lose track of which agent is waiting on input vs still running vs finished.
-- Switching terminals, phones, or rebooting loses your layout and session mapping.
-- Switching an active conversation between harnesses (for example Claude -> Codex or Gemini when one hits a rate limit) means manually writing a summary and restarting.
-- Agents that need a privileged or interactive command (`sudo`, `docker login`, `gh auth`, Windows UAC/`winget`) can't hand you a ready terminal in the right folder.
-- Coordinating peer streams across repos turns you into a human copy-paste courier.
+- You lose track of which agent is waiting on input, still working, or finished, especially across multiple connected devices.
+- Switching an active task between harnesses when a subscription tightens or you want a second opinion means writing a manual summary and restarting by hand.
+- Mixing cloud CLIs with local GPU models causes VRAM collisions unless something coordinates the local GPU slot.
+- Agents that need a privileged or interactive command (`sudo`, `docker login`, `gh auth`, Windows UAC/`winget`) need a clean companion terminal in the right folder.
+- Coordinating peer streams across repos turns you into a copy-paste courier.
 
-`agent-desk` puts a fast, keyboard-first cockpit (`desk-ui`) over standard tmux sessions without locking you in. Quit the TUI at any time (`Alt+Shift+Q`) and every agent keeps running untouched in tmux (`Alt+Enter` drops straight into raw tmux).
+`agent-desk` separates the workstream from the model provider. Your logins stay inside each official CLI on your own machine, and every session lives in plain `tmux` (`Alt+Enter` attaches directly to raw `tmux`).
 
 ## Features
 
@@ -24,29 +26,29 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
   - Hardened view isolation (`detach-on-destroy on` per `_desk_v_*` view + sync-time pane-ID tracking) ensures external `desk park`/`restore` never hijacks views even when your `~/.tmux.conf` sets `detach-on-destroy off`.
 - **Flexible project organization**: register (`Alt+N` with 2-step `Enter` mkdir confirmation or `Alt+m` from any field), reorder (`J`/`K` or `Shift+↑/↓` in Rail or Settings — `#1..#99` stream jump numbers follow your custom project order), color-code, and safely unregister projects (`x` on a project header or `desk project <name> --remove`, never deleting files on disk).
 - **Quiet Linear Fleet Rail & read-only skim preview**:
-  - Streams needing you (pending shell request, held question, or newly finished turn) surface cleanly at the top under `NEEDS YOU`, with a left-aligned semantic status gutter (`●` ask, `◐` working, `✓` done, `◌` parked), subtle `⌘` / `✉` cues, and a built-in sonar chime (distinct tones for finished vs waiting, cross-instance deduped, routed to Android over SSH bridge, muteable via `Alt+p` or `config.json`).
+  - Streams needing you (pending shell request, held question, or newly finished turn) surface at the top under `NEEDS YOU`, with a left-aligned status gutter (`●` ask, `◐` working, `✓` done, `◌` parked), subtle `⌘` / `✉` cues, and a built-in sonar chime (distinct tones for finished vs waiting, active-client lease across multiple connected devices so chimes and auto-seen follow whichever device you are actively using, routed to Android over SSH bridge, muteable via `Alt+p` or `config.json`).
   - Press `Alt+b` and arrow through the rail (`↑`/`↓`) to **skim** running streams live with a slate-grey preview overlay without marking unread streams as read. Press `Esc` to snap back to your active stream, or `Enter` to open.
 - **Cross-stream peer talk (`handoff send --reply|--ask`, `desk reply`)**:
   - Ask another stream for a bounded task (`--reply`) or a no-edit answer (`--ask`). Read-only behavior relies on the receiving agent. Use `desk reply --request ID "answer"` when more than one request is waiting.
   - Peer conversations allow one request and one reply. The Inspector shows pending work. Press `X` to cancel while it is still pending. An idle stream or a standalone send may receive the message immediately.
 - **Embedded multilingual Voice Notes (`F6` / `Ctrl+Space m`)**:
-  - Push-to-talk voice transcription straight into the active agent prompt via Gemini (OpenRouter or Google AI Studio), tuned for verbatim multilingual code-switching with a 16-bit PCM silence gate.
+  - Push-to-talk voice transcription into the active agent prompt via local OpenAI-compatible Whisper (`provider: "whisper-local"`, `whisper_url`, keeping audio completely on your machine) or Gemini (OpenRouter or Google AI Studio), tuned for verbatim multilingual code-switching with a 16-bit PCM silence gate.
   - Works on Linux (PulseAudio/ALSA), macOS (AVFoundation), WSL2 (native Windows DirectShow mic via `ffmpeg.exe` + live **Input device** picker in `Settings -> [5] Voice`), and Android Termux (`termux-microphone-record`).
-- **Mobile & Termux SSH companion (`<85` cols)**:
-  - Automatic edge-to-edge compact layout with 1-tap top-bar `≡ Streams` & `● Next` buttons and a zero-SIGWINCH bottom Fleet overlay drawer.
+- **Mobile & handheld SSH companion (`<85` cols)**:
+  - Automatic edge-to-edge compact layout with a tappable top-bar `Streams`/`Zen` toggle and `● Next` button, forgiving touch sidebar-border drag, and a zero-SIGWINCH bottom Fleet overlay drawer.
   - The optional Termux bridge opens links and fetches screenshots over SSH. Pair the device with `scripts/termux-setup.sh`. Share uploads require an explicit destination.
 - **Resume past chats into Desk (`Alt+o` / `desk chats` / `desk adopt`)**:
   - Browse and filter saved conversations across **Claude Code**, **Antigravity (`agy`)**, **Codex**, **Gemini CLI**, and **Pi** by project or keyword, customize the stream name or compatible harness, and resume any past session straight into a persistent Desk stream.
 - **Multi-pane cockpit**:
-  - Focus mode, Side-by-side (`Alt+\`, up to 3 live PTYs), Top/Bottom split (`Alt+-`), Zen zoom (`Alt+z`), and a live multi-terminal **Mission Control Wall** (`Alt+w`).
+  - Focus mode, Side-by-side (`Alt+\`, up to 3 live PTYs), Top/Bottom split (`Alt+-`), Zen zoom (`Alt+z`, hiding bottom shortcut guides and outer borders; Focus mode also hides them on compact/short screens), and a live multi-terminal **Mission Control Wall** (`Alt+w`).
   - Right Inspector (`Alt+i`) with live Git status, clickable `CHANGED DOCS`, Held Question cards (`1–9` answer, `x` dismiss), Queued Directive cards (`X` cancel), unified diff, and recent commits (`Alt+d`).
-  - Per-stream **Companion Shell** drawer (`Alt+t`) opening in the active stream's working directory — plus `desk shell --windows` (`-W`) on WSL2 to stage native Windows PowerShell commands (`winget`, UAC elevation).
+  - Per-stream **Companion Shell** drawer (`Alt+t`) opening in the active stream's working directory, plus `desk shell --windows` (`-W`) on WSL2 to run or stage native Windows PowerShell commands (`winget`, UAC elevation).
 - **Safe agent-triggered companion terminal (`desk shell`)**:
-  - Agents can request a human-operated terminal via `desk shell --cmd "..." --note "..."` (or the `open_terminal` MCP tool).
-  - Commands stay in a banner until you press `Alt+y` or click Paste. Check that the shell is ready and its input line is empty. Review the command before pressing Enter.
-- **Cross-harness handoff (`desk switch`) & per-harness consumption (`desk usage` / `Alt+u`)**:
-  - Hand a stream cleanly between `claude`, `codex`, `agy`, and custom `claude_like` harnesses with a generated handoff summary and optional note (`Alt+s`).
-  - Live usage table and top-bar pills across harnesses (automatically probes every ~2 min and preserves last-good readings on transient errors), plus exclusive local-GPU slot tracking and HTTP `health_url` offline warnings on stopped/parked Stage cards.
+  - Agents can request a human-operated terminal via `desk shell --cmd "..." --note "..."` (or the `open_terminal` MCP tool, which is always staging-only).
+  - By default, commands stay in a banner until you press `Alt+y` or click Paste, check the prompt is empty, and press Enter. For non-sensitive commands, the CLI also supports `--run` (auto-paste + Enter once the prompt is ready, blocking `sudo`, `git push`, `rm -rf`, and similar sensitive commands) and `--close` (auto-close the drawer after confirmed `--on-done`/`--expect` output delivery).
+- **Cross-harness handoff (`desk switch` / `desk fork`) & live consumption (`desk usage` / `Alt+u`)**:
+  - Hand off or branch a stream between `claude`, `codex`, `agy`, and custom `claude_like` / `agy_like` harnesses using an inspectable local Markdown handoff digest (`Alt+s`).
+  - Live usage table and top-bar pills across Claude (`get_usage`), Codex (`codex app-server` `account/rateLimits/read`), and Gemini (`agy /usage`), plus shared-plan tracking for custom `agy_like`/`claude_like`/`codex_like` harnesses, exclusive local-GPU slot scheduling, and HTTP `health_url` status checks.
 - **Terminal polish & clickable links/images**:
   - Clickable HTTP/HTTPS URLs (including indented soft-wrapped URLs across narrow mobile rows), image files (`.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.svg`), Markdown docs (`.md` highlighted in mint), and relative/absolute code & text files (`:line` and `#L42-L55` anchors).
   - Live tmux copy-mode guard: shows a coral `SCROLLING (copy-mode · type or q to return)` Stage badge and automatically cancels copy-mode via `tmux send-keys -X cancel` on typing/paste so input is never silently swallowed.
@@ -56,7 +58,7 @@ Running 4–10 coding agents across several repos quickly outgrows raw tmux tabs
 
 ## Peer-Stream Talk, Voice Notes & Project Setup
 
-Delegate read-only questions (`--ask`) or bounded tasks (`--reply`) across streams with a hard `hop <= 2` guard and cancellation for pending requests in Inspector Overview, configure embedded multilingual Gemini voice notes (`Settings -> [5] Voice`), and register new projects with 2-step `Enter` mkdir confirmation (`Alt+N`).
+Delegate read-only questions (`--ask`) or bounded tasks (`--reply`) across streams with a hard `hop <= 2` guard and cancellation for pending requests in Inspector Overview, configure embedded local Whisper or Gemini voice notes (`Settings -> [5] Voice`), and register new projects with 2-step `Enter` mkdir confirmation (`Alt+N`).
 
 <p align="center">
   <img src="docs/assets/demo-peer-voice.gif" alt="agent-desk peer-stream talk, queued directive cancel, voice notes settings, and New Project mkdir confirmation demo" width="100%" />
@@ -181,7 +183,7 @@ desk ui
 | `Alt+n` / `Alt+N` | New stream or, in an empty workspace, first project / New project |
 | `Alt+o` / `Ctrl+Space o` | Resume past chat (Claude, `agy`, Codex, Gemini CLI, Pi) into a Desk stream |
 | `Alt+r` / `F2` | Rename current stream live (zero agent restart) |
-| `Alt+s` | Switch harness (`claude` <-> `codex` <-> `agy` <-> custom `claude_like`) with handoff |
+| `Alt+s` | Switch harness (`claude` <-> `codex` <-> `agy` <-> custom `claude_like` / `agy_like`) with handoff |
 | `Alt+g` / `Ctrl+Space b` | Broadcast directive to stream, project, or all live streams |
 | `Alt+x` | Close modal (Park / Remove / End / Move) |
 | `Click` / `Ctrl+Click` | Open any URL (including wrapped mobile URLs), image, `.md` doc, or file path (`:line` / `#L42`) |
@@ -209,7 +211,7 @@ desk attach STREAM                                            # Attach raw tmux 
 desk send STREAM "message" [--interrupt]                      # Steer a running stream
 desk paste --stream STREAM "text"                           # Bracketed-paste without pressing Enter
 desk reply [--stream STREAM] "summary"                        # Reply to a peer --reply/--ask directive (hop 2/2)
-desk shell [--cmd "..."] [--note "..."] [--windows]           # Open companion shell (stages only; -W = PowerShell on WSL2)
+desk shell [--cmd "..."] [--note "..."] [--windows] [--run] [--close]  # Open companion shell (stages by default; --run executes non-sensitive cmds)
 desk usage [--json] [--refresh]                               # Per-harness consumption & limits
 desk switch STREAM --to codex [--note "..."]                  # Hand off conversation between harnesses
 desk fork STREAM --to codex [--worktree] [--note "..."]       # Branch conversation into a new stream (keeps source alive)
@@ -270,7 +272,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
     "save_samples": false,
     "auto_vocab": false,
     "model": "google/gemini-3.8-flash",
-    "languages": "en,ar"
+    "language": "auto"
   }
 }
 ```
@@ -281,9 +283,9 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 - **`project_order`**: Optional custom ordering of projects in the Rail and Settings (also editable live with `J`/`K` or `Shift+↑/↓`); when set, `#1..#99` stream jump numbers follow this project order.
 - **`project_colors`**: Optional palette overrides (`mint`, `blue`, `rose`, `amber`, `coral`, or `#RRGGBB`). Unlisted projects get a deterministic accent color.
 - **`agent_order`**: Optional custom ordering of harnesses in `Alt+n` / `Alt+s` (also reorderable live in `Alt+n` with `<`/`>` or `Shift+←/→`; press `d` on the Agent field to set `default_agent`).
-- **`harnesses.<name>`**: Override `extra_args`, `label`, or `tag` (up to 5 chars, e.g. `"⚡cl"`) on built-in harnesses, or plug in **any** CLI coding agent with declarative fields: `binary`, `prompt_flag` (e.g. `"-i"`, `"--prompt"`, `"--message"`), `resume_args` (e.g. `["--continue"]`, or `["--resume", "{conversation}"]` when paired with `claude_like: true` or `gemini_like: true`), `yolo_args`, `busy_pattern` (substring or `|`-separated footer hints), `switchable`, `env` (per-stream env vars), `wall_trim_bottom` (trailing lines to trim on Wall tiles), `claude_like` / `opencode_like` / `gemini_like` / `pi_like`, `exclusive_slot: "gpu"`, and `health_url`.
+- **`harnesses.<name>`**: Override `extra_args`, `label`, or `tag` (up to 5 chars, e.g. `"⚡cl"`) on built-in harnesses, or plug in any CLI coding agent with declarative fields: `binary`, `prompt_flag` (e.g. `"-i"`, `"--prompt"`, `"--message"`), `resume_args` (e.g. `["--continue"]`, or `["--resume", "{conversation}"]` when paired with `claude_like: true` or `gemini_like: true`), `yolo_args`, `busy_pattern` (substring or `|`-separated footer hints), `switchable`, `env` (per-stream env vars), `wall_trim_bottom` (trailing lines to trim on Wall tiles), `claude_like` / `agy_like` / `opencode_like` / `gemini_like` / `pi_like`, `exclusive_slot: "gpu"`, and `health_url`.
 - **`sound`**: Optional subtle sonar notification bell when an agent finishes or waits for input (`enabled`, `volume`, and `background_only`). Plays via `paplay`/`pw-play`/`aplay` on Linux/WSL, `afplay` on macOS, or routes to Android over the Termux SSH bridge with zero external audio files.
-- **`voice`**: Embedded push-to-talk Gemini voice notes (`enabled`, `provider`: `openrouter` or `gemini`, `model`, `api_key` saved with `0600` perms or read from `OPENROUTER_API_KEY`/`GEMINI_API_KEY`, `input_device`, `languages`, `auto_send`, `max_duration_secs`).
+- **`voice`**: Embedded push-to-talk voice notes (`enabled`, `provider`: `whisper-local`, `openrouter`, or `gemini`, `whisper_url` for local OpenAI-compatible Whisper servers, `model`, `api_key` saved with `0600` perms or read from `OPENROUTER_API_KEY`/`GEMINI_API_KEY`, `input_device`, `language`, `auto_send`, `max_seconds`).
 - **`update_check`**: Optional 24h cached GitHub release check (defaults to `true`, never auto-installs; disable with `"update_check": false` in `config.json`, via Settings `Alt+,`, or `DESK_NO_UPDATE_CHECK=1`). Run `desk update` when you want to upgrade.
 - **Safe by default**: Agents never launch with permission-bypass flags unless you explicitly pass `--yolo` on `desk new` or add flags to `extra_args` in your own `config.json`.
 
@@ -298,7 +300,7 @@ Everything personal or environment-specific lives in `~/.config/desk/config.json
 
 | Feature | Recipient and inputs | Local storage |
 | --- | --- | --- |
-| Voice recording | The selected provider receives audio and the prompt, including vocabulary hints. OpenRouter routes requests to the chosen model. Direct Gemini uses Google. | `voice.save_samples` defaults to false. Enabling it retains up to five recordings plus transcripts and diagnostics. Use `desk voice clear` to remove saved samples. |
+| Voice recording | `whisper-local` sends audio and optional vocabulary hints to your configured `whisper_url` endpoint (for example `http://127.0.0.1:2023/v1/audio/transcriptions`). Cloud providers (`openrouter` or `gemini`) receive audio and the prompt, including vocabulary hints. | `voice.save_samples` defaults to false. Enabling it retains up to five recordings plus transcripts and diagnostics. Use `desk voice clear` to remove saved samples. |
 | Project vocabulary | `desk voice vocab PROJECT --refresh` sends project metadata, instructions, filenames and commit subjects to OpenRouter. `voice.auto_vocab` enables background refresh. Both require an OpenRouter key. | Vocabulary terms stay in the Desk state directory. Auto-refresh is off by default. |
 | Companion shell | A requested watch can forward command output to the stream's agent and its provider. `Alt+e` can also send visible output. Treat the output as shared even when redaction is enabled. | Check the prompt is empty before pasting. Editing a staged command before Enter cancels its watch. Automatic sharing requires a staged command and an integrated shell. Desk withholds automatic output unless it sees the same agent launch idle. Use `Alt+e` when the agent is ready. Avoid secrets in watched output. |
 | Connected handoff | `DESK_HANDOFF_SUMMARY=1` lets DeepSeek via OpenRouter summarize the transcript digest, questions, errands and a reminder to review pending directives. Otherwise Desk builds a local handoff. | The Markdown handoff persists under `handoffs/`. |
@@ -316,8 +318,15 @@ Provider retention depends on your account and provider settings. Removing local
 | Raw `tmux` | Manual windows/panes | Manual | No | Manual panes | Manual | Raw SSH |
 | `claude-squad` | TUI over tmux + git worktrees | Claude / Codex / Aider | Pane preview | Single preview | No | No |
 | `aoe` (Agent of Empires) | TUI over tmux + sandboxes | Multi-agent | Pane preview | Single preview | No | No |
-| **`agent-desk`** | Native Rust cockpit over tmux | `claude`, `codex`, `agy`, `opencode`, `gemini`, `pi`, custom | Read-only frosted skim (preserves unread) | 2–3 live splits + live Wall + Git diff | Staged shell (`desk shell` + WSL PowerShell), `desk switch`, peer `handoff`/`desk reply` (`hop <= 2`) | Compact Termux layout, Tailscale HTTPS links, `Alt+v` screenshot pull, `F6` Gemini voice notes |
+| **`agent-desk`** | Native Rust cockpit over tmux | `claude`, `codex`, `agy`, `opencode`, `gemini`, `pi`, custom | Read-only frosted skim (preserves unread) | 2–3 live splits + live Wall + Git diff | Staged/guarded shell (`desk shell` + WSL PowerShell), `desk switch`, peer `handoff`/`desk reply` (`hop <= 2`) | Compact Termux layout, Tailscale HTTPS links, `Alt+v` screenshot pull, `F6` local Whisper or Gemini voice notes |
 
-## License
+## Planned Native Mobile App & Team Rollouts
 
-Built by [Karim Mesallam](https://karimmesallam.com) · [MIT License](LICENSE)
+The CLI, Rust TUI, `tmux` cockpit, local GPU scheduling, local handoffs, companion shell, and Termux SSH view in this repository are MIT open source.
+
+- **Native iOS & Android App (planned):** Zero-login remote cockpit paired with `desk pair` QR codes over Direct/Tailscale or an end-to-end encrypted relay where credentials, source code, and prompts stay on your machine. Join the waitlist at [agent-desk.sh](https://agent-desk.sh).
+- **For Engineering Teams:** Fixed-scope hybrid multi-agent rollouts and provider-continuity audits via [karimmesallam.com](https://karimmesallam.com).
+
+## Contributing & License
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Built by [Karim Mesallam](https://karimmesallam.com) · [MIT License](LICENSE).

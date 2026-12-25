@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -233,6 +234,140 @@ fn temp_path(path: &std::path::Path) -> PathBuf {
     ))
 }
 
+/// Exclusive audio-chime lease window (3 minutes): while another Desk client had real human
+/// input more recently within this window, idle clients stay silent. Once all clients have been
+/// idle for >= 3 minutes (e.g. walking out the door with a tablet/handheld), all connected
+/// clients fall back to notifying so urgent completions are never missed.
+pub const ACTIVE_CLIENT_LEASE_MS: u64 = 180_000;
+
+/// Maximum local inactivity window (60 seconds) during which a focused, lease-holding client may
+/// passively auto-`mark_seen` newly completed turns on the active stream. Prevents idle mobile/SSH
+/// terminals (which never emit `FocusLost` when locked) or unattended desktops from silently
+/// clearing `ATTENTION` / `Needs you` badges.
+pub const AUTO_MARK_SEEN_IDLE_MS: u64 = 60_000;
+
+/// Debounce interval for updating the shared active-client lease file on rapid input.
+pub const ACTIVE_CLIENT_TOUCH_DEBOUNCE_MS: u64 = 1_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveClientLease {
+    pub client_id: String,
+    pub updated_at_ms: u64,
+}
+
+pub fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn new_client_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLIENT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("pid-{}-{}-{seq}", std::process::id(), unix_now_ms())
+}
+
+pub fn active_client_path() -> PathBuf {
+    desk_home().join("active-client.json")
+}
+
+fn write_private_nosync(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(err) = file.write_all(data) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn read_active_client_at(path: &Path) -> Option<ActiveClientLease> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ActiveClientLease>(&s).ok())
+        .filter(|l| !l.client_id.is_empty())
+}
+
+pub fn write_active_client_at(path: &Path, client_id: &str, now_ms: u64) {
+    let lock_path = path.with_extension("lock");
+    let Ok(_guard) = lock_file(&lock_path) else {
+        return;
+    };
+    let lease = ActiveClientLease {
+        client_id: client_id.to_string(),
+        updated_at_ms: now_ms,
+    };
+    let partial = temp_path(path);
+    if let Ok(json) = serde_json::to_string(&lease)
+        && write_private_nosync(&partial, format!("{json}\n").as_bytes()).is_ok()
+        && std::fs::rename(&partial, path).is_err()
+    {
+        let _ = std::fs::remove_file(&partial);
+    }
+}
+
+/// Release the shared active-client lease on clean exit ONLY if `client_id` currently owns it,
+/// so closing an idle device never clears another active device's lease.
+pub fn release_active_client_at(path: &Path, client_id: &str) {
+    let lock_path = path.with_extension("lock");
+    let Ok(_guard) = lock_file(&lock_path) else {
+        return;
+    };
+    if read_active_client_at(path).is_some_and(|cur| cur.client_id == client_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Returns true if `my_id` is allowed to ring notification chimes right now:
+/// - No active lease recorded yet, OR
+/// - `my_id` holds the lease, OR
+/// - The lease holder has been inactive for at least `lease_ms` (fallback to all clients).
+pub fn is_active_client_for_chime(
+    lease: Option<&ActiveClientLease>,
+    my_id: &str,
+    now_ms: u64,
+    lease_ms: u64,
+) -> bool {
+    let Some(cur) = lease else {
+        return true;
+    };
+    cur.client_id == my_id || now_ms.saturating_sub(cur.updated_at_ms) >= lease_ms
+}
+
+/// Returns true if `my_id` may passively auto-`mark_seen` an incoming completion on its active
+/// stream: requires focused terminal, recent local human input (`< seen_idle_ms`), AND that no
+/// other client holds a fresher active lease.
+pub fn can_auto_mark_seen(
+    lease: Option<&ActiveClientLease>,
+    my_id: &str,
+    last_local_input_ms: u64,
+    terminal_focused: bool,
+    now_ms: u64,
+    lease_ms: u64,
+    seen_idle_ms: u64,
+) -> bool {
+    if !terminal_focused {
+        return false;
+    }
+    if last_local_input_ms == 0 || now_ms.saturating_sub(last_local_input_ms) >= seen_idle_ms {
+        return false;
+    }
+    if let Some(cur) = lease
+        && cur.client_id != my_id
+        && now_ms.saturating_sub(cur.updated_at_ms) < lease_ms
+    {
+        return false;
+    }
+    true
+}
+
 fn state_path() -> PathBuf {
     desk_home().join("cockpit.json")
 }
@@ -378,5 +513,136 @@ mod tests {
         let (rs5, newly5) = reconcile_running(&rs4, &streams, 405);
         assert_eq!(newly5, vec!["acme/web".to_string()]);
         assert!(rs5.interrupted.contains_key("acme/web"));
+    }
+
+    #[test]
+    fn active_client_lease_routes_chimes_and_blocks_idle_tablet_mark_seen() {
+        let dir =
+            std::env::temp_dir().join(format!("desk-active-lease-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("active-client.json");
+
+        let t0 = 1_000_000_u64;
+        // 1) Tablet attached earlier at t0 - 120s (idle since, mobile terminal stays terminal_focused=true).
+        let tablet_last_input = t0 - 120_000;
+        write_active_client_at(&path, "tablet", tablet_last_input);
+
+        // 2) Computer receives real input at t0 - 10s -> claims the active lease!
+        let pc_last_input = t0 - 10_000;
+        write_active_client_at(&path, "pc", pc_last_input);
+        let lease = read_active_client_at(&path);
+        assert_eq!(lease.as_ref().map(|l| l.client_id.as_str()), Some("pc"));
+
+        // Computer chimes & may auto-mark-seen when focused; idle tablet MUST do neither!
+        assert!(is_active_client_for_chime(
+            lease.as_ref(),
+            "pc",
+            t0,
+            ACTIVE_CLIENT_LEASE_MS
+        ));
+        assert!(!is_active_client_for_chime(
+            lease.as_ref(),
+            "tablet",
+            t0,
+            ACTIVE_CLIENT_LEASE_MS
+        ));
+        assert!(can_auto_mark_seen(
+            lease.as_ref(),
+            "pc",
+            pc_last_input,
+            true,
+            t0,
+            ACTIVE_CLIENT_LEASE_MS,
+            AUTO_MARK_SEEN_IDLE_MS
+        ));
+        assert!(!can_auto_mark_seen(
+            lease.as_ref(),
+            "tablet",
+            tablet_last_input,
+            true,
+            t0,
+            ACTIVE_CLIENT_LEASE_MS,
+            AUTO_MARK_SEEN_IDLE_MS
+        ));
+        // Even if tablet WAS touched 20s ago, PC's newer lease at t0-10s blocks tablet from stealing mark_seen!
+        assert!(!can_auto_mark_seen(
+            lease.as_ref(),
+            "tablet",
+            t0 - 20_000,
+            true,
+            t0,
+            ACTIVE_CLIENT_LEASE_MS,
+            AUTO_MARK_SEEN_IDLE_MS
+        ));
+
+        // 3) User switches to Chrome on PC (terminal_focused=false) at t0+5s:
+        //    PC still rings chimes, does NOT auto-mark-seen, tablet stays silent!
+        let t_chrome = t0 + 5_000;
+        assert!(is_active_client_for_chime(
+            lease.as_ref(),
+            "pc",
+            t_chrome,
+            ACTIVE_CLIENT_LEASE_MS
+        ));
+        assert!(!can_auto_mark_seen(
+            lease.as_ref(),
+            "pc",
+            pc_last_input,
+            false,
+            t_chrome,
+            ACTIVE_CLIENT_LEASE_MS,
+            AUTO_MARK_SEEN_IDLE_MS
+        ));
+        assert!(!is_active_client_for_chime(
+            lease.as_ref(),
+            "tablet",
+            t_chrome,
+            ACTIVE_CLIENT_LEASE_MS
+        ));
+
+        // 4) User walks out the door and > 3 min pass with no input anywhere:
+        //    lease expires -> BOTH tablet and PC fall back to chiming, and NEITHER auto-marks seen!
+        let t_away = pc_last_input + ACTIVE_CLIENT_LEASE_MS + 1_000;
+        assert!(is_active_client_for_chime(
+            lease.as_ref(),
+            "tablet",
+            t_away,
+            ACTIVE_CLIENT_LEASE_MS
+        ));
+        assert!(is_active_client_for_chime(
+            lease.as_ref(),
+            "pc",
+            t_away,
+            ACTIVE_CLIENT_LEASE_MS
+        ));
+        assert!(!can_auto_mark_seen(
+            lease.as_ref(),
+            "tablet",
+            tablet_last_input,
+            true,
+            t_away,
+            ACTIVE_CLIENT_LEASE_MS,
+            AUTO_MARK_SEEN_IDLE_MS
+        ));
+        assert!(!can_auto_mark_seen(
+            lease.as_ref(),
+            "pc",
+            pc_last_input,
+            true,
+            t_away,
+            ACTIVE_CLIENT_LEASE_MS,
+            AUTO_MARK_SEEN_IDLE_MS
+        ));
+
+        // 5) Closing idle tablet does NOT clear PC's lease; closing PC DOES release PC's lease!
+        release_active_client_at(&path, "tablet");
+        assert_eq!(
+            read_active_client_at(&path).map(|l| l.client_id),
+            Some("pc".to_string())
+        );
+        release_active_client_at(&path, "pc");
+        assert_eq!(read_active_client_at(&path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

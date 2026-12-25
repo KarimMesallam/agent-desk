@@ -303,6 +303,8 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let settings_btn_w: usize = if show_settings_btn { 4 } else { 0 };
     let mut mobile_rail_offset: u16 = 0;
     let mut mobile_rail_w: u16 = 0;
+    let mut zen_btn_offset: u16 = 0;
+    let mut zen_btn_w: u16 = 0;
     let mut mobile_next_offset: u16 = 0;
     let mut mobile_next_w: u16 = 0;
 
@@ -395,6 +397,25 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 }),
         ));
     } else {
+        if state.mode == WorkspaceMode::Zen {
+            let rail_lbl = " ≡ Streams ";
+            mobile_rail_offset = right.iter().map(|s| s.content.chars().count() as u16).sum();
+            mobile_rail_w = rail_lbl.chars().count() as u16;
+            right.push(Span::styled(
+                rail_lbl,
+                Style::default().fg(theme::TEXT).bg(theme::RAISED),
+            ));
+            right.push(Span::raw(" "));
+        } else if state.mode != WorkspaceMode::Wall {
+            let zen_lbl = " ↗ Zen ";
+            zen_btn_offset = right.iter().map(|s| s.content.chars().count() as u16).sum();
+            zen_btn_w = zen_lbl.chars().count() as u16;
+            right.push(Span::styled(
+                zen_lbl,
+                Style::default().fg(theme::TEXT).bg(theme::RAISED),
+            ));
+            right.push(Span::raw(" "));
+        }
         let live_span = if state.fleet.desk_connected {
             Span::styled("│ ● live ", Style::default().fg(theme::MINT))
         } else {
@@ -444,6 +465,16 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         state.hit_regions.push(HitRegion {
             rect: Rect::new(rx, area.y, mobile_rail_w, 1),
             target: ClickTarget::TopBarToggleRail,
+        });
+    }
+    if zen_btn_w > 0 {
+        let zx = area
+            .x
+            .saturating_add((left_len + pad) as u16)
+            .saturating_add(zen_btn_offset);
+        state.hit_regions.push(HitRegion {
+            rect: Rect::new(zx, area.y, zen_btn_w, 1),
+            target: ClickTarget::TopBarToggleZen,
         });
     }
     if mobile_next_w > 0 {

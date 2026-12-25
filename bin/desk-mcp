@@ -137,6 +137,14 @@ TOOLS.append(
                     "type": "boolean",
                     "description": "When true, auto-deliver the command's output and exit code back to this stream once the command finishes.",
                 },
+                "windows": {
+                    "type": "boolean",
+                    "description": "On WSL2, open native Windows PowerShell instead of the WSL shell (stages without executing).",
+                },
+                "close": {
+                    "type": "boolean",
+                    "description": "When true, automatically close the companion shell after `on_done` or `expect` delivers output.",
+                },
             },
             "required": ["note"],
         },
@@ -243,18 +251,29 @@ def open_terminal(given: dict) -> dict:
     else:
         desk_bin = str(Path(__file__).resolve().with_name("desk"))
     argv = [desk_bin, "shell"]
-    if given.get("stream"):
-        argv.append(str(given["stream"]))
+    stream = given.get("stream")
+    if stream is not None and str(stream).strip():
+        stream_s = str(stream).strip()
+        if stream_s.startswith("-") or any(c.isspace() for c in stream_s):
+            return said("Invalid stream name.", True)
+    else:
+        stream_s = None
     if given.get("note"):
-        argv += ["--note", str(given["note"])]
+        argv.append(f"--note={given['note']}")
     if given.get("cmd"):
-        argv += ["--cmd", str(given["cmd"])]
+        argv.append(f"--cmd={given['cmd']}")
     if given.get("cwd"):
-        argv += ["--cwd", str(given["cwd"])]
+        argv.append(f"--cwd={given['cwd']}")
     if given.get("expect"):
-        argv += ["--expect", str(given["expect"])]
+        argv.append(f"--expect={given['expect']}")
     if given.get("on_done") is True:
         argv.append("--on-done")
+    if given.get("windows") is True:
+        argv.append("--windows")
+    if given.get("close") is True:
+        argv.append("--close")
+    if stream_s is not None:
+        argv += ["--", stream_s]
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False)
     except OSError as exc:

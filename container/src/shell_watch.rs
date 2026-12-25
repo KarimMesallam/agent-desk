@@ -24,6 +24,7 @@ pub struct ShellWatchSpec {
     pub expect: Option<String>,
     pub on_done: bool,
     pub staged: bool,
+    pub auto_run: bool,
 }
 
 impl ShellWatchSpec {
@@ -138,6 +139,15 @@ pub struct ShellStreamTracker {
     last_exit_code: Option<i32>,
     /// True while between `133;C` (or Enter) and `133;D`.
     in_command: bool,
+    /// True once the shell emitted `OSC 133;A` and is idle at a prompt ready for input.
+    prompt_ready: bool,
+    /// Remaining echoed command bytes + cursor to ignore after `--run` starts capturing before
+    /// `OSC 133;C` (handles wrapped ConPTY/terminal lines, multi-byte UTF-8, and bash `DEBUG` traps).
+    skip_echo_rem: Option<(Vec<u8>, usize)>,
+    /// True once all bytes of `skip_echo_rem` were matched and we are consuming its trailing `\r`/`\n`.
+    skip_echo_trailing_nl: bool,
+    /// True when the user has typed or pasted unsubmitted input since the last prompt/Enter.
+    user_dirty_prompt: bool,
     watch: Option<ActiveWatch>,
     ready_delivery: Option<ShellWatchDelivery>,
 }
@@ -150,6 +160,10 @@ impl Default for ShellStreamTracker {
             last_completed_output: String::new(),
             last_exit_code: None,
             in_command: false,
+            prompt_ready: false,
+            skip_echo_rem: None,
+            skip_echo_trailing_nl: false,
+            user_dirty_prompt: false,
             watch: None,
             ready_delivery: None,
         }
@@ -195,9 +209,49 @@ impl ShellStreamTracker {
         })
     }
 
+    pub fn is_prompt_ready(&self) -> bool {
+        self.prompt_ready && !self.in_command
+    }
+
+    pub fn is_in_command(&self) -> bool {
+        self.in_command
+    }
+
+    pub fn has_dirty_prompt(&self) -> bool {
+        self.user_dirty_prompt
+    }
+
+    pub fn mark_user_input(&mut self) {
+        self.user_dirty_prompt = true;
+    }
+
+    pub fn clear_user_dirty(&mut self) {
+        self.user_dirty_prompt = false;
+    }
+
+    /// Start tracking an `--run` command immediately (works for PowerShell, zsh, and bash even
+    /// when a user `DEBUG` trap suppresses `OSC 133;C`), skipping the echoed command text across
+    /// any terminal line wraps so `--expect` never false-matches the command itself.
+    pub fn notify_enter_auto_run(&mut self, cmd: &str) {
+        self.prompt_ready = false;
+        self.user_dirty_prompt = false;
+        self.cmd_buf.clear();
+        self.in_command = true;
+        let trimmed = cmd.trim();
+        self.skip_echo_rem = (!trimmed.is_empty()).then(|| (trimmed.as_bytes().to_vec(), 0));
+        self.skip_echo_trailing_nl = false;
+        if let Some(w) = self.watch.as_mut()
+            && matches!(w.phase, WatchPhase::WaitingForExec)
+        {
+            w.phase = WatchPhase::Capturing { via_enter: true };
+        }
+    }
+
     /// Fallback trigger when the user presses Enter in a shell without `OSC 133;C` preexec
     /// (e.g. PowerShell or `/bin/sh`). Ignored if `OSC 133;C` already started capture.
     pub fn notify_enter(&mut self) {
+        self.prompt_ready = false;
+        self.user_dirty_prompt = false;
         if !self.in_command {
             self.cmd_buf.clear();
             self.in_command = true;
@@ -350,7 +404,51 @@ impl ShellStreamTracker {
         if !self.in_command {
             return;
         }
-        let text = String::from_utf8_lossy(bytes);
+        let mut slice = bytes;
+        if self.skip_echo_rem.is_some() || self.skip_echo_trailing_nl {
+            let mut idx = 0usize;
+            while idx < slice.len() {
+                if let Some((rem_bytes, cursor)) = self.skip_echo_rem.as_mut() {
+                    let b = slice[idx];
+                    // Terminal wrapping (e.g. ConPTY at col 60-80) may insert `\r` / `\n` inside
+                    // the echoed command; ignore them while matching `rem_bytes`.
+                    if matches!(b, b'\r' | b'\n') {
+                        idx += 1;
+                        continue;
+                    }
+                    if rem_bytes.get(*cursor) == Some(&b) {
+                        *cursor += 1;
+                        idx += 1;
+                        if *cursor >= rem_bytes.len() {
+                            self.skip_echo_rem = None;
+                            self.skip_echo_trailing_nl = true;
+                        }
+                        continue;
+                    }
+                    // Mismatch (e.g. `stty -echo` jumped straight to real output): stop skipping
+                    // without dropping the current byte.
+                    self.skip_echo_rem = None;
+                    self.skip_echo_trailing_nl = false;
+                    break;
+                } else if self.skip_echo_trailing_nl {
+                    let b = slice[idx];
+                    if b == b'\r' {
+                        idx += 1;
+                        continue;
+                    }
+                    self.skip_echo_trailing_nl = false;
+                    if b == b'\n' {
+                        idx += 1;
+                    }
+                    break;
+                }
+            }
+            slice = &slice[idx..];
+        }
+        if slice.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(slice);
         self.cmd_buf.push_str(&text);
         if self.cmd_buf.len() > MAX_CAPTURE_BYTES {
             let mut cut = self.cmd_buf.len() - MAX_CAPTURE_BYTES;
@@ -392,10 +490,14 @@ impl ShellStreamTracker {
         match kind {
             "C" => {
                 // Command execution started: discard any prompt/staged echo and begin capturing.
+                self.prompt_ready = false;
+                self.skip_echo_rem = None;
+                self.skip_echo_trailing_nl = false;
                 self.cmd_buf.clear();
                 self.in_command = true;
                 if let Some(w) = self.watch.as_mut() {
                     if w.spec.staged
+                        && !w.spec.auto_run
                         && !matches!(w.phase, WatchPhase::Capturing { via_enter: true })
                     {
                         self.disarm_watch();
@@ -409,6 +511,9 @@ impl ShellStreamTracker {
                 let exit_code = parts.next().and_then(|c| c.trim().parse::<i32>().ok());
                 let was_running = self.in_command;
                 self.in_command = false;
+                self.skip_echo_rem = None;
+                self.skip_echo_trailing_nl = false;
+                self.user_dirty_prompt = false;
                 if was_running {
                     self.last_completed_output = self.cmd_buf.clone();
                     self.last_exit_code = exit_code;
@@ -468,20 +573,40 @@ impl ShellStreamTracker {
                 }
             }
             "A" => {
-                // New prompt drawn. If the user hit Enter on an empty line (no 133;C and no
-                // non-whitespace output), step back to WaitingForExec so idle prompts stay ignored.
-                if let Some(w) = self.watch.as_mut()
+                // New prompt drawn: shell is idle at a clean prompt. If the user hit Enter on an
+                // empty line (no 133;C and no non-whitespace output), step back to WaitingForExec.
+                // If an `--run` command errored before preexec (e.g. zsh syntax error emitting
+                // 133;A without 133;D), deliver/disarm instead of leaving the watch stuck.
+                let mut produced = false;
+                if let Some(w) = self.watch.as_ref()
                     && matches!(w.phase, WatchPhase::Capturing { via_enter: true })
-                    && self.cmd_buf.trim().is_empty()
                 {
-                    self.in_command = false;
-                    if w.spec.staged {
-                        self.disarm_watch();
-                    } else {
-                        w.phase = WatchPhase::WaitingForExec;
+                    if self.cmd_buf.trim().is_empty() {
+                        if w.spec.staged {
+                            self.disarm_watch();
+                        } else if let Some(w_mut) = self.watch.as_mut() {
+                            w_mut.phase = WatchPhase::WaitingForExec;
+                        }
+                    } else if w.spec.staged {
+                        let spec = self.watch.take().unwrap().spec;
+                        if spec.on_done {
+                            self.ready_delivery = Some(ShellWatchDelivery {
+                                request_id: spec.request_id,
+                                stream_id: spec.stream_id,
+                                matched_pattern: None,
+                                exit_code: None,
+                                output: self.cmd_buf.clone(),
+                            });
+                            produced = true;
+                        }
                     }
                 }
-                false
+                self.in_command = false;
+                self.prompt_ready = true;
+                self.skip_echo_rem = None;
+                self.skip_echo_trailing_nl = false;
+                self.user_dirty_prompt = false;
+                produced
             }
             _ => false,
         }
@@ -729,17 +854,24 @@ __desk_preexec() {
   __desk_in_cmd=1
   printf '\033]133;C\007'
 }
-__desk_precmd() {
+__desk_done() {
   local ec=$?
   if [ "$__desk_in_cmd" = 1 ]; then
     printf '\033]133;D;%d\007' "$ec"
     __desk_in_cmd=0
   fi
+  return $ec
+}
+__desk_mark_ready() {
   printf '\033]133;A\007'
 }
 autoload -Uz add-zsh-hook
 add-zsh-hook preexec __desk_preexec
-add-zsh-hook precmd __desk_precmd
+if (( ${#precmd_functions[@]} )); then
+  precmd_functions=(__desk_done "${precmd_functions[@]}" __desk_mark_ready)
+else
+  precmd_functions=(__desk_done __desk_mark_ready)
+fi
 "#;
     if std::fs::read_to_string(&path).ok().as_deref() != Some(SCRIPT) {
         let tmp = dir.join(format!("..zshrc.tmp.{}", std::process::id()));
@@ -764,6 +896,7 @@ mod tests {
             expect: Some("READY".into()),
             staged: true,
             on_done: false,
+            auto_run: false,
         };
         let mut tracker = ShellStreamTracker::default();
         let now = Instant::now();
@@ -792,6 +925,7 @@ mod tests {
             expect: Some("Slack accepted|AUTH_OK".into()),
             staged: false,
             on_done: false,
+            auto_run: false,
         });
 
         // Shell startup prompt + staging the command containing the exact expect text must NOT trigger!
@@ -843,6 +977,7 @@ mod tests {
             expect: Some("listening on *".into()),
             staged: false,
             on_done: false,
+            auto_run: false,
         });
 
         tracker.feed(
@@ -874,6 +1009,7 @@ mod tests {
             expect: None,
             staged: false,
             on_done: true,
+            auto_run: false,
         });
 
         // Startup 133;D/A before any command never triggers.
@@ -911,6 +1047,7 @@ mod tests {
             expect: None,
             staged: false,
             on_done: true,
+            auto_run: false,
         });
 
         // Split OSC 133;C and OSC 133;D;0 across arbitrary chunk boundaries, plus ST terminator.
@@ -943,6 +1080,7 @@ mod tests {
             expect: Some("Successfully installed".into()),
             staged: false,
             on_done: true,
+            auto_run: false,
         });
 
         assert_eq!(
@@ -971,6 +1109,169 @@ mod tests {
             .expect("win delivery");
         assert_eq!(d.matched_pattern.as_deref(), Some("Successfully installed"));
         assert_eq!(d.exit_code, Some(0));
+    }
+
+    #[test]
+    fn zsh_empty_enter_without_watch_does_not_wedge_in_command_and_auto_run_ignores_echo() {
+        let mut tracker = ShellStreamTracker::default();
+        let t0 = Instant::now();
+        // 1) Zsh empty Enter with no watch armed: 133;A (without 133;D) must restore prompt_ready!
+        tracker.feed(b"\x1b]133;A\x07% ", t0);
+        assert!(tracker.is_prompt_ready());
+        tracker.notify_enter();
+        assert!(tracker.is_in_command());
+        assert!(!tracker.is_prompt_ready());
+        tracker.feed(b"\r\n\x1b]133;A\x07% ", t0);
+        assert!(!tracker.is_in_command());
+        assert!(tracker.is_prompt_ready());
+
+        // 2) Bash WITH or WITHOUT user DEBUG trap (`133;C` present or absent): echoed command line
+        //    containing expect text must NOT match or disarm the watch!
+        let bash_cmd = "curl -fsS http://127.0.0.1 && echo READY_OK";
+        tracker.arm_watch(ShellWatchSpec {
+            request_id: "ar-bash".into(),
+            stream_id: "proj/app".into(),
+            expect: Some("READY_OK".into()),
+            staged: true,
+            on_done: true,
+            auto_run: true,
+        });
+        tracker.notify_enter_auto_run(bash_cmd);
+        tracker.feed(b"curl -fsS http://127.0.0.1 && echo READY_OK\r\n", t0);
+        assert!(tracker.watch_status().is_some());
+        assert!(
+            tracker
+                .take_ready_delivery(t0 + Duration::from_secs(1))
+                .is_none()
+        );
+        // Case 2a: standard bash emits 133;C before output
+        tracker.feed(b"\x1b]133;C\x07booting...\r\n", t0);
+        assert!(tracker.watch_status().is_some());
+        assert!(
+            tracker
+                .take_ready_delivery(t0 + Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(tracker.feed(b"READY_OK\r\n\x1b]133;D;0\x07\x1b]133;A\x07", t0));
+        let d = tracker
+            .take_ready_delivery(t0)
+            .expect("bash auto_run delivery");
+        assert_eq!(d.matched_pattern.as_deref(), Some("READY_OK"));
+        assert_eq!(d.exit_code, Some(0));
+
+        // Case 2b: bash with existing user DEBUG trap (no 133;C emitted!) STILL captures & delivers!
+        let trap_cmd = "echo trap_ok";
+        tracker.arm_watch(ShellWatchSpec {
+            request_id: "ar-bash-trap".into(),
+            stream_id: "proj/app".into(),
+            expect: None,
+            staged: true,
+            on_done: true,
+            auto_run: true,
+        });
+        tracker.notify_enter_auto_run(trap_cmd);
+        tracker.feed(
+            b"echo trap_ok\r\ntrap_ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07",
+            t0,
+        );
+        let d_trap = tracker
+            .take_ready_delivery(t0)
+            .expect("bash DEBUG-trap auto_run must still deliver without 133;C");
+        assert_eq!(d_trap.exit_code, Some(0));
+        assert_eq!(d_trap.output.trim(), "trap_ok");
+
+        // 3) PowerShell `--run --expect` with wrapped ConPTY echo across 2 lines: wrapped echo
+        //    containing `READY_OK` must NOT false-match when the command prints nothing!
+        let ps_cmd = "if (Test-Path C:\\missing) { Write-Output 'READY_OK' }";
+        tracker.arm_watch(ShellWatchSpec {
+            request_id: "ar-ps".into(),
+            stream_id: "proj/win".into(),
+            expect: Some("READY_OK".into()),
+            staged: true,
+            on_done: true,
+            auto_run: true,
+        });
+        tracker.notify_enter_auto_run(ps_cmd);
+        tracker.feed(
+            b"if (Test-Path C:\\missing) { Write-Ou\r\ntput 'READY_OK' }\r\n",
+            t0,
+        );
+        assert!(
+            tracker
+                .take_ready_delivery(t0 + Duration::from_secs(2))
+                .is_none(),
+            "wrapped PowerShell echo line must not false-match --expect"
+        );
+        assert!(tracker.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07PS C:\\> ", t0));
+        let d2 = tracker
+            .take_ready_delivery(t0)
+            .expect("ps on_done delivery");
+        assert_eq!(
+            d2.matched_pattern, None,
+            "echoed command text must not produce a matched_pattern"
+        );
+        assert_eq!(d2.exit_code, Some(0));
+
+        // 4) Non-ASCII UTF-8 echo (`café`) must advance byte-by-byte without false-matching!
+        let utf8_cmd = "echo \"café\" && false && echo READY_OK";
+        tracker.arm_watch(ShellWatchSpec {
+            request_id: "ar-utf8".into(),
+            stream_id: "proj/win".into(),
+            expect: Some("READY_OK".into()),
+            staged: true,
+            on_done: true,
+            auto_run: true,
+        });
+        tracker.notify_enter_auto_run(utf8_cmd);
+        tracker.feed(
+            "echo \"café\" && false && echo READY_OK\r\ncafé\r\n".as_bytes(),
+            t0,
+        );
+        assert!(
+            tracker
+                .take_ready_delivery(t0 + Duration::from_secs(2))
+                .is_none(),
+            "UTF-8 echo line must not desync cursor or false-match --expect"
+        );
+        assert!(tracker.feed(b"\x1b]133;D;1\x07\x1b]133;A\x07PS C:\\> ", t0));
+        let d3 = tracker
+            .take_ready_delivery(t0)
+            .expect("utf8 on_done delivery");
+        assert_eq!(d3.matched_pattern, None);
+        assert_eq!(d3.exit_code, Some(1));
+        assert_eq!(d3.output.trim(), "café");
+
+        // 5) Zsh syntax error before preexec emits 133;A without 133;D -> delivers & disarms!
+        let bad_cmd = "if ((";
+        tracker.arm_watch(ShellWatchSpec {
+            request_id: "ar-zsh-err".into(),
+            stream_id: "proj/app".into(),
+            expect: None,
+            staged: true,
+            on_done: true,
+            auto_run: true,
+        });
+        tracker.notify_enter_auto_run(bad_cmd);
+        assert!(tracker.feed(
+            b"if ((\r\nzsh: parse error near `\\n'\r\n\x1b]133;A\x07% ",
+            t0
+        ));
+        let d4 = tracker
+            .take_ready_delivery(t0)
+            .expect("zsh syntax error must deliver on 133;A");
+        assert!(d4.output.contains("parse error"));
+        assert!(tracker.watch_status().is_none());
+    }
+
+    #[test]
+    fn zsh_init_prepends_done_before_user_precmd_hooks() {
+        let dir = ensure_zsh_init_dir().expect("zsh init dir");
+        let content = std::fs::read_to_string(dir.join(".zshrc")).expect("read .zshrc");
+        assert!(content.contains("__desk_done()"));
+        assert!(content.contains("return $ec"));
+        assert!(content.contains(
+            "precmd_functions=(__desk_done \"${precmd_functions[@]}\" __desk_mark_ready)"
+        ));
     }
 
     #[test]

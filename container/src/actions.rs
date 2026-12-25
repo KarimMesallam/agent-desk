@@ -129,6 +129,7 @@ pub enum ActionCmd {
         stream_id: String,
         launch: Option<String>,
         text: String,
+        auto_watch: bool,
     },
     /// Refresh per-harness consumption (`desk usage --json [--refresh]`).
     RefreshUsage {
@@ -154,6 +155,13 @@ pub enum OpenTarget {
     Focus,
     Split,
     Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellDeliveryStatus {
+    Delivered,
+    AgentBusy,
+    Failed,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -182,6 +190,8 @@ pub struct ActionOutcome {
     pub paste_auto_send: bool,
     /// Clears `state.voice_transcribing` when a background voice transcription finishes.
     pub voice_done: bool,
+    /// Result of an `ActionCmd::DeliverShellOutput` attempt (drives busy-retry and `--close`).
+    pub shell_delivery_result: Option<(String, ShellDeliveryStatus)>,
 }
 
 pub fn desk_bin() -> String {
@@ -857,6 +867,7 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
             stream_id,
             launch,
             text,
+            auto_watch,
         } => {
             let mut args = vec!["send".into(), stream_id.clone()];
             if let Some(token) = launch {
@@ -864,10 +875,26 @@ fn execute(bin: &str, cmd: ActionCmd) -> ActionOutcome {
             }
             args.extend(["--".into(), text]);
             match run_desk(bin, &args) {
-                Ok(_) => ok_outcome(format!("⌘ Sent companion shell output to {stream_id}")),
-                Err(err) => {
-                    err_outcome(format!("Could not send shell output to {stream_id}: {err}"))
-                }
+                Ok(_) => ActionOutcome {
+                    ok: true,
+                    message: format!("⌘ Sent companion shell output to {stream_id}"),
+                    shell_delivery_result: auto_watch
+                        .then_some((stream_id, ShellDeliveryStatus::Delivered)),
+                    ..Default::default()
+                },
+                Err(err) if auto_watch && err.contains("Agent is busy") => ActionOutcome {
+                    ok: true,
+                    message: String::new(),
+                    shell_delivery_result: Some((stream_id, ShellDeliveryStatus::AgentBusy)),
+                    ..Default::default()
+                },
+                Err(err) => ActionOutcome {
+                    ok: false,
+                    message: format!("Could not send shell output to {stream_id}: {err}"),
+                    shell_delivery_result: auto_watch
+                        .then_some((stream_id, ShellDeliveryStatus::Failed)),
+                    ..Default::default()
+                },
             }
         }
         ActionCmd::MarkSeen(_) | ActionCmd::ConsumeShellRequest(_) => ActionOutcome {

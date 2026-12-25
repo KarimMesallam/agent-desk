@@ -23,6 +23,7 @@ import json
 import os
 import platform
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -189,13 +190,21 @@ def configured_harnesses() -> dict[str, dict]:
 
 
 def _family(flag: str) -> dict[str, str]:
-    return {name: str(spec.get("binary") or name)
-            for name, spec in configured_harnesses().items()
-            if spec.get(flag) or (flag == "pi_like" and name == "pi")}
+    return {
+        name: str(spec.get("binary") or name)
+        for name, spec in configured_harnesses().items()
+        if spec.get(flag)
+        or (flag == "pi_like" and name == "pi")
+        or (flag == "agy_like" and name == "agy")
+    }
 
 
 def claude_like_harnesses() -> dict[str, str]:
     return _family("claude_like")
+
+
+def agy_like_harnesses() -> dict[str, str]:
+    return _family("agy_like")
 
 
 def opencode_like_harnesses() -> dict[str, str]:
@@ -226,6 +235,7 @@ def screen_probed_harness(
     return (
         harness in BUSY_ON_SCREEN
         or harness in ("agy", "pi")
+        or bool(spec.get("agy_like"))
         or bool(spec.get("pi_like"))
         or bool(spec.get("opencode_like"))
         or bool(spec.get("gemini_like"))
@@ -247,6 +257,7 @@ def switchable_harnesses() -> tuple[str, ...]:
         for name, spec in configured_harnesses().items()
         if (
             spec.get("claude_like")
+            or spec.get("agy_like")
             or spec.get("opencode_like")
             or spec.get("gemini_like")
             or spec.get("pi_like")
@@ -262,6 +273,8 @@ def read_only_flags(agent: str) -> list[str]:
         return list(READ_ONLY[agent])
     if agent in claude_like_harnesses():
         return list(READ_ONLY["claude"])
+    if agent in agy_like_harnesses():
+        return list(READ_ONLY["agy"])
     if agent in gemini_like_harnesses():
         return list(READ_ONLY["gemini"])
     if agent in pi_like_harnesses():
@@ -576,9 +589,13 @@ def agent_command(
             "claude"
             if spec.get("claude_like")
             else (
-                "opencode"
-                if spec.get("opencode_like")
-                else ("gemini" if spec.get("gemini_like") else agent)
+                "agy"
+                if spec.get("agy_like")
+                else (
+                    "opencode"
+                    if spec.get("opencode_like")
+                    else ("gemini" if spec.get("gemini_like") else agent)
+                )
             )
         )
         yolo_extra = list(YOLO_ARGS.get(yolo_key, [])) if yolo else []
@@ -601,7 +618,7 @@ def agent_command(
         command = (
             [binary, "resume", conversation] if resume and conversation else [binary]
         )
-    elif agent == "agy":
+    elif agent == "agy" or spec.get("agy_like"):
         command = [binary]
         command += ["--conversation", conversation] if resume and conversation else []
         first = ["-i", prompt] if prompt else []
@@ -1102,7 +1119,7 @@ def _conversation_handoff_marker(agent: str, cid: str) -> tuple[str | None, str 
             if meta and meta.get("id") == cid:
                 return _codex_rollout_handoff_marker(path)
         return (None, None)
-    if agent == "agy":
+    if agent in agy_like_harnesses():
         return _agy_conv_handoff_marker(agy_home() / "brain" / cid)
     if agent in claude_like_harnesses():
         return _claude_conv_handoff_marker(cid)
@@ -1252,12 +1269,20 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
     peer_ambiguous = False
     if not expected_handoff:
         entry_dir = os.path.realpath(entry["dir"])
+        agy_family = agy_like_harnesses()
+        opencode_family = opencode_like_harnesses()
+        if seg["agent"] in agy_family:
+            same_pool = agy_family
+        elif seg["agent"] in opencode_family:
+            same_pool = opencode_family
+        else:
+            same_pool = {seg["agent"]}
         unbound_peers = [
             peer
             for sid, peer in registry.items()
             if sid != stream_id
             and peer.get("history")
-            and harness_of(peer) == seg["agent"]
+            and harness_of(peer) in same_pool
             and not conversation_of(peer)
             and not current(peer).get("handoff")
             and not (
@@ -1324,7 +1349,7 @@ def find_conversation(entry: dict, registry: dict) -> str | None:
                 cid = str(meta["id"])
                 if cid not in found or ts < found[cid]:
                     found[cid] = float(ts)
-    elif seg["agent"] == "agy":
+    elif seg["agent"] in agy_like_harnesses():
         folder = os.path.realpath(entry["dir"])
         brain = agy_home() / "brain"
         index = _agy_summary_index()
@@ -1375,7 +1400,7 @@ def remember_conversation(
     switches in the same folder can never claim each other's conversations. For `agy`, also self-heals a
     mistakenly saved subagent ID back to its top-level root conversation."""
     entry.pop("_last_ambiguous", None)
-    if harness_of(entry) == "agy" and conversation_of(entry):
+    if harness_of(entry) in agy_like_harnesses() and conversation_of(entry):
         cid = conversation_of(entry)
         index = _agy_summary_index()
         if index and cid in index:
@@ -1403,7 +1428,7 @@ def remember_conversation(
                     return root_cid
 
     deadline = time.monotonic() + wait
-    discoverable = ("codex", "agy", *opencode_like_harnesses())
+    discoverable = ("codex", *agy_like_harnesses(), *opencode_like_harnesses())
     while conversation_of(entry) is None and harness_of(entry) in discoverable:
         disk_reg = read_json(registry_file()) if registry_file().exists() else {}
         live_reg = {**registry, **disk_reg} if isinstance(disk_reg, dict) else registry
@@ -1460,7 +1485,7 @@ def remember_conversation(
 
 def bind_live_conversations(registry: dict, sessions: dict[str, dict]) -> None:
     """Passively bind live unbound codex/agy/opencode streams as soon as their session file appears."""
-    discoverable = ("codex", "agy", *opencode_like_harnesses())
+    discoverable = ("codex", *agy_like_harnesses(), *opencode_like_harnesses())
     unbound = [
         entry
         for entry in registry.values()
@@ -1969,7 +1994,7 @@ def busy_on_screen(
     if spec.get("gemini_like"):
         foot = "\n".join([line for line in screen.splitlines() if line.strip()][-12:])
         return "(esc to cancel," in foot.lower()
-    if harness == "agy":
+    if harness == "agy" or spec.get("agy_like"):
         return _agy_busy_on_screen(screen, commands=commands)
     if harness == "codex":
         return _codex_busy_on_screen(screen)
@@ -2225,7 +2250,7 @@ def state_of(
     if runner_of(entry) == "tmux" and agent_exited(open_sessions[name]):
         return ("agent exited", attached)
     harness = harness_of(entry)
-    if harness == "agy":
+    if harness in agy_like_harnesses():
         waiting = agy_waiting_state(entry, open_sessions[name])
         if waiting:
             return (waiting, attached)
@@ -2272,7 +2297,7 @@ def screen_of(entry: dict, sessions: dict[str, dict]) -> str:
 def background_only(entry: dict, state: str, sessions: dict[str, dict]) -> bool:
     """True when `agy`'s own turn is over while background shell commands (dev servers, long builds)
     are still running in its tray."""
-    if state not in ("idle", "open", "busy") or harness_of(entry) != "agy":
+    if state not in ("idle", "open", "busy") or harness_of(entry) not in agy_like_harnesses():
         return False
     screen = screen_of(entry, sessions)
     return (
@@ -2656,16 +2681,60 @@ def agent_exited(session: dict) -> bool:
     return session["command"] == Path(os.environ.get("SHELL") or "/bin/sh").name
 
 
+def _nvm_version_key(path: str) -> tuple[int, int, int, str]:
+    m = re.search(r"/v(\d+)\.(\d+)\.(\d+)/", path)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)), path)
+    return (0, 0, 0, path)
+
+
+def _resolve_bin_override(override: str) -> str | None:
+    if "/" in override or override.startswith("~"):
+        candidate = Path(os.path.abspath(os.path.expanduser(override)))
+        return str(candidate) if candidate.is_file() else None
+    return shutil.which(override)
+
+
 def claude_binary() -> str | None:
+    override = os.environ.get("DESK_CLAUDE_BIN")
+    if override:
+        return _resolve_bin_override(override)
     found = shutil.which("claude")
     if found:
         return found
     candidates = sorted(
         glob.glob(
             str(Path.home() / ".nvm" / "versions" / "node" / "*" / "bin" / "claude")
-        )
+        ),
+        key=_nvm_version_key,
     )
-    return candidates[-1] if candidates else None
+    if candidates:
+        return candidates[-1]
+    for extra in (Path.home() / ".local" / "bin" / "claude", Path("/usr/local/bin/claude")):
+        if extra.is_file():
+            return str(extra)
+    return None
+
+
+def codex_binary() -> str | None:
+    override = os.environ.get("DESK_CODEX_BIN")
+    if override:
+        return _resolve_bin_override(override)
+    found = shutil.which("codex")
+    if found:
+        return found
+    candidates = sorted(
+        glob.glob(
+            str(Path.home() / ".nvm" / "versions" / "node" / "*" / "bin" / "codex")
+        ),
+        key=_nvm_version_key,
+    )
+    if candidates:
+        return candidates[-1]
+    for extra in (Path.home() / ".local" / "bin" / "codex", Path("/usr/local/bin/codex")):
+        if extra.is_file():
+            return str(extra)
+    return None
 
 
 def claude_agents() -> dict[str, dict]:
@@ -3101,7 +3170,7 @@ def start(
     # inherit a previous conversation's queued directives.
     custom = spec.get("resume_args")
     if not (harness in ("codex", "agy", "pi") or
-            any(spec.get(flag) for flag in ("claude_like", "opencode_like", "gemini_like", "pi_like")) or
+            any(spec.get(flag) for flag in ("claude_like", "agy_like", "opencode_like", "gemini_like", "pi_like")) or
             (isinstance(custom, list) and any("{conversation}" in str(arg) for arg in custom))):
         current(entry).pop("delivery_launch", None)
     env_flags = [
@@ -3267,7 +3336,7 @@ def can_carry_delivery(entry: dict, recorded: str | None) -> bool:
     if agent == "codex":
         folder = codex_conversation_folder(recorded, scan_all=False)
         return bool(folder) and os.path.realpath(folder) == os.path.realpath(entry["dir"])
-    if agent == "agy":
+    if agent in agy_like_harnesses():
         return has_agy_conversation(recorded)
     if agent in opencode_like_harnesses():
         return bool(_opencode_sessions_in_dir(
@@ -3996,7 +4065,7 @@ def adopt(
         detected_folder = codex_conversation_folder(session_id)
         if detected_folder is None:
             raise Refused(f"no saved codex conversation {session_id}")
-    elif agent == "agy":
+    elif agent in agy_like_harnesses():
         if not has_agy_conversation(session_id):
             raise Refused(f"no saved agy conversation {session_id}")
         detected_folder = agy_conversation_folder(session_id)
@@ -4036,7 +4105,7 @@ def cmd_bind(args: argparse.Namespace) -> None:
     folder = os.path.realpath(entry["dir"])
     if agent == "codex":
         matches = cid in saved_codex_conversations() and codex_conversation_folder(cid)
-    elif agent == "agy":
+    elif agent in agy_like_harnesses():
         matches = cid in saved_agy_conversations() and agy_conversation_folder(cid)
     elif agent in opencode_like_harnesses():
         matches = folder if any(s["id"] == cid for s in _opencode_sessions_in_dir(opencode_db(), folder)) else None
@@ -4076,7 +4145,7 @@ def cmd_adopt(args: argparse.Namespace) -> None:
     elif agent == "codex":
         session_id = pick_conversation(args.session_id, {}, saved_codex_conversations())
         default_title = None
-    elif agent == "agy":
+    elif agent in agy_like_harnesses():
         session_id = pick_conversation(args.session_id, {}, saved_agy_conversations())
         default_title = agy_title(session_id)
     elif agent in gemini_like_harnesses():
@@ -4607,7 +4676,7 @@ def list_saved_chats(
                 )
 
     # 2) Saved agy conversations (conversation_summaries.db)
-    if not agent_filter or agent_filter == "agy":
+    if not agent_filter or agent_filter in agy_like_harnesses():
         db_path = agy_home() / "conversation_summaries.db"
         brain_root = agy_home() / "brain"
         if db_path.is_file():
@@ -5207,7 +5276,7 @@ def record_of(seg: dict) -> Path | None:
     if seg["agent"] == "codex":
         found = sorted(codex_sessions().glob(f"*/*/*/rollout-*-{conversation}.jsonl"))
         return found[0] if found else None
-    if seg["agent"] == "agy":
+    if seg["agent"] in agy_like_harnesses():
         path = (
             agy_home()
             / "brain"
@@ -5248,11 +5317,12 @@ def happened(seg: dict) -> dict:
         return found
     if seg["agent"] in opencode_like_harnesses():
         read_opencode(found["record"], seg, found)
+    elif seg["agent"] in agy_like_harnesses():
+        read_agy(found["record"], seg, found)
+        found["title"] = agy_title(seg["conversation"])
     else:
-        read = {"codex": read_codex, "agy": read_agy}.get(seg["agent"], read_claude)
+        read = {"codex": read_codex}.get(seg["agent"], read_claude)
         read(found["record"], seg, found)
-        if seg["agent"] == "agy":
-            found["title"] = agy_title(seg["conversation"])
     return found
 
 
@@ -5546,7 +5616,7 @@ def limit_hit(entry: dict, screen: str | None = None) -> str | None:
     else None. Claude records a rate_limit error; Codex ends the turn with usage_limit_exceeded; agy prints
     its quota error on screen (and Desk also watches its Gemini plan usage)."""
     seg = current(entry)
-    if seg["agent"] == "agy":
+    if seg["agent"] in agy_like_harnesses():
         if screen is not None:
             return _agy_limit_in_screen(screen)
         if not entry.get("id"):
@@ -5626,7 +5696,7 @@ def limit_on_screen(entry: dict, screen: str | None = None) -> str | None:
         screen = tmux("capture-pane", "-p", "-t", pane, check=False).stdout
     if not screen:
         return None
-    if entry.get("history") and harness_of(entry) == "agy":
+    if entry.get("history") and harness_of(entry) in agy_like_harnesses():
         return _agy_limit_in_screen(screen)
     found = LIMIT_ON_SCREEN.search(screen)
     return found.group(1).strip() if found else None
@@ -6055,7 +6125,7 @@ def cmd_switch(args: argparse.Namespace) -> None:
                 f"{entry['id']} is in the middle of a turn ({state}): wait for it, or add --now to interrupt it"
             )
         elif args.now:
-            if harness_of(entry) == "agy":
+            if harness_of(entry) in agy_like_harnesses():
                 stopped = agy_background_commands(screen_of(entry, sessions))
             tmux("send-keys", "-t", session["pane"], "Escape")
             time.sleep(2)
@@ -6176,7 +6246,7 @@ def cmd_switch(args: argparse.Namespace) -> None:
             "It was paused, so it only reads the handoff, in its read-only mode, and says where the work stands; "
             f"desk parks it again once it has replied. desk restore {entry['id']} carries on in its normal mode."
         )
-    if to in ("codex", "agy"):
+    if to == "codex" or to in agy_like_harnesses():
         if do_handoff and not found:
             said.append(
                 f"Its {to} conversation id was not found yet; desk looks again on the next restore."
@@ -6404,7 +6474,7 @@ def cmd_fork(args: argparse.Namespace) -> None:
         )
     elif path:
         said.append(f"{new_key} is carrying on with your note; {entry['id']} stays untouched.")
-    if to in ("codex", "agy"):
+    if to == "codex" or to in agy_like_harnesses():
         if do_handoff and not found:
             said.append(
                 f"Its {to} conversation id was not found yet; desk binds it automatically once active."
@@ -8077,9 +8147,24 @@ def _resolve_windows_shell_cwd(raw_cwd: str | None) -> str:
     return "/"
 
 
+_SENSITIVE_AUTO_RUN_RE = re.compile(
+    r"(?:^|[;&|(`\s/\\'\"])(?:sudo|su|doas|runas)\b"
+    r"|\bgit\b[^;&|\n]*\bpush\b"
+    r"|\brm\b[^;&|\n]*(?:(?<!\S)-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\b|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\b"
+    r"|(?:(?<!\S)--recursive\b|(?<!\S)-[a-zA-Z]*r[a-zA-Z]*\b)[^;&|\n]*(?:(?<!\S)--force\b|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*\b)"
+    r"|(?:(?<!\S)--force\b|(?<!\S)-[a-zA-Z]*f[a-zA-Z]*\b)[^;&|\n]*(?:(?<!\S)--recursive\b|(?<!\S)-[a-zA-Z]*r[a-zA-Z]*\b))"
+    r"|\b(?:remove-item|ri|del|rd)\b[^;&|\n]*(?:(?<!\S)-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b[^;&|\n]*(?<!\S)-fo(?:r(?:c(?:e)?)?)?\b|(?<!\S)-fo(?:r(?:c(?:e)?)?)?\b[^;&|\n]*(?<!\S)-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b)"
+    r"|\b(?:shutdown|reboot|poweroff|mkfs(?:\.\w+)?|format-volume)\b"
+    r"|\bdd\s+if="
+    r"|(?<!\S)-verb[\s:]+['\"]?runas['\"]?\b",
+    re.IGNORECASE,
+)
+
+
 def cmd_shell(args: argparse.Namespace) -> None:
-    """Ask Desk's TUI (`desk-ui`) to open a stream's companion terminal (what Alt+t opens) for the user to run
-    sudo or interactive commands. Stages `--cmd` without ever executing it."""
+    """Ask Desk's TUI (`desk-ui`) to open a stream's companion terminal (what Alt+t opens).
+    Stages `--cmd` for manual `Alt+y` review by default, or executes non-sensitive commands
+    directly when `--run` is passed."""
     req_dir = shell_requests_dir()
 
     if args.list:
@@ -8104,6 +8189,10 @@ def cmd_shell(args: argparse.Namespace) -> None:
                 watch_bits.append(f"expect={item['expect']!r}")
             if item.get("on_done"):
                 watch_bits.append("on_done")
+            if item.get("auto_run"):
+                watch_bits.append("auto_run")
+            if item.get("close_on_done"):
+                watch_bits.append("close_on_done")
             watch = f" [{', '.join(watch_bits)}]" if watch_bits else ""
             print(f"{item.get('stream', '?')}  ({item.get('cwd', '')}){note}{cmd}{watch}")
         return
@@ -8137,7 +8226,7 @@ def cmd_shell(args: argparse.Namespace) -> None:
     cmd = args.cmd or ""
     if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in cmd + (args.note or "") + (args.expect or "")):
         raise Refused(
-            "--cmd must be a single line (join steps with &&); desk shell stages the command without executing it"
+            "--cmd must be a single line (join steps with && in bash or ; in PowerShell)"
         )
     cmd = cmd.strip()
     expect_raw = getattr(args, "expect", None)
@@ -8149,8 +8238,20 @@ def cmd_shell(args: argparse.Namespace) -> None:
         if not expect or not any(part.strip() for part in expect.split("|")):
             raise Refused("--expect pattern cannot be empty")
     on_done = bool(getattr(args, "on_done", False))
+    auto_run = bool(getattr(args, "auto_run", False))
+    close_on_done = bool(getattr(args, "close", False))
+    if auto_run and not cmd:
+        raise Refused("--run requires --cmd")
+    if auto_run and _SENSITIVE_AUTO_RUN_RE.search(cmd):
+        raise Refused(
+            "--run is for non-sensitive commands only; omit --run to stage for manual Alt+y review"
+        )
     if (expect or on_done) and not cmd:
         raise Refused("Automatic output sharing requires --cmd. Use Alt+e to share manually.")
+    if close_on_done and not (expect or on_done):
+        raise Refused("--close requires --on-done or --expect")
+    if auto_run and (expect or on_done):
+        close_on_done = True
     use_windows = bool(getattr(args, "windows", False))
     if use_windows:
         if not _is_wsl():
@@ -8201,6 +8302,10 @@ def cmd_shell(args: argparse.Namespace) -> None:
         payload["expect"] = expect
     if on_done:
         payload["on_done"] = True
+    if auto_run:
+        payload["auto_run"] = True
+    if close_on_done:
+        payload["close_on_done"] = True
     write_json(req_dir / (payload["id"] + ".json"), payload)
     woken = wake_ui_instances()
 
@@ -8210,11 +8315,13 @@ def cmd_shell(args: argparse.Namespace) -> None:
     kind_label = "Windows PowerShell companion shell" if use_windows else "companion shell"
     bits = []
     if cmd:
-        bits.append(f"staged: {cmd}")
+        bits.append(f"running: {cmd}" if auto_run else f"staged: {cmd}")
     if expect:
         bits.append(f"watching for: {expect}")
     if on_done:
         bits.append("reply on done")
+    if close_on_done:
+        bits.append("auto-close")
     suffix = f" ({'; '.join(bits)})" if bits else ""
     if woken > 0:
         print(f"opened {kind_label} in desk TUI for {target}{suffix}")
@@ -8354,75 +8461,239 @@ def _until_label(dt: datetime.datetime | None, now: datetime.datetime) -> str:
     return f"{local_str} ({rel})"
 
 
+def _parse_codex_rate_limits(limits: dict) -> list[dict]:
+    windows = []
+    for slot in (limits.get("primary"), limits.get("secondary")):
+        if not isinstance(slot, dict):
+            continue
+        used = slot.get("usedPercent")
+        if used is None:
+            used = slot.get("used_percent")
+        minutes = slot.get("windowDurationMins")
+        if minutes is None:
+            minutes = slot.get("window_minutes")
+        resets = slot.get("resetsAt")
+        if resets is None:
+            resets = slot.get("resets_at")
+        if (
+            not isinstance(used, (int, float))
+            or isinstance(used, bool)
+            or not isinstance(minutes, int)
+            or isinstance(minutes, bool)
+            or minutes <= 0
+        ):
+            continue
+        if minutes == 300:
+            wname = "5-hour"
+        elif minutes == 10_080:
+            wname = "7-day"
+        elif minutes % 1440 == 0:
+            wname = f"{minutes // 1440}-day"
+        else:
+            wname = f"{minutes // 60}-hour"
+        resets_dt = (
+            datetime.datetime.fromtimestamp(resets, tz=datetime.timezone.utc)
+            if isinstance(resets, (int, float))
+            and not isinstance(resets, bool)
+            and resets > 0
+            else None
+        )
+        windows.append(
+            {
+                "name": wname,
+                "used": max(0, min(100, round(used))),
+                "resets_at": resets_dt,
+                "length": minutes * 60,
+            }
+        )
+    return windows
+
+
 def _read_codex_latest_rate_limits() -> tuple[datetime.datetime | None, list[dict]]:
     base = Path(os.environ.get("DESK_CODEX_SESSIONS") or (Path.home() / ".codex" / "sessions")).expanduser()
     if not base.is_dir():
         return None, []
-    newest: Path | None = None
-    newest_mtime = -1.0
+    candidates: list[tuple[float, Path]] = []
     for path in base.glob("**/rollout-*.jsonl"):
         try:
-            mt = path.stat().st_mtime
+            candidates.append((path.stat().st_mtime, path))
         except OSError:
             continue
-        if mt > newest_mtime:
-            newest_mtime = mt
-            newest = path
-    if not newest:
-        return None, []
-    try:
-        size = newest.stat().st_size
-        with newest.open("rb") as fh:
-            if size > 512_000:
-                fh.seek(size - 512_000)
-            chunk = fh.read().decode("utf-8", errors="ignore")
-    except OSError:
-        return None, []
-    for line in reversed(chunk.splitlines()):
-        if '"rate_limits"' not in line:
-            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, path in candidates[:10]:
         try:
-            row = json.loads(line)
-        except ValueError:
+            size = path.stat().st_size
+            with path.open("rb") as fh:
+                if size > 512_000:
+                    fh.seek(size - 512_000)
+                chunk = fh.read().decode("utf-8", errors="ignore")
+        except OSError:
             continue
-        payload = row.get("payload") or {}
-        limits = payload.get("rate_limits")
-        read_at = _parse_iso_utc(row.get("timestamp"))
-        if not isinstance(limits, dict) or read_at is None:
-            continue
-        windows = []
-        for slot in (limits.get("primary"), limits.get("secondary")):
-            if not isinstance(slot, dict):
+        for line in reversed(chunk.splitlines()):
+            if '"rate_limits"' not in line:
                 continue
-            used = slot.get("used_percent")
-            minutes = slot.get("window_minutes")
-            resets = slot.get("resets_at")
-            if not isinstance(used, (int, float)) or not isinstance(minutes, int):
+            try:
+                row = json.loads(line)
+            except ValueError:
                 continue
-            if minutes == 300:
-                wname = "5-hour"
-            elif minutes == 10_080:
-                wname = "7-day"
-            elif minutes % 1440 == 0:
-                wname = f"{minutes // 1440}-day"
-            else:
-                wname = f"{minutes // 60}-hour"
-            resets_dt = (
-                datetime.datetime.fromtimestamp(resets, tz=datetime.timezone.utc)
-                if isinstance(resets, (int, float)) and resets > 0
-                else None
-            )
-            windows.append(
-                {
-                    "name": wname,
-                    "used": round(used),
-                    "resets_at": resets_dt,
-                    "length": minutes * 60,
-                }
-            )
-        if windows:
-            return read_at, windows
+            if not isinstance(row, dict):
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            limits = payload.get("rate_limits")
+            read_at = _parse_iso_utc(row.get("timestamp"))
+            if not isinstance(limits, dict) or read_at is None:
+                continue
+            windows = _parse_codex_rate_limits(limits)
+            if windows:
+                return read_at, windows
     return None, []
+
+
+def _probe_live_codex(now: datetime.datetime) -> list[dict]:
+    binary = codex_binary()
+    if not binary:
+        return []
+    # Skip uninitialized homes (e.g. isolated test/demo HOME) without breaking OS keyring
+    # credential stores (macOS Keychain / Linux Secret Service) that store no auth.json file.
+    if not os.environ.get("DESK_CODEX_BIN"):
+        codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+        if not codex_home.is_dir():
+            return []
+    with tempfile.TemporaryDirectory(prefix="desk-codex-probe-") as tmp:
+        probe_dir = Path(tmp)
+        probe_env = _nobrowser_probe_env(probe_dir)
+        stub_dir = str(probe_dir / "nobrowser")
+        bin_dir = str(Path(binary).parent)
+        extra_dirs = [bin_dir]
+        if not (Path(bin_dir) / "node").is_file() and not shutil.which("node"):
+            nvm_nodes = sorted(
+                glob.glob(str(Path.home() / ".nvm" / "versions" / "node" / "*" / "bin" / "node")),
+                key=_nvm_version_key,
+            )
+            if nvm_nodes:
+                extra_dirs.append(str(Path(nvm_nodes[-1]).parent))
+        # Keep stub_dir FIRST in PATH so real xdg-open/wslview/open in bin_dir cannot shadow stubs.
+        rest_path = os.environ.get("PATH", "")
+        probe_env["PATH"] = ":".join(p for p in [stub_dir, *extra_dirs, rest_path] if p)
+        try:
+            proc = subprocess.Popen(
+                [binary, "app-server", "--listen", "stdio://"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                cwd=str(probe_dir),
+                env=probe_env,
+                start_new_session=True,
+            )
+        except OSError:
+            return []
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(
+                (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {"clientInfo": {"name": "desk-usage", "version": "0.1"}},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            proc.stdin.flush()
+            stdout_fd = proc.stdout.fileno()
+            buf = bytearray()
+            max_buf = 1_048_576
+            deadline = time.monotonic() + 12.0
+            sent_req = False
+            while time.monotonic() < deadline:
+                # Drain every complete buffered line before polling the OS pipe again.
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    raw_line = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    try:
+                        msg = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(msg, dict) or "method" in msg:
+                        continue
+                    if msg.get("id") == 1 and not sent_req:
+                        if "result" not in msg:
+                            return []
+                        sent_req = True
+                        proc.stdin.write(
+                            (
+                                json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+                                + "\n"
+                                + json.dumps(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": 2,
+                                        "method": "account/rateLimits/read",
+                                        "params": {},
+                                    }
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                        proc.stdin.flush()
+                    elif msg.get("id") == 2:
+                        result = msg.get("result")
+                        if isinstance(result, dict) and isinstance(result.get("rateLimits"), dict):
+                            windows = _parse_codex_rate_limits(result["rateLimits"])
+                            for w in windows:
+                                w["read_at"] = now
+                            return windows
+                        return []
+                if len(buf) > max_buf:
+                    return []
+                wait = min(0.25, max(0.0, deadline - time.monotonic()))
+                ready, _, _ = select.select([stdout_fd], [], [], wait)
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(stdout_fd, 4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        except (OSError, ValueError):
+            return []
+        finally:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+    return []
 
 
 def _parse_agy_usage_output(out: str, now: datetime.datetime) -> list[dict]:
@@ -8430,13 +8701,16 @@ def _parse_agy_usage_output(out: str, now: datetime.datetime) -> list[dict]:
     local_tz = datetime.datetime.now().astimezone().tzinfo
     windows = []
     for raw in out.splitlines():
-        line = raw.strip()
-        if not line or "Gemini" not in line or "%" not in line:
+        if not raw.strip() or "Gemini" not in raw or "%" not in raw:
             continue
-        parts = [p.strip() for p in line.split("\t")] if "\t" in line else re.split(r"\s{2,}", line)
-        if len(parts) < 4:
+        if "\t" in raw:
+            parts = [p.strip() for p in raw.split("\t")]
+        else:
+            parts = re.split(r"\s{2,}", raw.strip())
+        if len(parts) < 3:
             continue
-        group, wraw, pct_str, resets_raw = parts[0], parts[1], parts[2], parts[3]
+        group, wraw, pct_str = parts[0], parts[1], parts[2]
+        resets_raw = parts[3] if len(parts) >= 4 else ""
         if "Gemini" not in group:
             continue
         m_pct = re.match(r"^(\d+)%$", pct_str)
@@ -8450,8 +8724,8 @@ def _parse_agy_usage_output(out: str, now: datetime.datetime) -> list[dict]:
             .lower()
             .replace("five hour", "5-hour")
         )
-        resets_dt = _parse_iso_utc(resets_raw)
-        if resets_dt is None:
+        resets_dt = _parse_iso_utc(resets_raw) if resets_raw else None
+        if resets_dt is None and resets_raw:
             m_dt = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})", resets_raw)
             if m_dt:
                 try:
@@ -8541,20 +8815,34 @@ def _probe_live_claude(now: datetime.datetime) -> dict[str, tuple[datetime.datet
         "project",
         "--strict-mcp-config",
     ]
-    probe_dir = Path("/tmp/desk-usage-probe")
-    probe_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        done = subprocess.run(
-            args,
-            input=req_lines,
-            capture_output=True,
-            text=True,
-            timeout=20,
-            cwd=str(probe_dir),
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
+    with tempfile.TemporaryDirectory(prefix="desk-claude-probe-") as tmp:
+        probe_dir = Path(tmp)
+        probe_env = _nobrowser_probe_env(probe_dir)
+        stub_dir = str(probe_dir / "nobrowser")
+        bin_dir = str(Path(binary).parent)
+        extra_dirs = [bin_dir]
+        if not (Path(bin_dir) / "node").is_file() and not shutil.which("node"):
+            nvm_nodes = sorted(
+                glob.glob(str(Path.home() / ".nvm" / "versions" / "node" / "*" / "bin" / "node")),
+                key=_nvm_version_key,
+            )
+            if nvm_nodes:
+                extra_dirs.append(str(Path(nvm_nodes[-1]).parent))
+        rest_path = os.environ.get("PATH", "")
+        probe_env["PATH"] = ":".join(p for p in [stub_dir, *extra_dirs, rest_path] if p)
+        try:
+            done = subprocess.run(
+                args,
+                input=req_lines,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                cwd=str(probe_dir),
+                env=probe_env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
     limits = None
     for line in done.stdout.splitlines():
         try:
@@ -8730,8 +9018,9 @@ def _save_live_usage_cache(
     live_claude: dict[str, tuple[datetime.datetime, list[dict]]],
     live_gemini: list[dict],
     now: datetime.datetime,
+    live_codex: list[dict] | None = None,
 ) -> None:
-    if not live_claude and not live_gemini:
+    if not live_claude and not live_gemini and not live_codex:
         return
     path = _live_usage_cache_file()
     existing: dict = {}
@@ -8769,6 +9058,19 @@ def _save_live_usage_cache(
                     "length": w.get("length"),
                 }
                 for w in live_gemini
+            ],
+        }
+    if live_codex:
+        existing["codex"] = {
+            "read_at": _format_iso_utc(now),
+            "windows": [
+                {
+                    "name": w["name"],
+                    "used": w["used"],
+                    "resets_at": _format_iso_utc(w.get("resets_at")),
+                    "length": w.get("length"),
+                }
+                for w in live_codex
             ],
         }
 
@@ -8834,6 +9136,8 @@ def collect_usage(refresh: bool = False) -> dict:
                             if plan_id == "claude"
                             else "Gemini (agy)"
                             if plan_id == "gemini"
+                            else "Codex"
+                            if plan_id == "codex"
                             else f"Claude {plan_id.title()}"
                         )
                         live["plans"].append(
@@ -8856,14 +9160,16 @@ def collect_usage(refresh: bool = False) -> dict:
     db_data = _read_db_usage_readings()
     live_claude: dict[str, tuple[datetime.datetime, list[dict]]] = {}
     live_gemini: list[dict] = []
+    live_codex: list[dict] = []
     if refresh:
         live_gemini = _probe_live_gemini(now)
         live_claude = _probe_live_claude(now)
-        if live_claude or live_gemini:
-            _save_live_usage_cache(live_claude, live_gemini, now)
+        live_codex = _probe_live_codex(now)
+        if live_claude or live_gemini or live_codex:
+            _save_live_usage_cache(live_claude, live_gemini, now, live_codex=live_codex)
             cached_live = _load_live_usage_cache()
 
-    codex_read_at, codex_wins = _read_codex_latest_rate_limits()
+    codex_read_at, codex_wins = (None, []) if live_codex else _read_codex_latest_rate_limits()
 
     plan_defs: list[tuple[str, str]] = [
         ("claude", "Claude"),
@@ -8928,11 +9234,38 @@ def collect_usage(refresh: bool = False) -> dict:
                         else _compute_pace(w["used"], w["resets_at"], w["length"], hist, now),
                     }
                 )
+        elif plan_id == "codex" and live_codex:
+            latest_read = now
+            for w in live_codex:
+                hist = [
+                    (rdt, val)
+                    for rdt, val, res in plan_db.get(w["name"], [])
+                    if res == w["resets_at"]
+                    or (res and w["resets_at"] and abs((res - w["resets_at"]).total_seconds()) < 120)
+                ]
+                hist.append((now, float(w["used"])))
+                is_reset = bool(w["resets_at"] and w["resets_at"] <= now)
+                windows_out.append(
+                    {
+                        "name": w["name"],
+                        "used": w["used"],
+                        "resets_at": _format_iso_utc(w["resets_at"]),
+                        "reset": is_reset,
+                        "detail": None,
+                        "pace": None
+                        if is_reset
+                        else _compute_pace(w["used"], w["resets_at"], w["length"], hist, now),
+                    }
+                )
         elif plan_id == "codex" and codex_wins:
+            cached_codex_rdt = cached_live["codex"][0] if "codex" in cached_live else None
             db_latest = max(
                 (pts[-1][0] for pts in plan_db.values() if pts), default=None
             )
-            if db_latest is None or (codex_read_at and codex_read_at >= db_latest):
+            if (
+                (cached_codex_rdt is None or (codex_read_at and codex_read_at >= cached_codex_rdt))
+                and (db_latest is None or (codex_read_at and codex_read_at >= db_latest))
+            ):
                 latest_read = codex_read_at
                 for w in codex_wins:
                     hist = [
@@ -9086,7 +9419,35 @@ def _attach_harness_summary(
                 spec.get("label")
                 or (f"{name.title()} (local GPU)" if name in gpu_agents else name.title())
             )
-            ordered_defs.append((name, label, None))
+            has_health_url = (
+                isinstance(spec.get("health_url"), str) and bool(spec["health_url"].strip())
+            )
+            env_map = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+            redirected_api = any(
+                env_map.get(k)
+                for k in (
+                    "ANTHROPIC_BASE_URL",
+                    "CLAUDE_CODE_USE_BEDROCK",
+                    "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY",
+                    "OPENAI_BASE_URL",
+                    "OPENAI_API_BASE",
+                )
+            )
+            shared_plan: str | None = None
+            if (
+                name not in gpu_agents
+                and not spec.get("exclusive_slot")
+                and not has_health_url
+                and not redirected_api
+            ):
+                if spec.get("agy_like"):
+                    shared_plan = "gemini"
+                elif spec.get("claude_like"):
+                    shared_plan = "claude"
+                elif spec.get("codex_like"):
+                    shared_plan = "codex"
+            ordered_defs.append((name, label, shared_plan))
             seen_agents.add(name)
     for name in sorted(fleet_counts):
         if name not in seen_agents:
@@ -9155,9 +9516,13 @@ def cmd_usage(args: argparse.Namespace) -> None:
         return
 
     now = datetime.datetime.now(datetime.timezone.utc)
-    harness_by_plan = {
-        h["plan_id"]: h for h in data.get("harnesses", []) if h.get("plan_id")
-    }
+    harness_by_plan: dict[str, dict] = {}
+    for h in data.get("harnesses", []):
+        pid = h.get("plan_id")
+        if pid and pid not in harness_by_plan:
+            harness_by_plan[pid] = h
+    primary_harness_ids = {h["id"] for h in harness_by_plan.values()}
+    plan_name_by_id = {p["id"]: p["name"] for p in data.get("plans", [])}
 
     def stream_cell(h: dict | None) -> str:
         if not h:
@@ -9223,6 +9588,21 @@ def cmd_usage(args: argparse.Namespace) -> None:
                     f"{meter:<10}",
                     resets,
                     status,
+                    stream_cell(h),
+                )
+            )
+        elif h.get("plan_id") and h["id"] not in primary_harness_ids:
+            peak = h.get("peak_used")
+            pct_str = f"{peak:>3}%" if isinstance(peak, (int, float)) else "  —"
+            plan_label = plan_name_by_id.get(h["plan_id"], h["plan_id"].title())
+            rows.append(
+                (
+                    h["name"],
+                    "shares plan",
+                    pct_str,
+                    _bar(peak),
+                    "—",
+                    f"uses {plan_label} quota",
                     stream_cell(h),
                 )
             )
@@ -9827,6 +10207,8 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
 
 DEFAULT_VOICE_MODEL_OPENROUTER = "google/gemini-3.8-flash"
 DEFAULT_VOICE_MODEL_GEMINI = "gemini-2.5-flash"
+DEFAULT_VOICE_MODEL_WHISPER_LOCAL = "whisper-1"
+DEFAULT_VOICE_WHISPER_URL = "http://127.0.0.1:2023/v1/audio/transcriptions"
 DEFAULT_VOICE_VOCAB_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 VOICE_VOCAB_TTL_SECS = 7 * 24 * 3600
 VOICE_VOCAB_MAX_TERMS = 50
@@ -9860,11 +10242,29 @@ def _voice_cfg() -> dict:
     return v if isinstance(v, dict) else {}
 
 
+def _normalize_voice_provider(raw: str | None) -> str:
+    val = (raw or "openrouter").strip().lower()
+    if val in ("whisper-local", "whisper", "local"):
+        return "whisper-local"
+    if val in ("gemini", "google"):
+        return "gemini"
+    return "openrouter"
+
+
+def _voice_whisper_url(cfg: dict) -> str:
+    explicit = str(cfg.get("whisper_url") or "").strip()
+    if explicit:
+        return explicit
+    return os.environ.get("WHISPER_URL", "").strip() or DEFAULT_VOICE_WHISPER_URL
+
+
 def _voice_api_key(provider: str, cfg: dict) -> str:
     explicit = str(cfg.get("api_key") or "").strip()
-    configured = str(cfg.get("provider") or "openrouter").strip().lower()
+    configured = _normalize_voice_provider(str(cfg.get("provider") or "openrouter"))
     if explicit and provider == configured:
         return explicit
+    if provider == "whisper-local":
+        return ""
     if provider == "gemini":
         return (
             os.environ.get("GEMINI_API_KEY", "").strip()
@@ -10239,6 +10639,14 @@ def _preprocess_audio_py(raw_path: Path, raw_fmt: str) -> tuple[bytes, str, str]
     return raw_path.read_bytes(), raw_fmt, mime_map.get(raw_fmt, "audio/mp4")
 
 
+def _normalize_whisper_language(language: str) -> str | None:
+    lang_clean = (language or "").strip()
+    if not lang_clean or lang_clean.lower() == "auto":
+        return None
+    m = re.fullmatch(r"([A-Za-z]{2,3})(?:[-_][A-Za-z0-9]+)?", lang_clean)
+    return m.group(1).lower() if m else None
+
+
 def _transcribe_audio_py(
     audio_bytes: bytes,
     audio_fmt: str,
@@ -10247,10 +10655,61 @@ def _transcribe_audio_py(
     provider: str,
     model: str,
     api_key: str,
+    *,
+    whisper_url: str = DEFAULT_VOICE_WHISPER_URL,
+    language: str = "auto",
+    vocab: str = "",
 ) -> tuple[str, int]:
+    t0 = time.monotonic()
+    if provider == "whisper-local":
+        boundary = f"----desk-whisper-{int(time.time() * 1000)}"
+        parts: list[bytes] = []
+
+        def _add_field(name: str, val: str) -> None:
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{val}\r\n".encode()
+            )
+
+        _add_field("model", model)
+        _add_field("response_format", "json")
+        lang_iso = _normalize_whisper_language(language)
+        if lang_iso:
+            _add_field("language", lang_iso)
+        if (vocab or "").strip():
+            _add_field("prompt", (vocab or "").strip())
+        ext = audio_fmt if audio_fmt in ("wav", "m4a", "mp3", "ogg", "webm") else "wav"
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="audio.{ext}"\r\n'
+            f"Content-Type: {audio_mime}\r\n\r\n".encode()
+            + audio_bytes
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+        req = urllib.request.Request(
+            whisper_url,
+            data=b"".join(parts),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object from Whisper endpoint, got {type(data).__name__}")
+        text = ""
+        for key in ("text", "polished", "raw"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                text = val.strip()
+                break
+        return text, int((time.monotonic() - t0) * 1000)
+
     b64 = base64.b64encode(audio_bytes).decode("ascii")
     effort = _voice_reasoning_effort(model)
-    t0 = time.monotonic()
     if provider == "gemini":
         gen_cfg: dict = {"temperature": 0.0}
         if effort == "none":
@@ -10402,17 +10861,21 @@ def cmd_voice(args: argparse.Namespace) -> None:
         if not audio_path.is_file():
             raise Refused(f"Audio clip missing: {audio_path}")
         cfg = _voice_cfg()
-        provider = (args.provider or str(cfg.get("provider") or "openrouter")).strip().lower()
-        if provider not in ("openrouter", "gemini"):
-            provider = "openrouter"
-        model = (
-            args.model
-            or str(cfg.get("model") or "").strip()
-            or (DEFAULT_VOICE_MODEL_GEMINI if provider == "gemini" else DEFAULT_VOICE_MODEL_OPENROUTER)
+        configured_provider = _normalize_voice_provider(str(cfg.get("provider") or "openrouter"))
+        provider = _normalize_voice_provider(args.provider) if args.provider else configured_provider
+        default_model = (
+            DEFAULT_VOICE_MODEL_WHISPER_LOCAL
+            if provider == "whisper-local"
+            else (DEFAULT_VOICE_MODEL_GEMINI if provider == "gemini" else DEFAULT_VOICE_MODEL_OPENROUTER)
         )
+        cfg_model = str(cfg.get("model") or "").strip() if (not args.provider or provider == configured_provider) else ""
+        model = args.model or cfg_model or default_model
         api_key = _voice_api_key(provider, cfg)
-        if not api_key:
+        if provider != "whisper-local" and not api_key:
             raise Refused(f"Missing API key for provider {provider!r}.")
+        whisper_url = (getattr(args, "url", None) or "").strip() or _voice_whisper_url(cfg)
+        if provider == "whisper-local" and not whisper_url.startswith(("http://", "https://")):
+            raise Refused(f"Local Whisper URL must start with http:// or https:// (got {whisper_url!r}).")
         raw_fmt = str(meta.get("raw_format") or audio_path.suffix.lstrip(".") or "m4a")
         if args.raw:
             audio_bytes = audio_path.read_bytes()
@@ -10430,7 +10893,16 @@ def cmd_voice(args: argparse.Namespace) -> None:
         prompt = _build_voice_prompt_py(lang, vocab)
         try:
             transcript, latency_ms = _transcribe_audio_py(
-                audio_bytes, audio_fmt, audio_mime, prompt, provider, model, api_key
+                audio_bytes,
+                audio_fmt,
+                audio_mime,
+                prompt,
+                provider,
+                model,
+                api_key,
+                whisper_url=whisper_url,
+                language=lang,
+                vocab=vocab,
             )
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise Refused(f"Transcription failed: {exc}") from exc
@@ -11471,6 +11943,17 @@ def parser() -> argparse.ArgumentParser:
         help="auto-reply to this stream with output and exit code once the command finishes",
     )
     p.add_argument(
+        "--run",
+        dest="auto_run",
+        action="store_true",
+        help="automatically paste and execute --cmd in the companion shell (for non-sensitive commands; auto-closes when combined with --on-done/--expect)",
+    )
+    p.add_argument(
+        "--close",
+        action="store_true",
+        help="automatically close the companion shell after --on-done or --expect delivers output",
+    )
+    p.add_argument(
         "--windows",
         "-W",
         action="store_true",
@@ -11598,7 +12081,8 @@ def parser() -> argparse.ArgumentParser:
     vp = vsub.add_parser("test", help="re-transcribe a saved clip against another model or vocabulary")
     vp.add_argument("sample", nargs="?", default="last", help="`last` or 1..5")
     vp.add_argument("--model", help="model id override (e.g. google/gemini-3.8-flash)")
-    vp.add_argument("--provider", choices=("openrouter", "gemini"), help="provider override")
+    vp.add_argument("--provider", choices=("openrouter", "gemini", "whisper-local"), help="provider override")
+    vp.add_argument("--url", help="endpoint URL override for --provider whisper-local")
     vp.add_argument("--vocab", help="comma-separated vocabulary hints override")
     vp.add_argument("--raw", action="store_true", help="skip host ffmpeg high-pass preprocessing")
     vp.set_defaults(run=cmd_voice)

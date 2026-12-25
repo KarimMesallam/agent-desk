@@ -151,13 +151,29 @@ class Server(unittest.TestCase):
             argv[1:],
             [
                 "shell",
+                "--note=Restart nginx",
+                "--cmd=sudo systemctl restart nginx",
+                "--",
                 "p/dev",
-                "--note",
-                "Restart nginx",
-                "--cmd",
-                "sudo systemctl restart nginx",
             ],
         )
+
+        # Flag injection via `stream` (e.g. "--run" or "--clear") must be refused!
+        with mock.patch.object(mcp.subprocess, "run", return_value=fake_run) as run_mock_inj:
+            injected = ask(
+                "tools/call",
+                {
+                    "name": "open_terminal",
+                    "arguments": {
+                        "stream": "--run",
+                        "note": "Check",
+                        "cmd": "whoami",
+                        "on_done": True,
+                    },
+                },
+            )["result"]
+        self.assertTrue(injected["isError"])
+        run_mock_inj.assert_not_called()
 
         with mock.patch.object(mcp.subprocess, "run", return_value=fake_run) as run_mock2:
             result2 = ask(
@@ -169,23 +185,28 @@ class Server(unittest.TestCase):
                         "cmd": "my-auth-cli",
                         "expect": "Accepted|OK",
                         "on_done": True,
+                        "windows": True,
+                        "close": True,
+                        "run": True,
                     },
                 },
             )["result"]
         self.assertFalse(result2["isError"])
+        # open_terminal stays strictly staging-only (must NOT forward `run`!)
         self.assertEqual(
             run_mock2.call_args[0][0][1:],
             [
                 "shell",
-                "--note",
-                "Save token",
-                "--cmd",
-                "my-auth-cli",
-                "--expect",
-                "Accepted|OK",
+                "--note=Save token",
+                "--cmd=my-auth-cli",
+                "--expect=Accepted|OK",
                 "--on-done",
+                "--windows",
+                "--close",
             ],
         )
+        tools = {t["name"]: t for t in ask("tools/list")["result"]["tools"]}
+        self.assertNotIn("run", tools["open_terminal"]["inputSchema"]["properties"])
 
 
 if __name__ == "__main__":

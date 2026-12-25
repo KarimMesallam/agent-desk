@@ -220,6 +220,11 @@ fn run() -> io::Result<()> {
     {
         state.fleet.mark_seen(&active);
     }
+    // Claim the multi-device active-client lease on startup attach so opening Desk on a phone,
+    // tablet, or handheld immediately shifts chimes & attention ownership to the device in hand.
+    if !state.popup_mode {
+        state.record_local_activity(true);
+    }
 
     let term_flag = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&term_flag));
@@ -346,6 +351,7 @@ fn run() -> io::Result<()> {
                         if handle_pty_notice(
                             PtyNotice::Redraw(key),
                             &mut state,
+                            &pty_pool,
                             last_areas.as_ref(),
                         ) {
                             dirty = true;
@@ -381,7 +387,7 @@ fn run() -> io::Result<()> {
                             if state.pending_bell_force {
                                 state.pending_bell_force = false;
                                 sound.play_test(bell);
-                            } else {
+                            } else if state.is_active_client_for_chime() {
                                 sound.play(bell);
                             }
                         }
@@ -397,11 +403,30 @@ fn run() -> io::Result<()> {
             }
             idx if idx == p_idx => {
                 if let Ok(notice) = oper.recv(&pty_rx) {
-                    let mut need_draw = handle_pty_notice(notice, &mut state, last_areas.as_ref());
+                    let mut shell_exited = matches!(
+                        &notice,
+                        PtyNotice::Exited(k, id)
+                            if k.strip_prefix("shell:")
+                                .is_some_and(|sk| pty_pool.is_current_shell_exit(sk, *id))
+                    );
+                    let mut need_draw =
+                        handle_pty_notice(notice, &mut state, &pty_pool, last_areas.as_ref());
                     while let Ok(more) = pty_rx.try_recv() {
-                        if handle_pty_notice(more, &mut state, last_areas.as_ref()) {
+                        if matches!(
+                            &more,
+                            PtyNotice::Exited(k, id)
+                                if k.strip_prefix("shell:")
+                                    .is_some_and(|sk| pty_pool.is_current_shell_exit(sk, *id))
+                        ) {
+                            shell_exited = true;
+                        }
+                        if handle_pty_notice(more, &mut state, &pty_pool, last_areas.as_ref()) {
                             need_draw = true;
                         }
+                    }
+                    if shell_exited {
+                        maybe_activate_pending_shell(&mut state, &workers);
+                        need_draw = true;
                     }
                     if need_draw {
                         dirty = true;
@@ -412,7 +437,7 @@ fn run() -> io::Result<()> {
                     if tick_pending_tap_cursor(&mut state, &pty_pool) {
                         dirty = true;
                     }
-                    if sync_and_poll_shell_watches(&mut state, &pty_pool, &workers) {
+                    if sync_and_poll_shell_watches(&mut state, &mut pty_pool, &workers) {
                         dirty = true;
                     }
                 }
@@ -424,6 +449,11 @@ fn run() -> io::Result<()> {
                     if let SyncEvent::TmuxSessions(ref map) = ev {
                         live_tmux = Some(map.keys().cloned().collect());
                     }
+                    let prev_banner_ids: Vec<(String, String)> = state
+                        .active_shell_banners
+                        .iter()
+                        .map(|(k, b)| (k.clone(), b.id.clone()))
+                        .collect();
                     let mut bell = apply_sync(ev, &mut state, &workers);
                     while let Ok(more) = sync_rx.try_recv() {
                         if let SyncEvent::TmuxSessions(ref map) = more {
@@ -437,7 +467,15 @@ fn run() -> io::Result<()> {
                     }
                     state.ensure_slot_populated(None);
                     maybe_activate_pending_shell(&mut state, &workers);
+                    flush_pending_shell_deliveries(&mut state, &workers);
                     maybe_offer_switch_proposal(&mut state);
+                    if state.active_shell_banners.iter().any(|(k, b)| {
+                        !prev_banner_ids
+                            .iter()
+                            .any(|(pk, pid)| pk == k && pid == &b.id)
+                    }) {
+                        urgent_redraw = true;
+                    }
                     dirty = true;
                 }
             }
@@ -465,14 +503,14 @@ fn run() -> io::Result<()> {
             }
             idx if idx == a_idx => {
                 if let Ok(outcome) = oper.recv(&action_out_rx) {
-                    apply_action_outcome(outcome, &mut state, &mut pty_pool, &tmux);
+                    apply_action_outcome(outcome, &mut state, &mut pty_pool, &tmux, &workers);
                     dirty = true;
                     urgent_redraw = true;
                 }
             }
             idx if idx == t_idx => {
                 let _ = oper.recv(&anim_tick);
-                if sync_and_poll_shell_watches(&mut state, &pty_pool, &workers) {
+                if sync_and_poll_shell_watches(&mut state, &mut pty_pool, &workers) {
                     dirty = true;
                 }
                 if tick_pending_prompt_clear(&mut state, &pty_pool) {
@@ -516,8 +554,11 @@ fn run() -> io::Result<()> {
         voice::cancel_recording(rec);
     }
 
-    // Save workspace prefs cleanly on exit.
+    // Save workspace prefs cleanly on exit and release our active-client lease if we hold it.
     if !state.popup_mode {
+        if let Some(path) = state.active_client_lease_path.as_deref() {
+            persist::release_active_client_at(path, &state.client_id);
+        }
         persist::save(
             &state.collapsed_projects,
             state.wall_cols,
@@ -549,7 +590,54 @@ fn apply_action_outcome(
     state: &mut AppState,
     pty_pool: &mut PtyPool,
     tmux: &TmuxClient,
+    workers: &Workers,
 ) {
+    if let Some((stream_id, status)) = outcome.shell_delivery_result {
+        let inflight = state.inflight_shell_deliveries.remove(&stream_id);
+        match status {
+            actions::ShellDeliveryStatus::Delivered => {
+                if let Some(delivery) = inflight
+                    && delivery.close_on_done
+                    && state
+                        .active_shell_banners
+                        .get(&stream_id)
+                        .is_some_and(|b| b.id == delivery.request_id)
+                {
+                    state.open_companion_shells.remove(&stream_id);
+                    state.active_shell_banners.remove(&stream_id);
+                    state.pending_shell_stage.remove(&stream_id);
+                    state.pending_shell_auto_run.remove(&stream_id);
+                    state.pending_shell_watch.remove(&stream_id);
+                    if state.focus == FocusTarget::CompanionShell
+                        && state.active_shell_key() == stream_id
+                    {
+                        state.focus = FocusTarget::Stage(state.active_slot);
+                    }
+                }
+                maybe_activate_pending_shell(state, workers);
+            }
+            actions::ShellDeliveryStatus::AgentBusy => {
+                if let Some(mut delivery) = inflight {
+                    if delivery.retries < 20 {
+                        delivery.retries += 1;
+                        delivery.next_attempt_at = Instant::now() + Duration::from_secs(1);
+                        state
+                            .pending_shell_deliveries
+                            .entry(stream_id)
+                            .or_default()
+                            .push_front(delivery);
+                        return;
+                    }
+                    state.toast = Some(Toast::info(format!(
+                        "⌘ {stream_id} still busy — press Alt+e once agent is idle"
+                    )));
+                    return;
+                }
+                return;
+            }
+            actions::ShellDeliveryStatus::Failed => {}
+        }
+    }
     if let Some(chats) = outcome.saved_chats {
         if let Some(ModalState::ResumeChat(form)) = &mut state.modal {
             form.set_chats(chats);
@@ -589,6 +677,9 @@ fn apply_action_outcome(
         state.open_companion_shells.remove(&id);
         state.active_shell_banners.remove(&id);
         state.pending_shell_stage.remove(&id);
+        state.pending_shell_auto_run.remove(&id);
+        state.pending_shell_deliveries.remove(&id);
+        state.inflight_shell_deliveries.remove(&id);
         state.pending_shell_watch.remove(&id);
         state.shell_cwd_overrides.remove(&id);
         state.shell_kind_overrides.remove(&id);
@@ -625,12 +716,25 @@ fn apply_action_outcome(
         if state.open_companion_shells.remove(&old_id) {
             state.open_companion_shells.insert(new_id.clone());
         }
-        if let Some(banner) = state.active_shell_banners.remove(&old_id) {
+        if let Some(mut banner) = state.active_shell_banners.remove(&old_id) {
+            banner.stream = new_id.clone();
             state.active_shell_banners.insert(new_id.clone(), banner);
         }
         if let Some(stage) = state.pending_shell_stage.remove(&old_id) {
             state.pending_shell_stage.insert(new_id.clone(), stage);
         }
+        if let Some(auto_run) = state.pending_shell_auto_run.remove(&old_id) {
+            state
+                .pending_shell_auto_run
+                .insert(new_id.clone(), auto_run);
+        }
+        if let Some(delivery) = state.pending_shell_deliveries.remove(&old_id) {
+            state
+                .pending_shell_deliveries
+                .insert(new_id.clone(), delivery);
+        }
+        // Drop any old_id in-flight entry so new_id is never wedged when old_id's outcome arrives.
+        state.inflight_shell_deliveries.remove(&old_id);
         if let Some(mut watch) = state.pending_shell_watch.remove(&old_id) {
             if let Some(ref mut spec) = watch {
                 spec.stream_id = new_id.clone();
@@ -751,27 +855,51 @@ fn apply_action_outcome(
         state.voice_transcribing = false;
     }
     if let Some(text) = outcome.paste_into_focused {
-        let target_pty = if let Some(ref stream_id) = outcome.paste_target_stream {
-            if outcome.paste_target_shell {
-                pty_pool.get_existing_shell(stream_id)
+        let resolved: Option<(Arc<pty_pool::LivePty>, Option<String>)> =
+            if let Some(ref stream_id) = outcome.paste_target_stream {
+                if outcome.paste_target_shell {
+                    pty_pool
+                        .get_existing_shell(stream_id)
+                        .map(|p| (p, Some(stream_id.clone())))
+                } else {
+                    state
+                        .fleet
+                        .streams
+                        .get(stream_id)
+                        .and_then(|s| s.session_target())
+                        .and_then(|sess| pty_pool.get_existing(&sess))
+                        .map(|p| (p, None))
+                }
             } else {
-                state
-                    .fleet
-                    .streams
-                    .get(stream_id)
-                    .and_then(|s| s.session_target())
-                    .and_then(|sess| pty_pool.get_existing(&sess))
+                None
             }
-        } else {
-            None
-        }
-        .or_else(|| focused_pty(state, pty_pool));
+            .or_else(|| {
+                focused_pty(state, pty_pool).map(|p| {
+                    let shell_key = (state.focus == FocusTarget::CompanionShell)
+                        .then(|| state.active_shell_key());
+                    (p, shell_key)
+                })
+            });
 
-        if let Some(pty) = target_pty {
+        if let Some((pty, shell_target_key)) = resolved {
+            if let Some(ref shell_key) = shell_target_key {
+                let bypassed = state.pending_shell_stage.remove(shell_key).is_some();
+                state.pending_shell_auto_run.remove(shell_key);
+                if bypassed && let Some(banner) = state.active_shell_banners.get_mut(shell_key) {
+                    banner.expect = None;
+                    banner.on_done = false;
+                    banner.close_on_done = false;
+                }
+            }
             let bytes = input_encode::encode_paste(&text, pty.mode());
             pty.write_bytes(&bytes);
             if outcome.paste_auto_send {
+                if shell_target_key.is_some() {
+                    pty.notify_enter();
+                }
                 pty.write_bytes(b"\r");
+            } else if shell_target_key.is_some() && !text.is_empty() {
+                pty.mark_user_input();
             }
         } else {
             copy_to_clipboard(text.trim());
@@ -824,7 +952,12 @@ fn is_pty_visible(key: &str, state: &AppState, areas: Option<&ShellAreas>) -> bo
         .any(|sess| sess == key)
 }
 
-fn handle_pty_notice(notice: PtyNotice, state: &mut AppState, areas: Option<&ShellAreas>) -> bool {
+fn handle_pty_notice(
+    notice: PtyNotice,
+    state: &mut AppState,
+    pty_pool: &PtyPool,
+    areas: Option<&ShellAreas>,
+) -> bool {
     match notice {
         PtyNotice::Redraw(key) => is_pty_visible(&key, state, areas),
         PtyNotice::Clipboard(text) => {
@@ -832,11 +965,18 @@ fn handle_pty_notice(notice: PtyNotice, state: &mut AppState, areas: Option<&She
             false
         }
         PtyNotice::ShellWatchReady => true,
-        PtyNotice::Exited(key) => {
+        PtyNotice::Exited(key, exited_id) => {
             if let Some(shell_key) = key.strip_prefix("shell:") {
+                // Ignore stale exit notices from a previously closed or replaced PTY.
+                if !pty_pool.is_current_shell_exit(shell_key, exited_id) {
+                    return false;
+                }
                 let was_visible =
                     state.is_companion_shell_open() && shell_key == state.active_shell_key();
                 state.open_companion_shells.remove(shell_key);
+                state.active_shell_banners.remove(shell_key);
+                state.pending_shell_stage.remove(shell_key);
+                state.pending_shell_auto_run.remove(shell_key);
                 state.pending_shell_watch.remove(shell_key);
                 if was_visible && state.focus == FocusTarget::CompanionShell {
                     state.focus = FocusTarget::Stage(state.active_slot);
@@ -862,7 +1002,7 @@ fn should_chime_for_stream(state: &AppState, stream_id: &str) -> bool {
     {
         return false;
     }
-    let viewing_focused = state.terminal_focused
+    let viewing_focused = state.can_auto_mark_seen()
         && state.mode != WorkspaceMode::Wall
         && !matches!(state.focus, FocusTarget::Rail)
         && state.active_stream_id() == Some(stream_id);
@@ -981,7 +1121,7 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
                 // `desk-agy-hook` remains instant without clobbering Phoenix's requests,
                 // transcript steps, or non-agy stream states with tmux `@desk` marks.
                 for local in snap.streams {
-                    if local.agent != "agy" {
+                    if !config::harness_is_agy_like(&local.agent) {
                         continue;
                     }
                     if let Some(existing) = state.fleet.streams.get(&local.id) {
@@ -1024,7 +1164,7 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
                 }
                 if can_open_now
                     && active_id.as_deref() == Some(req.stream.as_str())
-                    && !state.active_shell_banners.contains_key(&req.stream)
+                    && state.can_replace_shell_banner(&req)
                 {
                     if !desk_api::claim_shell_request(&req) {
                         continue;
@@ -1032,27 +1172,35 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
                     let request_id = req.id.clone();
                     let stream = req.stream.clone();
                     let note = req.note.clone();
-                    if should_chime_for_stream(state, &stream) {
+                    let is_auto_run = req.auto_run;
+                    if !is_auto_run && should_chime_for_stream(state, &stream) {
                         bell = BellKind::merge(bell, Some(BellKind::Waiting));
                     }
                     let focused_shell = state.activate_shell_request(req);
                     let _ = workers
                         .action_tx
                         .try_send(ActionCmd::ConsumeShellRequest(request_id));
-                    let focus_hint = if focused_shell {
-                        ""
+                    let msg = if is_auto_run {
+                        if note.is_empty() {
+                            format!("⌘ Running command in companion shell for {stream}")
+                        } else {
+                            format!("⌘ {stream}: {note} (running…)")
+                        }
                     } else {
-                        " (Alt+l to focus)"
-                    };
-                    let msg = if note.is_empty() {
-                        format!("⌘ Companion shell opened by {stream}{focus_hint}")
-                    } else {
-                        format!("⌘ {stream}: {note}{focus_hint}")
+                        let focus_hint = if focused_shell {
+                            ""
+                        } else {
+                            " (Alt+l to focus)"
+                        };
+                        if note.is_empty() {
+                            format!("⌘ Companion shell opened by {stream}{focus_hint}")
+                        } else {
+                            format!("⌘ {stream}: {note}{focus_hint}")
+                        }
                     };
                     state.toast = Some(Toast::info(msg));
                 } else {
                     if !req.id.is_empty() && state.notified_shell_requests.insert(req.id.clone()) {
-                        bell = BellKind::merge(bell, Some(BellKind::Waiting));
                         let summary = if !req.note.is_empty() {
                             req.note.clone()
                         } else if !req.cmd.is_empty() {
@@ -1060,10 +1208,18 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
                         } else {
                             "terminal ready".to_string()
                         };
-                        state.toast = Some(Toast::info(format!(
-                            "⌘ {} requested a terminal: {summary} (Alt+a to open)",
-                            req.stream
-                        )));
+                        if req.auto_run {
+                            state.toast = Some(Toast::info(format!(
+                                "⌘ {} queued --run command: {summary} (switch stream or Alt+a to run)",
+                                req.stream
+                            )));
+                        } else {
+                            bell = BellKind::merge(bell, Some(BellKind::Waiting));
+                            state.toast = Some(Toast::info(format!(
+                                "⌘ {} requested a terminal: {summary} (Alt+a to open)",
+                                req.stream
+                            )));
+                        }
                     }
                     next_pending.insert(req.stream.clone(), req);
                 }
@@ -1187,9 +1343,11 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
         state.focus = FocusTarget::Stage(state.active_slot);
     }
 
-    // If the user is actively viewing the current stream in Stage (and the terminal window is
-    // focused), a newly completed turn on that stream is already seen — never push it to ATTENTION.
-    if state.terminal_focused
+    // If the user is actively viewing the current stream in Stage (focused window, recent local
+    // input, and no other device holds a newer active lease), a newly completed turn on that
+    // stream is already seen — never push it to ATTENTION. Idle mobile/SSH terminals (which don't
+    // emit FocusLost when locked) fail this check and can never steal mark_seen from the active PC.
+    if state.can_auto_mark_seen()
         && state.mode != WorkspaceMode::Wall
         && !matches!(state.focus, FocusTarget::Rail)
         && let Some(active_id) = state.active_stream_id().map(str::to_string)
@@ -1202,7 +1360,11 @@ fn apply_sync(ev: SyncEvent, state: &mut AppState, workers: &Workers) -> Option<
         state.sync_rail_cursor_to_row(Some(&row));
     }
 
-    if !state.sound_muted && Instant::now() >= state.bell_ready_at {
+    if bell.is_some()
+        && !state.sound_muted
+        && Instant::now() >= state.bell_ready_at
+        && state.is_active_client_for_chime()
+    {
         bell
     } else {
         None
@@ -1222,7 +1384,12 @@ fn maybe_activate_pending_shell(state: &mut AppState, workers: &Workers) {
     let Some(active_id) = state.active_stream_id().map(str::to_string) else {
         return;
     };
-    if state.active_shell_banners.contains_key(&active_id) {
+    let can_replace = state
+        .fleet
+        .pending_shell_requests
+        .get(&active_id)
+        .is_some_and(|req| state.can_replace_shell_banner(req));
+    if !can_replace {
         return;
     }
     if let Some(req) = state.fleet.pending_shell_requests.remove(&active_id) {
@@ -1303,7 +1470,9 @@ fn paste_active_shell_cmd(state: &mut AppState, pty_pool: &PtyPool) {
             return;
         }
         state.pending_shell_watch.remove(&key);
+        state.pending_shell_auto_run.remove(&key);
         pty.write_bytes(clean.as_bytes());
+        pty.mark_user_input();
         if let Some(spec) = req.watch_spec() {
             pty.arm_watch(spec);
         } else {
@@ -1317,12 +1486,172 @@ fn paste_active_shell_cmd(state: &mut AppState, pty_pool: &PtyPool) {
     }
 }
 
+fn flush_pending_shell_auto_runs(state: &mut AppState, pty_pool: &mut PtyPool) -> bool {
+    let mut changed = false;
+    let keys: Vec<String> = state.pending_shell_auto_run.keys().cloned().collect();
+    for key in keys {
+        if !state.open_companion_shells.contains(&key) {
+            state.pending_shell_auto_run.remove(&key);
+            continue;
+        }
+        let Some(req) = state.active_shell_banners.get(&key).cloned() else {
+            state.pending_shell_auto_run.remove(&key);
+            continue;
+        };
+        if !req.auto_run {
+            state.pending_shell_auto_run.remove(&key);
+            continue;
+        }
+        if req.stream != key || !desk_api::shell_request_current(&req) {
+            state.pending_shell_auto_run.remove(&key);
+            state.pending_shell_stage.remove(&key);
+            state.toast = Some(Toast::info("Stream changed. Request a new command."));
+            changed = true;
+            continue;
+        }
+        let Some(pty) = pty_pool.get_existing_shell(&key) else {
+            continue;
+        };
+        if !pty_pool.shell_matches(&key, req.shell.as_deref(), &req.cwd) {
+            // Existing PTY has the wrong shell kind (e.g. bash vs PowerShell) or cwd; close it so
+            // the next draw spawns the matching shell and waits for its fresh prompt.
+            pty_pool.close_shell(&key);
+            changed = true;
+            continue;
+        }
+        if !pty.supports_auto_run() {
+            state.pending_shell_auto_run.remove(&key);
+            state.toast = Some(Toast::info(format!(
+                "{key}: auto-run requires bash, zsh, or PowerShell — press Alt+y to run"
+            )));
+            changed = true;
+            continue;
+        }
+        if pty
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            state.pending_shell_auto_run.remove(&key);
+            state.toast = Some(Toast::info(format!(
+                "{key}: exit the full-screen program and press Alt+y to run the staged command"
+            )));
+            changed = true;
+            continue;
+        }
+        if pty.has_dirty_prompt() {
+            state.pending_shell_auto_run.remove(&key);
+            state.toast = Some(Toast::info(format!(
+                "{key}: companion shell has unsent input — clear prompt and press Alt+y"
+            )));
+            changed = true;
+            continue;
+        }
+        if !pty.is_prompt_ready() {
+            let waited = state
+                .pending_shell_auto_run
+                .get(&key)
+                .map_or(pty.age(), |at| at.elapsed().min(pty.age()));
+            if waited >= Duration::from_secs(10) {
+                state.pending_shell_auto_run.remove(&key);
+                state.toast = Some(Toast::info(format!(
+                    "{key}: shell prompt not ready — press Alt+y to run"
+                )));
+                changed = true;
+            }
+            continue;
+        }
+        state.pending_shell_auto_run.remove(&key);
+        state.pending_shell_watch.remove(&key);
+        let Some((clean, _)) = state.pending_shell_stage.remove(&key) else {
+            continue;
+        };
+        pty.run_command_with_watch(&clean, req.watch_spec());
+        changed = true;
+    }
+    changed
+}
+
+fn flush_pending_shell_deliveries(state: &mut AppState, workers: &Workers) -> bool {
+    let mut changed = false;
+    let now = Instant::now();
+    let keys: Vec<String> = state.pending_shell_deliveries.keys().cloned().collect();
+    for stream_id in keys {
+        let Some(stream) = state.fleet.streams.get(&stream_id) else {
+            state.pending_shell_deliveries.remove(&stream_id);
+            continue;
+        };
+        if state.inflight_shell_deliveries.contains_key(&stream_id) {
+            continue;
+        }
+        let Some(queue) = state.pending_shell_deliveries.get(&stream_id) else {
+            continue;
+        };
+        let Some(entry) = queue.front() else {
+            state.pending_shell_deliveries.remove(&stream_id);
+            continue;
+        };
+        if now < entry.next_attempt_at {
+            continue;
+        }
+        if stream.state == "busy" || stream.normalized_label() == "Working" {
+            if entry.created_at.elapsed() >= Duration::from_secs(120) {
+                if let Some(q) = state.pending_shell_deliveries.get_mut(&stream_id) {
+                    q.pop_front();
+                    if q.is_empty() {
+                        state.pending_shell_deliveries.remove(&stream_id);
+                    }
+                }
+                state.toast = Some(Toast::info(format!(
+                    "⌘ {stream_id} stayed busy — press Alt+e to send shell output"
+                )));
+                changed = true;
+            }
+            continue;
+        }
+        let Some(mut delivery) = state
+            .pending_shell_deliveries
+            .get_mut(&stream_id)
+            .and_then(|q| q.pop_front())
+        else {
+            continue;
+        };
+        if state
+            .pending_shell_deliveries
+            .get(&stream_id)
+            .is_some_and(|q| q.is_empty())
+        {
+            state.pending_shell_deliveries.remove(&stream_id);
+        }
+        if workers
+            .action_tx
+            .try_send(ActionCmd::DeliverShellOutput {
+                stream_id: stream_id.clone(),
+                launch: delivery.launch.clone(),
+                text: delivery.text.clone(),
+                auto_watch: true,
+            })
+            .is_ok()
+        {
+            state.inflight_shell_deliveries.insert(stream_id, delivery);
+        } else {
+            delivery.next_attempt_at = now + Duration::from_millis(500);
+            state
+                .pending_shell_deliveries
+                .entry(stream_id)
+                .or_default()
+                .push_front(delivery);
+        }
+        changed = true;
+    }
+    changed
+}
+
 fn sync_and_poll_shell_watches(
     state: &mut AppState,
-    pty_pool: &PtyPool,
+    pty_pool: &mut PtyPool,
     workers: &Workers,
 ) -> bool {
-    let mut changed = false;
+    let mut changed = flush_pending_shell_auto_runs(state, pty_pool);
     let pending_keys: Vec<String> = state.pending_shell_watch.keys().cloned().collect();
     for key in pending_keys {
         if let Some(pty) = pty_pool.get_existing_shell(&key)
@@ -1337,6 +1666,7 @@ fn sync_and_poll_shell_watches(
     }
 
     let now = Instant::now();
+    let mut activate_check = false;
     for (shell_key, pty) in pty_pool.shell_entries() {
         if let Some(delivery) = pty.take_ready_watch_delivery(now) {
             let Some(banner) = state.active_shell_banners.get_mut(&shell_key) else {
@@ -1349,16 +1679,49 @@ fn sync_and_poll_shell_watches(
             {
                 continue;
             }
+            let close_on_done = banner.close_on_done;
+            let request_id = banner.id.clone();
+            let launch = banner.launch.clone();
             banner.expect = None;
             banner.on_done = false;
+            banner.close_on_done = false;
             let msg = delivery.format_agent_message();
-            let _ = workers.action_tx.try_send(ActionCmd::DeliverShellOutput {
-                stream_id: shell_key,
-                launch: Some(banner.launch.clone()),
-                text: msg,
-            });
+            state
+                .pending_shell_deliveries
+                .entry(shell_key)
+                .or_default()
+                .push_back(crate::model::PendingShellDelivery {
+                    request_id,
+                    launch: Some(launch),
+                    text: msg,
+                    close_on_done,
+                    created_at: now,
+                    next_attempt_at: now,
+                    retries: 0,
+                });
+            activate_check = true;
+            changed = true;
+        } else if !state.pending_shell_stage.contains_key(&shell_key)
+            && !state.pending_shell_watch.contains_key(&shell_key)
+            && !state.pending_shell_auto_run.contains_key(&shell_key)
+            && pty.watch_status().is_none()
+            && let Some(banner) = state.active_shell_banners.get_mut(&shell_key)
+            && banner.watch_spec().is_some()
+        {
+            // PTY watch disarmed (e.g. user edited/aborted before Enter, or pure `--expect`
+            // exited without matching) — clear stale watch flags so subsequent requests can run.
+            banner.expect = None;
+            banner.on_done = false;
+            banner.close_on_done = false;
+            activate_check = true;
             changed = true;
         }
+    }
+    if flush_pending_shell_deliveries(state, workers) {
+        changed = true;
+    }
+    if activate_check {
+        maybe_activate_pending_shell(state, workers);
     }
     changed
 }
@@ -1384,12 +1747,15 @@ fn send_active_shell_output(state: &mut AppState, pty_pool: &PtyPool, workers: &
         state.toast = Some(Toast::info("No companion shell output to send yet"));
         return;
     };
-    // Disarm any armed watch since the user explicitly pushed the output now.
+    // Disarm any armed watch and drop queued automatic deliveries since the user explicitly pushed
+    // the output now (prevents duplicate delivery on the next idle tick).
     state.pending_shell_watch.remove(&stream_id);
+    state.pending_shell_deliveries.remove(&stream_id);
     pty.disarm_watch();
     if let Some(banner) = state.active_shell_banners.get_mut(&stream_id) {
         banner.expect = None;
         banner.on_done = false;
+        banner.close_on_done = false;
     }
     let delivery = shell_watch::ShellWatchDelivery {
         request_id: String::new(),
@@ -1406,6 +1772,7 @@ fn send_active_shell_output(state: &mut AppState, pty_pool: &PtyPool, workers: &
             .filter(|s| !s.is_empty()),
         stream_id,
         text: delivery.format_agent_message(),
+        auto_watch: false,
     });
 }
 
@@ -1488,7 +1855,13 @@ fn clear_prompt_outcome(
             }
             Some(false) => {
                 let key = state.active_shell_key();
-                state.pending_shell_stage.remove(&key);
+                let bypassed = state.pending_shell_stage.remove(&key).is_some();
+                state.pending_shell_auto_run.remove(&key);
+                if bypassed && let Some(banner) = state.active_shell_banners.get_mut(&key) {
+                    banner.expect = None;
+                    banner.on_done = false;
+                    banner.close_on_done = false;
+                }
                 state.toast = Some(Toast::info("Cleared shell line"));
                 return Some(("shell", b"\x05\x15".to_vec()));
             }
@@ -1624,6 +1997,11 @@ fn clear_active_prompt(state: &mut AppState, pty_pool: &PtyPool, from_palette: b
             "shell" => {
                 if let Some(pty) = shell_pty {
                     pty.write_bytes(&bytes);
+                    // PowerShell (Windows PSReadLine default mode) does not bind Ctrl+E/Ctrl+U to
+                    // clear the line, so keep `user_dirty_prompt` set until Ctrl+C / Enter / 133;A.
+                    if !pty.is_powershell() {
+                        pty.clear_user_dirty();
+                    }
                 }
             }
             "stage" => {
@@ -1787,6 +2165,7 @@ fn handle_input(
         }
         CEvent::FocusGained => {
             state.terminal_focused = true;
+            state.record_local_activity(true);
             if state.mode != WorkspaceMode::Wall
                 && !matches!(state.focus, FocusTarget::Rail)
                 && let Some(active_id) = state.active_stream_id().map(str::to_string)
@@ -1796,6 +2175,7 @@ fn handle_input(
         }
         CEvent::Paste(text) => {
             state.terminal_focused = true;
+            state.record_local_activity(false);
             if state.pending_prompt_clear.take().is_some() {
                 dismiss_clearing_toast(state);
             }
@@ -1816,11 +2196,42 @@ fn handle_input(
                 return;
             }
             if let Some(pty) = focused_pty(state, pty_pool) {
+                let is_companion = state.focus == FocusTarget::CompanionShell;
+                let shell_key = is_companion.then(|| state.active_shell_key());
+                let bracketed = pty
+                    .mode()
+                    .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
+                if let Some(ref sk) = shell_key {
+                    let bypassed = state.pending_shell_stage.remove(sk).is_some();
+                    state.pending_shell_auto_run.remove(sk);
+                    if bypassed && let Some(banner) = state.active_shell_banners.get_mut(sk) {
+                        banner.expect = None;
+                        banner.on_done = false;
+                        banner.close_on_done = false;
+                    }
+                }
                 if matches!(state.focus, FocusTarget::Stage(_)) {
                     exit_copy_mode_if_active(state);
                 }
                 let bytes = input_encode::encode_paste(&text, pty.mode());
+                // Write paste bytes BEFORE any notify_enter so `before_input()` disarms an armed
+                // staged watch in `WaitingForExec`, and respect bracketed paste (which inserts
+                // newlines into the prompt buffer without executing).
                 pty.write_bytes(&bytes);
+                if let Some(ref sk) = shell_key {
+                    if !bracketed && (text.ends_with('\r') || text.ends_with('\n')) {
+                        pty.notify_enter();
+                    } else if !text.is_empty() {
+                        pty.mark_user_input();
+                    }
+                    if pty.watch_status().is_none()
+                        && let Some(banner) = state.active_shell_banners.get_mut(sk)
+                    {
+                        banner.expect = None;
+                        banner.on_done = false;
+                        banner.close_on_done = false;
+                    }
+                }
                 if matches!(state.focus, FocusTarget::Stage(_))
                     && !text.trim().is_empty()
                     && let Some(id) = state.active_stream_id().map(str::to_string)
@@ -1832,13 +2243,17 @@ fn handle_input(
             }
         }
         CEvent::Mouse(m) => {
-            state.terminal_focused = true;
+            if !matches!(m.kind, MouseEventKind::Moved) {
+                state.terminal_focused = true;
+                state.record_local_activity(false);
+            }
             if state.modal.is_none() {
                 handle_mouse(m, state, pty_pool, workers, areas);
             }
         }
         CEvent::Key(k) if k.kind != KeyEventKind::Release => {
             state.terminal_focused = true;
+            state.record_local_activity(false);
             handle_key(k, state, pty_pool, workers, areas);
         }
         _ => {}
@@ -2473,6 +2888,9 @@ fn handle_key(
                 if state.focus == FocusTarget::CompanionShell {
                     let key = state.active_shell_key();
                     state.open_companion_shells.remove(&key);
+                    state.active_shell_banners.remove(&key);
+                    state.pending_shell_stage.remove(&key);
+                    state.pending_shell_auto_run.remove(&key);
                     state.pending_shell_watch.remove(&key);
                     if let Some(pty) = pty_pool.get_existing_shell(&key) {
                         pty.disarm_watch();
@@ -2629,11 +3047,11 @@ fn handle_key(
                 move_focus_split(state, 1);
                 return;
             }
-            KeyCode::Char('[') => {
+            KeyCode::Char('[') | KeyCode::Char('(') => {
                 adjust_rail_width(state, areas, -4);
                 return;
             }
-            KeyCode::Char(']') => {
+            KeyCode::Char(']') | KeyCode::Char(')') => {
                 adjust_rail_width(state, areas, 4);
                 return;
             }
@@ -2725,18 +3143,35 @@ fn handle_key(
 
     // 8) Forward directly into focused live PTY (or handle 'r' restore on parked/stopped screen)
     if let Some(pty) = focused_pty(state, pty_pool) {
-        if state.focus == FocusTarget::CompanionShell {
-            let shell_key = state.active_stream_id().unwrap_or("_global").to_string();
-            state.pending_shell_stage.remove(&shell_key);
-            if key.code == KeyCode::Enter
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            {
-                pty.notify_enter();
-            }
-        }
         if let Some(bytes) = input_encode::encode_key(key, pty.mode()) {
+            let mut companion_shell_key: Option<String> = None;
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            if state.focus == FocusTarget::CompanionShell {
+                let shell_key = state.active_stream_id().unwrap_or("_global").to_string();
+                let is_redraw_or_scroll = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                    || (ctrl && !alt && matches!(key.code, KeyCode::Char('l' | 'L')));
+                let is_interrupt_clear =
+                    ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C'));
+                if !is_redraw_or_scroll {
+                    let bypassed = state.pending_shell_stage.remove(&shell_key).is_some();
+                    state.pending_shell_auto_run.remove(&shell_key);
+                    if bypassed && let Some(banner) = state.active_shell_banners.get_mut(&shell_key)
+                    {
+                        banner.expect = None;
+                        banner.on_done = false;
+                        banner.close_on_done = false;
+                    }
+                    if key.code == KeyCode::Enter && !ctrl && !alt {
+                        pty.notify_enter();
+                    } else if is_interrupt_clear {
+                        pty.clear_user_dirty();
+                    } else {
+                        pty.mark_user_input();
+                    }
+                }
+                companion_shell_key = Some(shell_key);
+            }
             // If the tmux pane is in copy-mode and the user types a non-scroll key, exit copy-mode
             // via `tmux send-keys -X cancel` (a 100% no-op if already exited — never injects stray keys).
             let is_scroll_nav = matches!(
@@ -2756,11 +3191,18 @@ fn handle_key(
                 exit_copy_mode_if_active(state);
             }
             pty.write_bytes(&bytes);
+            if let Some(ref shell_key) = companion_shell_key
+                && pty.watch_status().is_none()
+                && !state.pending_shell_stage.contains_key(shell_key)
+                && let Some(banner) = state.active_shell_banners.get_mut(shell_key)
+            {
+                banner.expect = None;
+                banner.on_done = false;
+                banner.close_on_done = false;
+            }
             if matches!(state.focus, FocusTarget::Stage(_))
                 && let Some(id) = state.active_stream_id().map(str::to_string)
             {
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let alt = key.modifiers.contains(KeyModifiers::ALT);
                 let is_manual_interrupt = !alt
                     && matches!(
                         (key.code, ctrl),
@@ -4167,8 +4609,16 @@ fn handle_rail_key(
                 open_close_modal(state);
             }
         }
-        KeyCode::Char('<') => adjust_rail_width(state, areas, -4),
-        KeyCode::Char('>') => adjust_rail_width(state, areas, 4),
+        KeyCode::Char('<')
+        | KeyCode::Char(',')
+        | KeyCode::Char('[')
+        | KeyCode::Char('(')
+        | KeyCode::Left => adjust_rail_width(state, areas, -4),
+        KeyCode::Char('>')
+        | KeyCode::Char('.')
+        | KeyCode::Char(']')
+        | KeyCode::Char(')')
+        | KeyCode::Right => adjust_rail_width(state, areas, 4),
         KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
             reorder_rail_project(state, &rows, -1);
         }
@@ -4321,6 +4771,13 @@ fn handle_mouse(
 
     match mouse.kind {
         MouseEventKind::Drag(MouseButton::Left) => {
+            if state.resize_drag.is_none()
+                && let Some((down_col, down_row)) = state.last_left_down
+                && let Some(drag) = hit_compact_rail_drag_border(down_col, down_row, col, areas)
+            {
+                state.selection = None;
+                state.resize_drag = Some(drag);
+            }
             if let Some(drag) = state.resize_drag {
                 apply_resize_drag(drag, col, row, state, areas);
                 return;
@@ -4337,6 +4794,7 @@ fn handle_mouse(
             }
         }
         MouseEventKind::Up(MouseButton::Left) => {
+            state.last_left_down = None;
             if state.resize_drag.take().is_some() {
                 return;
             }
@@ -4406,6 +4864,7 @@ fn handle_mouse(
         }
         MouseEventKind::Down(MouseButton::Left) => {
             state.pending_tap_cursor = None;
+            state.last_left_down = Some((col, row));
             // 0) Border seam drag-to-resize (Left Rail, Right Inspector, Companion Shell).
             if let Some(drag) = hit_resize_border(col, row, areas) {
                 state.selection = None;
@@ -4469,6 +4928,11 @@ fn handle_mouse(
                         }
                         return;
                     }
+                    ClickTarget::TopBarToggleZen => {
+                        state.selection = None;
+                        state.toggle_zen();
+                        return;
+                    }
                     ClickTarget::TopBarNextUrgent => {
                         state.selection = None;
                         jump_next_urgent(state);
@@ -4523,6 +4987,7 @@ fn handle_mouse(
                         let key = state.active_stream_id().unwrap_or("_global").to_string();
                         state.active_shell_banners.remove(&key);
                         state.pending_shell_stage.remove(&key);
+                        state.pending_shell_auto_run.remove(&key);
                         state.pending_shell_watch.remove(&key);
                         if let Some(pty) = pty_pool.get_existing_shell(&key) {
                             pty.disarm_watch();
@@ -5096,7 +5561,7 @@ fn flush_voice_triggers(
         ));
         return;
     }
-    if cfg.resolved_api_key().is_none() {
+    if cfg.requires_api_key() && cfg.resolved_api_key().is_none() {
         let env_hint = if cfg.effective_provider() == "gemini" {
             "$GEMINI_API_KEY"
         } else {
@@ -5251,6 +5716,36 @@ fn hit_resize_border(col: u16, row: u16, areas: Option<&ShellAreas>) -> Option<R
     None
 }
 
+fn hit_compact_rail_drag_border(
+    down_col: u16,
+    down_row: u16,
+    cur_col: u16,
+    areas: Option<&ShellAreas>,
+) -> Option<ResizeDrag> {
+    if down_col == cur_col {
+        return None;
+    }
+    let a = areas?;
+    let viewport = ratatui::layout::Rect::new(
+        0,
+        0,
+        a.top_bar.width,
+        a.bottom_bar.y.saturating_add(a.bottom_bar.height),
+    );
+    if !layout::is_compact_viewport(viewport) {
+        return None;
+    }
+    let r = a.rail?;
+    if down_row < r.y || down_row >= r.y.saturating_add(r.height) {
+        return None;
+    }
+    let right_edge = r.x.saturating_add(r.width).saturating_sub(1);
+    if down_col >= right_edge.saturating_sub(2) && down_col <= right_edge.saturating_add(2) {
+        return Some(ResizeDrag::RailBorder);
+    }
+    None
+}
+
 fn apply_resize_drag(
     drag: ResizeDrag,
     col: u16,
@@ -5281,7 +5776,13 @@ fn adjust_rail_width(state: &mut AppState, areas: Option<&ShellAreas>, delta: i1
         .rail_width
         .or_else(|| areas.and_then(|a| a.rail.map(|r| r.width)))
         .unwrap_or(38);
-    let next = (cur as i16 + delta).clamp(18, 120) as u16;
+    let max_w = areas
+        .map(|a| {
+            let total_w = a.top_bar.width;
+            total_w.saturating_sub(30).min(total_w / 2).max(18)
+        })
+        .unwrap_or(120);
+    let next = (cur as i16 + delta).clamp(18, max_w as i16) as u16;
     state.show_rail = true;
     state.rail_width = Some(next);
     state.toast = Some(Toast::info(format!(
@@ -6084,12 +6585,11 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             );
         }
         (SettingsTab::Voice, 1) => {
+            const PROVIDERS: &[&str] = &["openrouter", "gemini", "whisper-local"];
             let cur = f.cfg.voice.effective_provider();
-            let next = if cur == "gemini" {
-                "openrouter"
-            } else {
-                "gemini"
-            };
+            let idx = PROVIDERS.iter().position(|p| *p == cur).unwrap_or(0);
+            let next_idx = ((idx as isize + delta).rem_euclid(PROVIDERS.len() as isize)) as usize;
+            let next = PROVIDERS[next_idx];
             let _ = f.apply_cfg_mutation(&format!("Voice provider → {next}"), None, |cfg| {
                 cfg.voice.api_key = None;
                 cfg.voice.provider = if next == config::DEFAULT_VOICE_PROVIDER {
@@ -6098,7 +6598,9 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
                     Some(next.into())
                 };
                 if let Some(ref m) = cfg.voice.model
-                    && ((next == "gemini" && m.starts_with("google/"))
+                    && (next == "whisper-local"
+                        || cur == "whisper-local"
+                        || (next == "gemini" && m.starts_with("google/"))
                         || (next == "openrouter" && !m.contains('/')))
                 {
                     cfg.voice.model = None;
@@ -6107,19 +6609,19 @@ fn adjust_setting_row(f: &mut SettingsForm, state: &mut AppState, delta: isize) 
             });
         }
         (SettingsTab::Voice, 2) => {
-            let presets: &[&str] = if f.cfg.voice.effective_provider() == "gemini" {
-                &[
+            let presets: &[&str] = match f.cfg.voice.effective_provider() {
+                "gemini" => &[
                     "gemini-2.5-flash",
                     "gemini-2.5-flash-lite",
                     "gemini-3-flash-preview",
-                ]
-            } else {
-                &[
+                ],
+                "whisper-local" => &["whisper-1"],
+                _ => &[
                     "google/gemini-3.8-flash",
                     "google/gemini-3.7-flash",
                     "google/gemini-3.5-flash-lite",
                     "google/gemini-2.5-flash-lite",
-                ]
+                ],
             };
             let cur = f.cfg.voice.effective_model();
             let idx = presets.iter().position(|p| *p == cur).unwrap_or(0);
@@ -7860,6 +8362,7 @@ mod tests {
             shell: None,
             expect: None,
             on_done: false,
+            ..Default::default()
         };
         assert_eq!(
             active_req.sanitized_cmd(),
@@ -7943,6 +8446,7 @@ mod tests {
             shell: None,
             expect: None,
             on_done: false,
+            ..Default::default()
         };
         apply_sync(
             SyncEvent::ShellRequests(vec![typing_req]),
@@ -7988,6 +8492,7 @@ mod tests {
             shell: None,
             expect: None,
             on_done: false,
+            ..Default::default()
         };
         apply_sync(SyncEvent::ShellRequests(vec![draft_req]), &mut st, &workers);
         assert_eq!(
@@ -8019,6 +8524,7 @@ mod tests {
             shell: None,
             expect: Some("READY_NOW".into()),
             on_done: true,
+            ..Default::default()
         };
         st.active_shell_banners.remove("acme/watch");
         apply_sync(SyncEvent::ShellRequests(vec![watch_req]), &mut st, &workers);
@@ -8065,7 +8571,7 @@ mod tests {
         shell_pty.write_bytes(b"\r");
         let mut delivered = None;
         for _ in 0..40 {
-            if sync_and_poll_shell_watches(&mut st, &pool, &workers)
+            if sync_and_poll_shell_watches(&mut st, &mut pool, &workers)
                 && let Ok(cmd) = a_rx.try_recv()
             {
                 delivered = Some(cmd);
@@ -8078,6 +8584,7 @@ mod tests {
                 stream_id,
                 launch,
                 text,
+                auto_watch: true,
             }) => {
                 assert_eq!(launch.as_deref(), Some("test"));
                 assert_eq!(stream_id, "acme/watch");
@@ -8106,6 +8613,7 @@ mod tests {
             shell: None,
             expect: None,
             on_done: false,
+            ..Default::default()
         };
         apply_sync(
             SyncEvent::ShellRequests(vec![mobile_req]),
@@ -8183,6 +8691,7 @@ mod tests {
             shell: None,
             expect: None,
             on_done: false,
+            ..Default::default()
         };
         apply_sync(SyncEvent::ShellRequests(vec![bg_req]), &mut st, &workers);
         assert!(
@@ -8316,12 +8825,22 @@ mod tests {
                 text: "Claude 7-day at 84%. Room left: Gemini (agy) (12%).".into(),
                 until: 9_999_999_999,
             }],
-            harnesses: vec![crate::model::HarnessUsageRow {
-                id: "local-gpu".into(),
-                name: "Local GPU".into(),
-                exclusive_slot: Some("gpu".into()),
-                ..Default::default()
-            }],
+            harnesses: vec![
+                crate::model::HarnessUsageRow {
+                    id: "local-gpu".into(),
+                    name: "Local GPU".into(),
+                    exclusive_slot: Some("gpu".into()),
+                    ..Default::default()
+                },
+                crate::model::HarnessUsageRow {
+                    id: "gui".into(),
+                    name: "Fast GUI (Helium)".into(),
+                    plan_id: Some("gemini".into()),
+                    // Stale cached peak_used (0%) must be overridden by live gemini plan peak (12%).
+                    peak_used: Some(0),
+                    ..Default::default()
+                },
+            ],
             source: Some("local".into()),
             ..Default::default()
         };
@@ -8385,6 +8904,12 @@ mod tests {
         assert!(screen.contains("84%"), "Claude 84% missing!");
         assert!(screen.contains("Gemini (agy)"), "Gemini missing!");
         assert!(screen.contains("Local GPU"), "Local GPU row missing!");
+        assert!(
+            screen.lines().any(|l| l.contains("Fast GUI (Helium)")
+                && l.contains("shares plan")
+                && l.contains("12%")),
+            "Shared-plan custom harness row must reflect live gemini plan peak (12%), not stale peak_used!"
+        );
         assert!(screen.contains("OpenCode"), "OpenCode row missing!");
         assert!(screen.contains("Room left: Gemini"), "Alert missing!");
         // OpenRouter's row keeps the table's columns and its status stops at a whole phrase.
@@ -8631,21 +9156,26 @@ mod tests {
     #[test]
     fn hidden_background_pty_redraws_do_not_trigger_ui_redraw() {
         let mut st = sample_state();
+        let (p_tx, _p_rx) = bounded(4);
+        let pool = PtyPool::new(2, None, p_tx);
         st.open_stream("acme/watch");
         // In Focus mode, acme/watch is visible while desk/improve and webapp/build are hidden.
         assert!(handle_pty_notice(
             PtyNotice::Redraw("acme/watch".into()),
             &mut st,
+            &pool,
             None
         ));
         assert!(!handle_pty_notice(
             PtyNotice::Redraw("desk/improve".into()),
             &mut st,
+            &pool,
             None
         ));
         assert!(!handle_pty_notice(
             PtyNotice::Redraw("webapp/build".into()),
             &mut st,
+            &pool,
             None
         ));
 
@@ -8654,6 +9184,7 @@ mod tests {
         assert!(!handle_pty_notice(
             PtyNotice::Redraw("acme/watch".into()),
             &mut st,
+            &pool,
             None
         ));
     }
@@ -8969,6 +9500,7 @@ mod tests {
             shell: None,
             expect: None,
             on_done: false,
+            ..Default::default()
         };
         assert_eq!(
             apply_sync(SyncEvent::ShellRequests(vec![req]), &mut st, &workers),
@@ -9685,6 +10217,7 @@ mod tests {
             &mut st,
             &mut pool,
             &tmux,
+            &workers,
         );
 
         // Modal should still be open, filtered to `acme` (1 item) with suggested stream name.
@@ -10595,6 +11128,7 @@ mod tests {
             &mut st,
             &mut pool,
             &tmux,
+            &workers,
         );
         assert_eq!(st.focus, FocusTarget::Rail);
         assert_eq!(
@@ -10618,6 +11152,7 @@ mod tests {
             &mut st,
             &mut pool,
             &tmux,
+            &workers,
         );
         assert_eq!(st.focus, FocusTarget::Rail);
         assert_eq!(st.active_stream_id(), Some("acme/watch"));
@@ -10694,6 +11229,7 @@ mod tests {
             &mut st,
             &mut pool,
             &tmux,
+            &workers,
         );
         assert!(!st.restoring_streams.contains("billing/s1"));
         assert!(!st.restoring_streams.contains("billing/s2"));
@@ -12740,5 +13276,1058 @@ mod tests {
             other => panic!("expected ActionCmd::ActivateAllParked, got {other:?}"),
         }
         assert!(st.restoring_streams.contains("acme/parked"));
+    }
+
+    #[test]
+    fn zen_mode_and_short_screens_hide_bottom_guides_while_keeping_toast_overlay() {
+        let render_screen = |st: &mut AppState, w: u16, h: u16| -> (ShellAreas, String) {
+            let (p_tx, _p_rx) = bounded(8);
+            let mut pool = PtyPool::new(2, None, p_tx);
+            let mut backend_term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut areas_out = None;
+            backend_term
+                .draw(|f| {
+                    let (a, _) = ui::draw(f, st, &mut pool);
+                    areas_out = Some(a);
+                })
+                .unwrap();
+            let buf = backend_term.backend().buffer();
+            let mut text = String::new();
+            for y in 0..h {
+                for x in 0..w {
+                    text.push_str(buf[(x, y)].symbol());
+                }
+                text.push('\n');
+            }
+            (areas_out.expect("layout areas"), text)
+        };
+
+        // 1) Desktop Zen mode (Alt+z): hides bottom shortcut strip and uses full-bleed Borders::TOP.
+        let mut st = sample_state();
+        st.mode = WorkspaceMode::Zen;
+        st.focus = FocusTarget::Stage(0);
+        let (zen_areas, zen_text) = render_screen(&mut st, 140, 42);
+        assert_eq!(zen_areas.bottom_bar.height, 0);
+        assert_eq!(zen_areas.stage_slots[0].height, 41);
+        let zen_pty = stage_slot_pty_rect(&st, 0, zen_areas.stage_slots[0]);
+        assert_eq!(zen_pty.width, 140);
+        assert_eq!(zen_pty.height, 40);
+        assert!(!zen_text.contains("Alt+p:palette"));
+        assert!(!zen_text.contains("Zen mode"));
+        assert!(zen_text.contains("≡ Streams"));
+        assert!(
+            st.hit_regions
+                .iter()
+                .any(|r| matches!(r.target, ClickTarget::TopBarToggleRail)),
+            "Zen mode top bar must expose tappable Streams button"
+        );
+
+        // Transient toast still renders on the bottom overlay row without shrinking Stage.
+        st.toast = Some(Toast::info("Saved cleanly"));
+        let (zen_toast_areas, zen_toast_text) = render_screen(&mut st, 140, 42);
+        assert_eq!(zen_toast_areas.bottom_bar.height, 0);
+        assert_eq!(zen_toast_areas.stage_slots[0].height, 41);
+        assert!(zen_toast_text.contains("Saved cleanly"));
+
+        // 2) Short landscape handheld screen (96x22, Breakpoint::M width): hides idle bottom guides
+        //    even in Focus mode, uses Borders::TOP, and exposes tappable `≡ Streams` pill in top bar.
+        let mut st_short = sample_state();
+        st_short.mode = WorkspaceMode::Zen;
+        st_short.focus = FocusTarget::Stage(0);
+        let (short_areas, short_text) = render_screen(&mut st_short, 96, 22);
+        assert_eq!(short_areas.bottom_bar.height, 0);
+        assert_eq!(short_areas.stage_slots[0].height, 21);
+        let short_pty = stage_slot_pty_rect(&st_short, 0, short_areas.stage_slots[0]);
+        assert_eq!(short_pty.height, 20);
+        assert!(!short_text.contains("Alt+p:palette"));
+        assert!(short_text.contains("≡ Streams"));
+        assert!(
+            st_short
+                .hit_regions
+                .iter()
+                .any(|r| matches!(r.target, ClickTarget::TopBarToggleRail)),
+            "short 96x22 handheld must expose tappable Streams button in top bar"
+        );
+        st_short.focus_rail();
+        assert_eq!(st_short.mode, WorkspaceMode::Focus);
+        assert_eq!(st_short.focus, FocusTarget::Rail);
+        let (focus_short_areas, focus_short_text) = render_screen(&mut st_short, 96, 22);
+        assert_eq!(focus_short_areas.bottom_bar.height, 0);
+        assert!(!focus_short_text.contains("Alt+p:palette"));
+        assert!(
+            !focus_short_text.contains("≡ Streams"),
+            "96x22 Focus mode already shows the Rail sidebar, so Streams pill toggles to Zen"
+        );
+        assert!(focus_short_text.contains("↗ Zen"));
+        assert!(
+            st_short
+                .hit_regions
+                .iter()
+                .any(|r| matches!(r.target, ClickTarget::TopBarToggleZen)),
+            "96x22 Focus mode must expose tappable Zen button in top bar"
+        );
+        st_short.toggle_zen();
+        assert_eq!(st_short.mode, WorkspaceMode::Zen);
+        assert_eq!(st_short.focus, FocusTarget::Stage(0));
+
+        // 3) Full desktop Focus mode (140x42) still shows the bottom shortcut strip.
+        let mut st_desk = sample_state();
+        st_desk.mode = WorkspaceMode::Focus;
+        st_desk.focus = FocusTarget::Stage(0);
+        let (desk_areas, desk_text) = render_screen(&mut st_desk, 140, 42);
+        assert_eq!(desk_areas.bottom_bar.height, 1);
+        assert!(desk_text.contains("Alt+p:palette"));
+    }
+
+    #[test]
+    fn multi_device_idle_tablet_cannot_steal_mark_seen_or_chimes_from_active_pc() {
+        let dir = std::env::temp_dir().join(format!(
+            "desk-multi-device-sync-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lease_path = dir.join("active-client.json");
+
+        let mk_stream = |state_str: &str, label: &str, finished_at: Option<i64>| StreamInfo {
+            id: "desk/work".into(),
+            project: "desk".into(),
+            name: "work".into(),
+            agent: "claude".into(),
+            state: state_str.into(),
+            state_label: label.into(),
+            finished_at: finished_at.map(|ts| format!("{ts}")),
+            in_desk: true,
+            steerable: true,
+            ..Default::default()
+        };
+
+        let mut tablet = sample_state();
+        let mut pc = sample_state();
+        tablet.active_client_lease_path = Some(lease_path.clone());
+        pc.active_client_lease_path = Some(lease_path.clone());
+        tablet.sound_muted = false;
+        pc.sound_muted = false;
+        tablet.sound_background_only = false;
+        pc.sound_background_only = false;
+
+        // Both Tablet and PC have the exact same stream `desk/work` open while Working.
+        for st in [&mut tablet, &mut pc] {
+            st.fleet
+                .streams
+                .insert("desk/work".into(), mk_stream("busy", "Working", None));
+            st.slots = vec!["desk/work".into()];
+            st.active_slot = 0;
+            st.mode = WorkspaceMode::Focus;
+            st.focus = FocusTarget::Stage(0);
+        }
+
+        // Tablet was touched earlier and left idle (Termux never emits FocusLost, so terminal_focused=true).
+        tablet.terminal_focused = true;
+        tablet.record_local_activity(true);
+        tablet.last_local_input_ms = persist::unix_now_ms().saturating_sub(120_000);
+
+        // PC is the active device (just focused, then user switched to Chrome -> terminal_focused=false).
+        pc.record_local_activity(true);
+        pc.terminal_focused = false;
+
+        let (ta_tx, ta_rx) = bounded(8);
+        let (tg_tx, _tg_rx) = bounded(8);
+        let tablet_workers = Workers {
+            action_tx: ta_tx,
+            git_tx: tg_tx,
+        };
+        let (pa_tx, pa_rx) = bounded(8);
+        let (pg_tx, _pg_rx) = bounded(8);
+        let pc_workers = Workers {
+            action_tx: pa_tx,
+            git_tx: pg_tx,
+        };
+
+        let now_s = model::unix_now();
+        let finished = mk_stream("idle", "Idle", Some(now_s));
+
+        // 1) Stream finishes: idle Tablet MUST stay silent and MUST NOT dispatch MarkSeen!
+        let tablet_bell = apply_sync(
+            SyncEvent::StreamChanged(finished.clone()),
+            &mut tablet,
+            &tablet_workers,
+        );
+        assert_eq!(
+            tablet_bell, None,
+            "idle tablet must not chime while PC holds lease"
+        );
+        assert!(
+            ta_rx.try_recv().is_err(),
+            "idle tablet must not steal MarkSeen while PC holds lease"
+        );
+
+        // Active PC (in background Chrome) MUST chime and MUST NOT auto-mark seen!
+        let pc_bell = apply_sync(SyncEvent::StreamChanged(finished), &mut pc, &pc_workers);
+        assert_eq!(
+            pc_bell,
+            Some(BellKind::Done),
+            "active PC must receive the Done chime"
+        );
+        assert!(
+            pa_rx.try_recv().is_err(),
+            "unfocused PC must keep stream unread in ATTENTION until user returns"
+        );
+
+        // 2) User switches to Tablet and taps/types -> lease moves to Tablet!
+        tablet.record_local_activity(true);
+        let waiting = mk_stream("waiting", "Needs you", None);
+        let pc_bell2 = apply_sync(
+            SyncEvent::StreamChanged(waiting.clone()),
+            &mut pc,
+            &pc_workers,
+        );
+        let tablet_bell2 = apply_sync(
+            SyncEvent::StreamChanged(waiting),
+            &mut tablet,
+            &tablet_workers,
+        );
+        assert_eq!(
+            pc_bell2, None,
+            "PC must stay quiet once Tablet claims the lease"
+        );
+        assert_eq!(
+            tablet_bell2,
+            Some(BellKind::Waiting),
+            "active Tablet must receive the Needs-you chime"
+        );
+
+        // 2b) A transient --popup Desk client MUST NOT steal, chime, or auto-mark seen!
+        let mut popup = AppState::new(WorkspaceMode::Focus, true, Some("client1".into()));
+        popup.active_client_lease_path = Some(lease_path.clone());
+        popup.record_local_activity(true);
+        assert_eq!(
+            persist::read_active_client_at(&lease_path).map(|l| l.client_id),
+            Some(tablet.client_id.clone()),
+            "popup_mode client must never steal the active-client lease"
+        );
+        assert!(
+            !popup.is_active_client_for_chime(),
+            "popup_mode client must never chime"
+        );
+        assert!(
+            !popup.can_auto_mark_seen(),
+            "popup_mode client must never auto-mark seen"
+        );
+
+        // 3) Both devices idle for > 3 minutes (walked out the door): lease expires -> Tablet notifies
+        //    even when sound_background_only is enabled (idle mobile/SSH stays terminal_focused=true)!
+        let expired_ts =
+            persist::unix_now_ms().saturating_sub(persist::ACTIVE_CLIENT_LEASE_MS + 5_000);
+        persist::write_active_client_at(&lease_path, &pc.client_id, expired_ts);
+        tablet.last_local_input_ms = expired_ts;
+        tablet.sound_background_only = true;
+        tablet
+            .fleet
+            .streams
+            .insert("desk/work".into(), mk_stream("busy", "Working", None));
+        let done_away = mk_stream("idle", "Idle", Some(now_s + 200));
+        let tablet_bell_away = apply_sync(
+            SyncEvent::StreamChanged(done_away),
+            &mut tablet,
+            &tablet_workers,
+        );
+        assert_eq!(
+            tablet_bell_away,
+            Some(BellKind::Done),
+            "after 3 min global inactivity, Tablet must fall back to ringing"
+        );
+        assert!(
+            ta_rx.try_recv().is_err(),
+            "idle Tablet must still not auto-mark seen after lease expiry"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_viewport_rail_resize_supports_forgiving_drag_and_handheld_keys() {
+        let mut st = sample_state();
+        let (tx, _rx) = bounded(4);
+        let mut pool = PtyPool::new(2, None, tx);
+        let (a_tx, _a_rx) = bounded(8);
+        let (g_tx, _g_rx) = bounded(8);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let mk_mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // N900-sized compact viewport (96x22): default M-breakpoint rail is 28 cols (right_edge = 27).
+        let mut term = Terminal::new(TestBackend::new(96, 22)).unwrap();
+        let mut areas = None;
+        term.draw(|f| {
+            areas = Some(ui::draw(f, &mut st, &mut pool).0);
+        })
+        .unwrap();
+        let areas = areas.unwrap();
+        let rail = areas.rail.expect("rail visible on 96x22");
+        let seam = rail.x + rail.width - 1;
+
+        // 1) Forgiving touch drag: starting 2 cols left of the divider promotes on horizontal drag!
+        handle_mouse(
+            mk_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                seam - 2,
+                rail.y + 4,
+            ),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert_eq!(
+            st.resize_drag, None,
+            "tap down inside rail must not hijack clicks"
+        );
+        handle_mouse(
+            mk_mouse(MouseEventKind::Drag(MouseButton::Left), 21, rail.y + 4),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert_eq!(st.resize_drag, Some(ResizeDrag::RailBorder));
+        assert_eq!(st.rail_width, Some(22));
+        handle_mouse(
+            mk_mouse(MouseEventKind::Up(MouseButton::Left), 21, rail.y + 4),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert_eq!(st.resize_drag, None);
+
+        // 2) Handheld keyboard: Left/Right and ,/. in Rail focus + Alt+( / Alt+) globally, clamped to 48!
+        st.focus = FocusTarget::Rail;
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert_eq!(st.rail_width, Some(26));
+        handle_key(
+            KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert_eq!(st.rail_width, Some(22));
+
+        st.focus = FocusTarget::Stage(0);
+        for _ in 0..10 {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(')'), KeyModifiers::ALT),
+                &mut st,
+                &mut pool,
+                &workers,
+                Some(&areas),
+            );
+        }
+        assert_eq!(
+            st.rail_width,
+            Some(48),
+            "96-col viewport must clamp rail_width at 48 instead of overshooting to 120"
+        );
+        handle_key(
+            KeyEvent::new(KeyCode::Char('('), KeyModifiers::ALT),
+            &mut st,
+            &mut pool,
+            &workers,
+            Some(&areas),
+        );
+        assert_eq!(st.rail_width, Some(44));
+    }
+
+    #[test]
+    fn consecutive_shell_requests_after_on_done_stage_for_alt_y_without_closing_shell() {
+        let mut st = sample_state();
+        st.open_stream("acme/watch");
+        let (a_tx, a_rx) = bounded(16);
+        let (g_tx, _g_rx) = bounded(4);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, _p_rx) = bounded(16);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        let mut term = Terminal::new(TestBackend::new(160, 45)).unwrap();
+
+        // 1) First `desk shell --cmd <cmd1> --on-done` arrives and opens the companion shell.
+        let req1 = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-seq-1".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: r"printf '\033]133;C\007step1_failed\n\033]133;D;1\007'".into(),
+            note: "Run step 1".into(),
+            focus: true,
+            created_at: 100,
+            shell: None,
+            expect: None,
+            on_done: true,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![req1]), &mut st, &workers);
+        assert!(matches!(
+            a_rx.try_recv().ok(),
+            Some(ActionCmd::ConsumeShellRequest(ref id)) if id == "req-seq-1"
+        ));
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+
+        // 2) User presses Alt+y + Enter; <cmd1> finishes (exit 1) and delivers --on-done output.
+        let shell_pty = pool
+            .get_existing_shell("acme/watch")
+            .expect("shell spawned");
+        shell_pty.wait_for_test_prompt();
+        paste_active_shell_cmd(&mut st, &pool);
+        shell_pty.notify_enter();
+        shell_pty.write_bytes(b"\r");
+        let mut got_done1 = false;
+        for _ in 0..40 {
+            if sync_and_poll_shell_watches(&mut st, &mut pool, &workers)
+                && let Ok(ActionCmd::DeliverShellOutput { text, .. }) = a_rx.try_recv()
+            {
+                assert!(text.contains("exit 1"), "expected exit 1, got: {text}");
+                got_done1 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(got_done1, "first --on-done delivery never arrived");
+        assert!(
+            st.is_companion_shell_open(),
+            "shell stays open after manual --on-done"
+        );
+        // Simulate delivery ack so inflight map clears cleanly.
+        let tmux_seq = TmuxClient {
+            socket: Some(format!("desk-seq-test-{}", std::process::id())),
+        };
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                shell_delivery_result: Some((
+                    "acme/watch".into(),
+                    actions::ShellDeliveryStatus::Delivered,
+                )),
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux_seq,
+            &workers,
+        );
+
+        // 3) Agent sends a second `desk shell --cmd <cmd2> --on-done` while companion shell is STILL open.
+        let req2 = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-seq-2".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: r"printf '\033]133;C\007step2_ok\n\033]133;D;0\007'".into(),
+            note: "Run step 2".into(),
+            focus: true,
+            created_at: 200,
+            shell: None,
+            expect: None,
+            on_done: true,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![req2]), &mut st, &workers);
+        assert!(matches!(
+            a_rx.try_recv().ok(),
+            Some(ActionCmd::ConsumeShellRequest(ref id)) if id == "req-seq-2"
+        ));
+        assert_eq!(
+            st.active_shell_banners
+                .get("acme/watch")
+                .map(|b| b.id.as_str()),
+            Some("req-seq-2"),
+            "second desk shell request must replace the finished banner immediately"
+        );
+        assert!(
+            st.pending_shell_stage.contains_key("acme/watch"),
+            "second command must be staged for Alt+y immediately"
+        );
+
+        // 4) User presses Alt+y without closing/reopening the shell: must paste <cmd2>, NOT toast "No new command to paste".
+        paste_active_shell_cmd(&mut st, &pool);
+        assert!(
+            st.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Pasted command")),
+            "Alt+y failed on consecutive request: toast={:?}",
+            st.toast
+        );
+        shell_pty.notify_enter();
+        shell_pty.write_bytes(b"\r");
+        let mut got_done2 = false;
+        for _ in 0..40 {
+            if sync_and_poll_shell_watches(&mut st, &mut pool, &workers)
+                && let Ok(ActionCmd::DeliverShellOutput { text, .. }) = a_rx.try_recv()
+            {
+                assert!(text.contains("step2_ok"), "expected step2_ok, got: {text}");
+                assert!(text.contains("exit 0"), "expected exit 0, got: {text}");
+                got_done2 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(got_done2, "second --on-done delivery never arrived");
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                shell_delivery_result: Some((
+                    "acme/watch".into(),
+                    actions::ShellDeliveryStatus::Delivered,
+                )),
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux_seq,
+            &workers,
+        );
+
+        // 5) Bypassed/edited watched banner & missed pure --expect must NOT block subsequent requests;
+        //    conversely, hiding an actively running watched shell with Alt+t MUST NOT clobber it!
+        let req3 = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-seq-3".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: r"printf '\033]133;C\007no_match\n\033]133;D;0\007'".into(),
+            note: "Pure expect".into(),
+            focus: true,
+            created_at: 300,
+            expect: Some("EXPECTED_TOKEN".into()),
+            on_done: false,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![req3]), &mut st, &workers);
+        let _ = a_rx.try_recv();
+        paste_active_shell_cmd(&mut st, &pool);
+        // Hide via Alt+t while actively watching: a new request must queue, NOT clobber req3!
+        toggle_shell(&mut st);
+        assert!(!st.is_companion_shell_open());
+        let req4 = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-seq-4".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: "echo after_miss".into(),
+            note: "Follow-up".into(),
+            focus: true,
+            created_at: 400,
+            on_done: true,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![req4]), &mut st, &workers);
+        assert_eq!(
+            st.active_shell_banners
+                .get("acme/watch")
+                .map(|b| b.id.as_str()),
+            Some("req-seq-3"),
+            "Alt+t hide must not allow a new request to clobber an active watch"
+        );
+        // Now run req3; it exits without matching -> PTY disarms watch -> req4 activates!
+        shell_pty.notify_enter();
+        shell_pty.write_bytes(b"\r");
+        for _ in 0..40 {
+            sync_and_poll_shell_watches(&mut st, &mut pool, &workers);
+            if st
+                .active_shell_banners
+                .get("acme/watch")
+                .is_some_and(|b| b.id == "req-seq-4")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            st.active_shell_banners
+                .get("acme/watch")
+                .map(|b| b.id.as_str()),
+            Some("req-seq-4"),
+            "disarmed pure --expect must clear stale watch flags and activate queued req4"
+        );
+        let _ = a_rx.try_recv();
+
+        // Typing directly into CompanionShell bypasses req4's staged command -> clears watch flags -> req5 replaces!
+        st.focus = FocusTarget::CompanionShell;
+        handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        let req5 = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-seq-5".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: "echo after_bypass".into(),
+            note: "After bypass".into(),
+            focus: true,
+            created_at: 500,
+            on_done: true,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![req5]), &mut st, &workers);
+        assert_eq!(
+            st.active_shell_banners
+                .get("acme/watch")
+                .map(|b| b.id.as_str()),
+            Some("req-seq-5"),
+            "bypassed watched banner must not block req5"
+        );
+    }
+
+    #[test]
+    fn shell_request_auto_run_executes_delivers_and_auto_closes_companion_shell() {
+        let mut st = sample_state();
+        st.open_stream("acme/watch");
+        st.focus = FocusTarget::Stage(0);
+        // Simulate stream currently busy (agent still finishing its turn when `--run` finishes!).
+        st.fleet.streams.get_mut("acme/watch").unwrap().state = "busy".into();
+        st.fleet.streams.get_mut("acme/watch").unwrap().state_label = "Working".into();
+
+        let (a_tx, a_rx) = bounded(16);
+        let (g_tx, _g_rx) = bounded(4);
+        let workers = Workers {
+            action_tx: a_tx,
+            git_tx: g_tx,
+        };
+        let (p_tx, p_rx) = bounded(64);
+        let mut pool = PtyPool::new(2, None, p_tx);
+        let tmux = TmuxClient {
+            socket: Some(format!("desk-autorun-test-{}", std::process::id())),
+        };
+        let mut term = Terminal::new(TestBackend::new(160, 45)).unwrap();
+
+        // 1) `--run --on-done` opens the drawer without stealing focus, auto-runs once prompt is
+        //    ready, holds output while stream is `busy`, retries on `AgentBusy`, and auto-closes
+        //    ONLY after confirmed delivery!
+        let run_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-run-1".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: r"printf '\033]133;C\007auto_ran_ok\n\033]133;D;0\007'".into(),
+            note: "Run verification check".into(),
+            focus: true,
+            created_at: 300,
+            on_done: true,
+            auto_run: true,
+            close_on_done: true,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![run_req]), &mut st, &workers);
+        assert!(matches!(
+            a_rx.try_recv().ok(),
+            Some(ActionCmd::ConsumeShellRequest(ref id)) if id == "req-run-1"
+        ));
+        assert!(st.is_companion_shell_open());
+        assert_eq!(
+            st.focus,
+            FocusTarget::Stage(0),
+            "--run must not steal keyboard focus away from Stage"
+        );
+        assert!(st.pending_shell_auto_run.contains_key("acme/watch"));
+
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let shell_pty = pool
+            .get_existing_shell("acme/watch")
+            .expect("shell spawned");
+        shell_pty.wait_for_test_prompt();
+
+        // Poll while stream is still `busy`: output must be captured and HELD (not dropped, shell stays open).
+        for _ in 0..40 {
+            sync_and_poll_shell_watches(&mut st, &mut pool, &workers);
+            if st.pending_shell_deliveries.contains_key("acme/watch") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            st.pending_shell_deliveries.contains_key("acme/watch"),
+            "fast --run delivery while stream is busy must be queued until idle"
+        );
+        assert!(
+            a_rx.try_recv().is_err(),
+            "must not dispatch DeliverShellOutput while stream is busy"
+        );
+        assert!(
+            st.is_companion_shell_open(),
+            "shell must remain open until delivery succeeds"
+        );
+
+        // Stream finishes its turn (becomes idle) -> queued delivery dispatches immediately!
+        st.fleet.streams.get_mut("acme/watch").unwrap().state = "idle".into();
+        st.fleet.streams.get_mut("acme/watch").unwrap().state_label = "Idle".into();
+        assert!(flush_pending_shell_deliveries(&mut st, &workers));
+        match a_rx.try_recv().ok() {
+            Some(ActionCmd::DeliverShellOutput {
+                stream_id, text, ..
+            }) => {
+                assert_eq!(stream_id, "acme/watch");
+                assert!(text.contains("auto_ran_ok"), "unexpected output: {text}");
+                assert!(text.contains("exit 0"), "unexpected exit: {text}");
+            }
+            other => panic!("expected DeliverShellOutput from --run, got {other:?}"),
+        }
+
+        // If `desk send --if-idle` still returned AgentBusy (snapshot lag), it re-queues instead of closing!
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                shell_delivery_result: Some((
+                    "acme/watch".into(),
+                    actions::ShellDeliveryStatus::AgentBusy,
+                )),
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux,
+            &workers,
+        );
+        assert!(st.pending_shell_deliveries.contains_key("acme/watch"));
+        assert!(st.is_companion_shell_open());
+
+        // Retry succeeds -> companion shell auto-closes and banner clears!
+        st.pending_shell_deliveries
+            .get_mut("acme/watch")
+            .unwrap()
+            .front_mut()
+            .unwrap()
+            .next_attempt_at = Instant::now() - Duration::from_secs(1);
+        assert!(flush_pending_shell_deliveries(&mut st, &workers));
+        let _ = a_rx.try_recv();
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                message: "⌘ Sent companion shell output to acme/watch".into(),
+                shell_delivery_result: Some((
+                    "acme/watch".into(),
+                    actions::ShellDeliveryStatus::Delivered,
+                )),
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux,
+            &workers,
+        );
+        assert!(
+            !st.is_companion_shell_open(),
+            "companion shell must auto-close after confirmed --run --on-done delivery"
+        );
+        assert!(
+            !st.active_shell_banners.contains_key("acme/watch"),
+            "banner must clear on auto-close"
+        );
+        assert_eq!(st.focus, FocusTarget::Stage(0));
+
+        // 2) Dirty prompt protection: Alt+y pasting a sensitive command WITHOUT pressing Enter
+        //    marks prompt dirty so a follow-up `--run` refuses and NEVER appends + executes it!
+        let sens_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-sensitive".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: "sudo echo sensitive".into(),
+            note: "Review first".into(),
+            focus: true,
+            created_at: 340,
+            on_done: false,
+            auto_run: false,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![sens_req]), &mut st, &workers);
+        let _ = a_rx.try_recv();
+        paste_active_shell_cmd(&mut st, &pool);
+        assert!(
+            shell_pty.has_dirty_prompt(),
+            "Alt+y paste must mark prompt dirty until Enter/clear"
+        );
+        let dirty_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-run-dirty".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: "; echo safe".into(),
+            note: "Dirty prompt check".into(),
+            focus: true,
+            created_at: 350,
+            on_done: true,
+            auto_run: true,
+            close_on_done: true,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![dirty_req]), &mut st, &workers);
+        let _ = a_rx.try_recv();
+        sync_and_poll_shell_watches(&mut st, &mut pool, &workers);
+        assert!(
+            !st.pending_shell_auto_run.contains_key("acme/watch"),
+            "--run must cancel when Alt+y pasted unsent input at the prompt"
+        );
+        assert!(
+            st.pending_shell_stage.contains_key("acme/watch"),
+            "staged command must remain available for manual Alt+y"
+        );
+        // Clear line via Ctrl+U resets dirty flag cleanly.
+        shell_pty.write_bytes(b"\x15");
+        shell_pty.clear_user_dirty();
+
+        // 2b) Manual Alt+e dispatches auto_watch=false, clears any queued pending_shell_deliveries
+        //     (no duplicate send), never corrupts inflight auto deliveries, and dismissing the
+        //     banner via `[x]` prevents delayed auto-close from slamming a user-owned shell!
+        st.pending_shell_deliveries
+            .entry("acme/watch".into())
+            .or_default()
+            .push_back(crate::model::PendingShellDelivery {
+                request_id: "req-queued-dup".into(),
+                launch: Some("test".into()),
+                text: "dup".into(),
+                close_on_done: true,
+                created_at: Instant::now(),
+                next_attempt_at: Instant::now(),
+                retries: 0,
+            });
+        send_active_shell_output(&mut st, &pool, &workers);
+        assert!(
+            !st.pending_shell_deliveries.contains_key("acme/watch"),
+            "manual Alt+e must clear queued automatic delivery to prevent duplicate sends"
+        );
+        match a_rx.try_recv().ok() {
+            Some(ActionCmd::DeliverShellOutput { auto_watch, .. }) => {
+                assert!(!auto_watch, "manual Alt+e must set auto_watch=false");
+            }
+            other => panic!("expected manual DeliverShellOutput, got {other:?}"),
+        }
+
+        // 2c) Multi-line CEvent::Paste into CompanionShell disarms any armed staged watch rather
+        //     than letting notify_enter() hijack it!
+        let paste_guard_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-paste-guard".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: "echo staged_only".into(),
+            note: "Staged watch".into(),
+            focus: true,
+            created_at: 360,
+            on_done: true,
+            auto_run: false,
+            ..Default::default()
+        };
+        apply_sync(
+            SyncEvent::ShellRequests(vec![paste_guard_req]),
+            &mut st,
+            &workers,
+        );
+        let _ = a_rx.try_recv();
+        paste_active_shell_cmd(&mut st, &pool);
+        assert!(shell_pty.watch_status().is_some());
+        st.focus = FocusTarget::CompanionShell;
+        handle_input(
+            CEvent::Paste("echo unrelated\n".into()),
+            &mut st,
+            &mut pool,
+            &workers,
+            None,
+        );
+        assert!(
+            shell_pty.watch_status().is_none(),
+            "CEvent::Paste with newline must disarm an armed staged watch before writing"
+        );
+        st.inflight_shell_deliveries.insert(
+            "acme/watch".into(),
+            crate::model::PendingShellDelivery {
+                request_id: "req-dismissed".into(),
+                launch: Some("test".into()),
+                text: "done".into(),
+                close_on_done: true,
+                created_at: Instant::now(),
+                next_attempt_at: Instant::now(),
+                retries: 0,
+            },
+        );
+        // User dismissed the banner (removing active_shell_banners) and kept shell open:
+        st.active_shell_banners.remove("acme/watch");
+        st.open_companion_shells.insert("acme/watch".into());
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                shell_delivery_result: Some((
+                    "acme/watch".into(),
+                    actions::ShellDeliveryStatus::Delivered,
+                )),
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux,
+            &workers,
+        );
+        assert!(
+            st.is_companion_shell_open(),
+            "auto-close must NOT close a shell whose banner was already dismissed by the user"
+        );
+
+        // 3) Manual `--on-done --close` waits for Alt+y + Enter (never auto-runs), then auto-closes!
+        let close_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-close-2".into(),
+            stream: "acme/watch".into(),
+            cwd: "/tmp".into(),
+            cmd: r"printf '\033]133;C\007manual_close_ok\n\033]133;D;0\007'".into(),
+            note: "Manual confirm with auto-close".into(),
+            focus: true,
+            created_at: 400,
+            on_done: true,
+            auto_run: false,
+            close_on_done: true,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![close_req]), &mut st, &workers);
+        let _ = a_rx.try_recv();
+        assert!(st.is_companion_shell_open());
+        assert_eq!(st.focus, FocusTarget::CompanionShell);
+        assert!(!st.pending_shell_auto_run.contains_key("acme/watch"));
+        // Polling without Alt+y must NOT execute the command.
+        sync_and_poll_shell_watches(&mut st, &mut pool, &workers);
+        assert!(st.pending_shell_stage.contains_key("acme/watch"));
+
+        paste_active_shell_cmd(&mut st, &pool);
+        shell_pty.notify_enter();
+        shell_pty.write_bytes(b"\r");
+        let mut delivered2 = false;
+        for _ in 0..40 {
+            if sync_and_poll_shell_watches(&mut st, &mut pool, &workers)
+                && let Ok(ActionCmd::DeliverShellOutput { text, .. }) = a_rx.try_recv()
+            {
+                assert!(
+                    text.contains("manual_close_ok"),
+                    "unexpected output: {text}"
+                );
+                delivered2 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            delivered2,
+            "manual --on-done --close delivery never arrived"
+        );
+        apply_action_outcome(
+            ActionOutcome {
+                ok: true,
+                shell_delivery_result: Some((
+                    "acme/watch".into(),
+                    actions::ShellDeliveryStatus::Delivered,
+                )),
+                ..Default::default()
+            },
+            &mut st,
+            &mut pool,
+            &tmux,
+            &workers,
+        );
+        assert!(
+            !st.is_companion_shell_open(),
+            "companion shell must auto-close after manual --on-done --close delivery succeeds"
+        );
+        assert_eq!(
+            st.focus,
+            FocusTarget::Stage(0),
+            "focus must return to Stage when companion shell auto-closes"
+        );
+
+        // 4) Changed cwd on `--run` closes the mismatched PTY without stale PtyNotice::Exited
+        //    wiping the new drawer/banner, respawns in `other_cwd`, executes, and delivers `pwd`!
+        let other_dir = std::env::temp_dir().join(format!("desk-cwd-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&other_dir);
+        let other_cwd = other_dir.to_string_lossy().to_string();
+        let cwd_req = crate::model::ShellRequest {
+            launch: "test".into(),
+            id: "req-cwd-3".into(),
+            stream: "acme/watch".into(),
+            cwd: other_cwd.clone(),
+            cmd: r"printf '\033]133;C\007'; pwd; printf '\033]133;D;0\007'".into(),
+            note: "Different cwd".into(),
+            focus: true,
+            created_at: 500,
+            on_done: true,
+            auto_run: true,
+            close_on_done: true,
+            ..Default::default()
+        };
+        apply_sync(SyncEvent::ShellRequests(vec![cwd_req]), &mut st, &workers);
+        let _ = a_rx.try_recv();
+        // Before redraw, flush_pending_shell_auto_runs closes the old `/tmp` PTY instead of running in `/tmp`!
+        sync_and_poll_shell_watches(&mut st, &mut pool, &workers);
+        // Give old PTY reader thread time to exit and drain ALL PtyNotices through handle_pty_notice!
+        std::thread::sleep(Duration::from_millis(80));
+        while let Ok(notice) = p_rx.try_recv() {
+            handle_pty_notice(notice, &mut st, &pool, None);
+        }
+        assert!(
+            st.is_companion_shell_open(),
+            "intentional replacement must not let stale PtyNotice::Exited close the new drawer"
+        );
+        assert!(
+            pool.get_existing_shell("acme/watch").is_none(),
+            "mismatched cwd shell must be closed before --run executes"
+        );
+        assert!(
+            st.pending_shell_auto_run.contains_key("acme/watch"),
+            "--run must remain pending until the matching cwd shell spawns"
+        );
+        // Now redraw spawns the new PTY in `other_cwd` and executes `pwd` cleanly!
+        term.draw(|f| {
+            ui::draw(f, &mut st, &mut pool);
+        })
+        .unwrap();
+        let new_pty = pool
+            .get_existing_shell("acme/watch")
+            .expect("replacement shell spawned");
+        new_pty.wait_for_test_prompt();
+        let mut got_cwd = false;
+        for _ in 0..40 {
+            if sync_and_poll_shell_watches(&mut st, &mut pool, &workers)
+                && let Ok(ActionCmd::DeliverShellOutput { text, .. }) = a_rx.try_recv()
+            {
+                assert!(
+                    text.contains(&other_cwd),
+                    "expected pwd to run in {other_cwd}, got: {text}"
+                );
+                got_cwd = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(got_cwd, "replacement cwd --run command never delivered");
+        let _ = std::fs::remove_dir_all(&other_dir);
     }
 }

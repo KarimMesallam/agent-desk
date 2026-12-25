@@ -1332,33 +1332,61 @@ pub fn transcribe_audio_with_context(
     audio: &RecordedAudio,
     cfg: &VoiceConfig,
 ) -> Result<TranscriptionOutcome, String> {
+    let provider = cfg.effective_provider();
     let model = cfg.effective_model();
-    let (api_key, _) = match cfg.resolved_api_key() {
-        Some(pair) => pair,
-        None => {
-            let err = if cfg.effective_provider() == "gemini" {
-                "Set $GEMINI_API_KEY (or configure Voice API key in Alt+, -> Voice).".to_string()
-            } else {
-                "Set $OPENROUTER_API_KEY (or configure Voice API key in Alt+, -> Voice)."
-                    .to_string()
-            };
-            if cfg.enabled_option("save_samples") {
-                let _ = save_voice_sample(audio, &model, 0, 0, None, Some(&err));
+    let api_key = if cfg.requires_api_key() {
+        match cfg.resolved_api_key() {
+            Some((k, _)) => Some(k),
+            None => {
+                let err = if provider == "gemini" {
+                    "Set $GEMINI_API_KEY (or configure Voice API key in Alt+, -> Voice)."
+                        .to_string()
+                } else {
+                    "Set $OPENROUTER_API_KEY (or configure Voice API key in Alt+, -> Voice)."
+                        .to_string()
+                };
+                if cfg.enabled_option("save_samples") {
+                    let _ = save_voice_sample(audio, &model, 0, 0, None, Some(&err));
+                }
+                return Err(err);
             }
-            return Err(err);
         }
-    };
-    let (prompt, vocab_count) = build_transcription_prompt_for_context(
-        cfg,
-        audio.project.as_deref(),
-        audio.stream_id.as_deref(),
-    );
-    let t0 = Instant::now();
-    let raw_res = if cfg.effective_provider() == "gemini" {
-        let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
-        transcribe_gemini_endpoint(&url, &api_key, &model, &prompt, audio)
     } else {
-        transcribe_openrouter_endpoint(OPENROUTER_CHAT_URL, &api_key, &model, &prompt, audio)
+        cfg.api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let t0 = Instant::now();
+    let (raw_res, vocab_count) = if provider == "whisper-local" {
+        let (vocab, count) =
+            resolve_effective_vocabulary(cfg, audio.project.as_deref(), audio.stream_id.as_deref());
+        let endpoint = cfg.effective_whisper_url();
+        let lang = cfg.effective_language();
+        let res = transcribe_whisper_endpoint(
+            &endpoint,
+            api_key.as_deref(),
+            &model,
+            &lang,
+            vocab.as_deref().unwrap_or(""),
+            audio,
+        );
+        (res, count)
+    } else {
+        let (prompt, count) = build_transcription_prompt_for_context(
+            cfg,
+            audio.project.as_deref(),
+            audio.stream_id.as_deref(),
+        );
+        let key = api_key.as_deref().unwrap_or("");
+        let res = if provider == "gemini" {
+            let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
+            transcribe_gemini_endpoint(&url, key, &model, &prompt, audio)
+        } else {
+            transcribe_openrouter_endpoint(OPENROUTER_CHAT_URL, key, &model, &prompt, audio)
+        };
+        (res, count)
     };
     let latency_ms = t0.elapsed().as_millis() as u64;
     let effective_dur = audio
@@ -1508,6 +1536,105 @@ fn transcribe_gemini_endpoint(
     let content = json
         .pointer("/candidates/0/content/parts/0/text")
         .and_then(|v| v.as_str())
+        .unwrap_or("");
+    Ok(content.to_string())
+}
+
+fn normalize_whisper_language(language: &str) -> Option<String> {
+    let trimmed = language.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let mut parts = trimmed.split(['-', '_']);
+    let primary = parts.next()?;
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    if let Some(region) = parts.next()
+        && (region.is_empty()
+            || !region.bytes().all(|b| b.is_ascii_alphanumeric())
+            || parts.next().is_some())
+    {
+        return None;
+    }
+    Some(primary.to_ascii_lowercase())
+}
+
+fn transcribe_whisper_endpoint(
+    endpoint: &str,
+    api_key: Option<&str>,
+    model: &str,
+    language: &str,
+    vocab_prompt: &str,
+    audio: &RecordedAudio,
+) -> Result<String, String> {
+    let boundary = format!("----desk-whisper-{}", unix_now_ms());
+    let mut body: Vec<u8> = Vec::with_capacity(audio.bytes.len() + 1024);
+
+    let push_field = |buf: &mut Vec<u8>, name: &str, value: &str| {
+        buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        buf.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    };
+
+    push_field(&mut body, "model", model);
+    push_field(&mut body, "response_format", "json");
+    if let Some(iso) = normalize_whisper_language(language) {
+        push_field(&mut body, "language", &iso);
+    }
+    let prompt_trimmed = vocab_prompt.trim();
+    if !prompt_trimmed.is_empty() {
+        push_field(&mut body, "prompt", prompt_trimmed);
+    }
+
+    let ext = match audio.format.as_str() {
+        "wav" | "m4a" | "mp3" | "ogg" | "webm" => audio.format.as_str(),
+        _ => "wav",
+    };
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"audio.{ext}\"\r\n\
+             Content-Type: {}\r\n\r\n",
+            audio.mime
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&audio.bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(45)))
+            .build(),
+    );
+    let mut req = agent.post(endpoint).header(
+        "Content-Type",
+        &format!("multipart/form-data; boundary={boundary}"),
+    );
+    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    let mut resp = req
+        .send(body.as_slice())
+        .map_err(|e| format!("Local Whisper transcription failed ({endpoint}): {e}"))?;
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading local Whisper response: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid local Whisper JSON: {e}"))?;
+    let content = ["text", "polished", "raw"]
+        .into_iter()
+        .find_map(|key| {
+            json.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("");
     Ok(content.to_string())
 }
@@ -1873,5 +2000,89 @@ mod tests {
             req2.contains(r#""thinkingBudget":0"#),
             "Direct Gemini 2.5 Flash must set thinkingBudget: 0: {req2}"
         );
+
+        // 3) Local OpenAI-compatible Whisper multipart endpoint (no API key required)
+        let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p3 = l3.local_addr().unwrap().port();
+        let t3 = std::thread::spawn(move || {
+            let (mut s, _) = l3.accept().unwrap();
+            let req = read_full_http_request(&mut s);
+            let body = r#"{"text":"open settings and click save"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+        let out3 = transcribe_whisper_endpoint(
+            &format!("http://127.0.0.1:{p3}/v1/audio/transcriptions"),
+            None,
+            "whisper-1",
+            "en",
+            "Desk, Tailscale",
+            &audio,
+        )
+        .unwrap();
+        let req3 = t3.join().unwrap();
+        assert_eq!(out3, "open settings and click save");
+        assert!(
+            req3.contains("multipart/form-data; boundary="),
+            "Whisper request must be multipart/form-data: {req3}"
+        );
+        assert!(
+            req3.contains("name=\"file\"; filename=\"audio.wav\""),
+            "Whisper request must include audio file field: {req3}"
+        );
+        assert!(
+            req3.contains("name=\"prompt\"\r\n\r\nDesk, Tailscale"),
+            "Whisper request must pass vocabulary hints as prompt: {req3}"
+        );
+        assert!(
+            req3.contains("name=\"language\"\r\n\r\nen"),
+            "Whisper request must pass ISO language when non-auto: {req3}"
+        );
+
+        // 4) End-to-end transcribe_audio_with_context with whisper-local requires no API key
+        //    and falls back from null/empty `text` to `polished`.
+        let l4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p4 = l4.local_addr().unwrap().port();
+        let t4 = std::thread::spawn(move || {
+            let (mut s, _) = l4.accept().unwrap();
+            let req = read_full_http_request(&mut s);
+            let body = r#"{"text":null,"polished":"click submit now"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+        let cfg_local = VoiceConfig {
+            provider: Some("whisper-local".into()),
+            whisper_url: Some(format!("http://127.0.0.1:{p4}/v1/audio/transcriptions")),
+            ..Default::default()
+        };
+        assert_eq!(cfg_local.effective_provider(), "whisper-local");
+        assert!(!cfg_local.requires_api_key());
+        assert_eq!(cfg_local.effective_model(), "whisper-1");
+        assert_eq!(cfg_local.resolved_api_key(), None);
+        let outcome = transcribe_audio_with_context(&audio, &cfg_local).unwrap();
+        let req4 = t4.join().unwrap();
+        assert_eq!(outcome.text, "click submit now");
+        assert!(!req4.contains("Authorization:"));
+
+        // 5) Whisper ISO language normalization accepts valid ISO/BCP-47 tags (lowercased)
+        //    and omits auto, comma-separated, freeform, or malformed hints.
+        assert_eq!(normalize_whisper_language("en"), Some("en".into()));
+        assert_eq!(normalize_whisper_language("EN-US"), Some("en".into()));
+        assert_eq!(normalize_whisper_language("ar_EG"), Some("ar".into()));
+        assert_eq!(normalize_whisper_language("auto"), None);
+        assert_eq!(normalize_whisper_language("en,ar"), None);
+        assert_eq!(normalize_whisper_language("en ar"), None);
+        assert_eq!(normalize_whisper_language("Arabic + English"), None);
+        assert_eq!(normalize_whisper_language("-en"), None);
     }
 }

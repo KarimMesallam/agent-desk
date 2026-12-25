@@ -590,6 +590,22 @@ class InitAndUninstallSafety(unittest.TestCase):
         installed = json.loads(self.hooks_file.read_text())
         self.assertIn("SessionStart", installed["agent-desk"])
 
+    def test_agy_like_agents_loads_custom_harness_and_survives_malformed_config(self):
+        cfg = self.state / "config.json"
+        desk.write_json(
+            cfg,
+            {
+                "harnesses": {
+                    "gui": {"binary": "agy-gui", "agy_like": True},
+                    "other": {"binary": "claude-local", "claude_like": True},
+                }
+            },
+        )
+        with mock.patch.dict(os.environ, {"DESK_HOME": str(self.state)}):
+            self.assertEqual(hook.agy_like_agents(), {"agy", "gui"})
+            cfg.write_text("{corrupt json")
+            self.assertEqual(hook.agy_like_agents(), {"agy"})
+
 
 if __name__ == "__main__":
     unittest.main()

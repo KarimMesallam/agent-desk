@@ -61,6 +61,26 @@ def tmux_run(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def agy_like_agents() -> set[str]:
+    agents = {"agy"}
+    cfg_path = (
+        desk_home() / "config.json"
+        if os.environ.get("DESK_HOME")
+        else (Path.home() / ".config" / "desk" / "config.json")
+    )
+    try:
+        cfg = json.loads(cfg_path.read_text())
+    except (OSError, ValueError):
+        return agents
+    if isinstance(cfg, dict):
+        harnesses = cfg.get("harnesses")
+        if isinstance(harnesses, dict):
+            for name, spec in harnesses.items():
+                if isinstance(spec, dict) and spec.get("agy_like"):
+                    agents.add(str(name))
+    return agents
+
+
 def read_registry() -> dict:
     try:
         raw = json.loads((desk_home() / "streams.json").read_text())
@@ -242,7 +262,8 @@ def pin_conversation(
                 if not isinstance(history, list) or not history:
                     return True, is_subagent
                 seg = history[-1]
-                if not isinstance(seg, dict) or seg.get("agent") != "agy":
+                seg_agent = seg.get("agent") if isinstance(seg, dict) else None
+                if not isinstance(seg, dict) or seg_agent not in agy_like_agents():
                     return True, is_subagent
                 entry_dir = entry.get("dir")
                 if (
@@ -298,7 +319,7 @@ def pin_conversation(
                         history.append(
                             {
                                 **tags,
-                                "agent": "agy",
+                                "agent": seg_agent,
                                 "conversation": root_cid,
                                 "started": now,
                                 "ended": None,

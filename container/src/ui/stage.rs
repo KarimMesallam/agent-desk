@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::links::LinkHit;
-use crate::model::{AppState, ClickTarget, FocusTarget, HitRegion};
+use crate::model::{AppState, ClickTarget, FocusTarget, HitRegion, WorkspaceMode};
 use crate::pty_pool::PtyPool;
 use crate::wall_poller::WallTarget;
 use crate::{theme, vt_render};
@@ -263,7 +263,9 @@ pub fn render(
             .map(|s| s.content.chars().count() as u16)
             .sum();
 
-        let compact_edge = total_slots == 1 && frame.area().width < 85;
+        let compact_edge = total_slots == 1
+            && (crate::layout::is_compact_viewport(frame.area())
+                || state.mode == WorkspaceMode::Zen);
         let mut block = Block::default()
             .title(Line::from(title_spans))
             .borders(if compact_edge {
@@ -567,7 +569,7 @@ pub fn render_companion_shell(
                 })
         });
 
-    let compact = frame.area().width < 85;
+    let compact = crate::layout::is_compact_viewport(frame.area());
     let border_w = if compact {
         area.width as usize
     } else {
@@ -715,8 +717,9 @@ pub fn render_companion_shell(
 
         let sanitized = req.sanitized_cmd();
         let has_cmd = !sanitized.is_empty();
+        let can_paste = has_cmd && state.pending_shell_stage.contains_key(&key);
         let banner_compact = inner.width < 85;
-        let paste_label = if !has_cmd {
+        let paste_label = if !can_paste {
             ""
         } else if banner_compact {
             " [Paste] "
@@ -765,7 +768,7 @@ pub fn render_companion_shell(
             Span::raw(" ".repeat(pad)),
         ];
         let mut btn_x = banner_rect.x + banner_rect.width.saturating_sub(right_w);
-        if has_cmd {
+        if can_paste {
             state.hit_regions.push(HitRegion {
                 rect: Rect::new(btn_x, banner_rect.y, paste_w, 1),
                 target: ClickTarget::ShellPasteCmd,
